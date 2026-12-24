@@ -281,6 +281,9 @@ type Server struct {
 	OnIdle func()
 	// OnLastDisconnect 在同类客户端全部断开时持锁调用，不得回调 Server。
 	OnLastDisconnect func(ClientInfo)
+	// OnDisconnect 在任一连接移除时持锁调用，不得回调 Server，也不得在回调内阻塞等待；
+	// 与 OnLastDisconnect、OnIdle 在同一把锁内按「OnDisconnect → OnLastDisconnect → OnIdle」顺序触发。
+	OnDisconnect func(*Conn)
 }
 
 // NewServer 创建 RPC 服务端；router 为空时新建空路由，logger 为空时丢弃内部日志。
@@ -361,6 +364,10 @@ func (s *Server) removeConn(id uint64) {
 	s.mu.Lock()
 	c := s.conns[id]
 	delete(s.conns, id)
+	// 单连接状态释放先于同类客户端全断与空闲回调，供窗口注册表按连接回收登记。
+	if c != nil && s.OnDisconnect != nil {
+		s.OnDisconnect(c)
+	}
 	if !s.closed {
 		if info := c.ClientInfo(); s.OnLastDisconnect != nil && info.Client != "" {
 			last := true

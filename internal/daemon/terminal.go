@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -68,6 +69,31 @@ func (s *terminalService) releaseDesktopTerminals() {
 		if err := old.CloseAll(); err != nil {
 			s.logger.Warn("回收桌面终端失败", "err", err)
 		}
+	}()
+}
+
+// closeWorkspaceTerminals 异步关闭属于该工作目录的全部终端实例并发布变动后的终端列表，
+// 其他工作目录的终端不受影响；调用方可能持有 RPC 服务锁，故关闭动作放到独立协程。
+func (s *terminalService) closeWorkspaceTerminals(workspacePath string) {
+	ws := strings.TrimSpace(workspacePath)
+	if ws == "" {
+		return
+	}
+	mgr, err := s.manager()
+	if err != nil {
+		return
+	}
+	infos := mgr.List(ws)
+	if len(infos) == 0 {
+		return
+	}
+	go func() {
+		for _, info := range infos {
+			if err := mgr.Close(info.ID); err != nil {
+				s.logger.Warn("回收工作区终端失败", "workspace", ws, "term", info.ID, "err", err)
+			}
+		}
+		s.publishList(ws)
 	}()
 }
 
@@ -219,6 +245,60 @@ func (s *terminalService) injectInitialCommand(mgr *term.Manager, termID, comman
 // 工具命令行改由 initialCommand 写入载体执行；给出 PresetID 时取预设的环境变量与名称，否则用传入的
 // Command/Args，两者都没有时退回配置中的 DefaultShell/DefaultArgs。
 func (s *terminalService) createOptions(p api.TerminalCreateParams) (term.CreateOptions, string, error) {
+	opts, initialCommand, err := s.baseCreateOptions(p)
+	if err != nil {
+		return term.CreateOptions{}, "", err
+	}
+	injectWorkspaceEnv(&opts)
+	return opts, initialCommand, nil
+}
+
+// injectWorkspaceEnv 在工作目录非空时向终端环境注入 L_WORKSPACE_PATH（规范化路径），
+// 并把 L_WORKSPACE_PATH/u 追加进 WSLENV，使 WSL 内的子进程也能继承原始 Windows 工作区路径。
+// 预设已有的其他环境变量保持不变，WSLENV 以进程环境或预设值为基础追加。
+func injectWorkspaceEnv(opts *term.CreateOptions) {
+	if strings.TrimSpace(opts.WorkspacePath) == "" {
+		return
+	}
+	norm, err := store.NormalizePath(opts.WorkspacePath)
+	if err != nil {
+		// 规范化失败时退回原始路径，避免因环境变量缺失导致终端整体创建失败。
+		norm = opts.WorkspacePath
+	}
+	if opts.Env == nil {
+		opts.Env = make(map[string]string, 2)
+	}
+	opts.Env["L_WORKSPACE_PATH"] = norm
+
+	base := opts.Env["WSLENV"]
+	if strings.TrimSpace(base) == "" {
+		base = os.Getenv("WSLENV")
+	}
+	if !hasWSLEnvEntry(base, workspacePathWSLVar) {
+		if strings.TrimSpace(base) == "" {
+			base = workspacePathWSLVar
+		} else {
+			base = base + ":" + workspacePathWSLVar
+		}
+	}
+	opts.Env["WSLENV"] = base
+}
+
+// workspacePathWSLVar 是 WSLENV 中 L_WORKSPACE_PATH 的透传条目，/u 表示仅从 Windows 侧传入。
+const workspacePathWSLVar = "L_WORKSPACE_PATH/u"
+
+// hasWSLEnvEntry 判断 WSLENV 值中是否已含指定条目（按冒号分隔逐项比较，忽略大小写）。
+func hasWSLEnvEntry(wslenv, entry string) bool {
+	for _, item := range strings.Split(wslenv, ":") {
+		if strings.EqualFold(strings.TrimSpace(item), entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// baseCreateOptions 按预设或显式命令行拼出创建参数，不做工作区环境变量注入。
+func (s *terminalService) baseCreateOptions(p api.TerminalCreateParams) (term.CreateOptions, string, error) {
 	cfg := s.d.cfg.Get()
 	opts := term.CreateOptions{
 		WorkspacePath: strings.TrimSpace(p.WorkspacePath),

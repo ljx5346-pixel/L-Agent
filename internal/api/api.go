@@ -111,6 +111,9 @@ const (
 	// M4：任务下发。
 	TopicTaskUpdated  = "task.updated"
 	TopicTaskFinished = "task.finished"
+
+	// 多窗口精准下发：请求冲突目录的占用窗口把焦点切到自身。
+	TopicWindowFocus = "window.focus"
 )
 
 // 会话模式，与 state.db.sessions.mode 的取值一致。
@@ -302,6 +305,10 @@ var (
 	TerminalSnapshot = Method[TerminalSnapshotParams, TerminalSnapshotResult]{"terminal.snapshot"}
 
 	MainAgentOptions = Method[Empty, MainAgentOptionsResult]{"main_agent.options"}
+
+	// 多窗口精准下发：目录单占登记与工作区最长前缀解析。
+	WindowClaim            = Method[WindowClaimParams, WindowClaimResult]{"window.claim"}
+	WindowResolveWorkspace = Method[WindowResolveWorkspaceParams, WindowResolveWorkspaceResult]{"window.resolve_workspace"}
 )
 
 type HelloParams struct {
@@ -2516,4 +2523,38 @@ type EndpointsBalanceResult struct {
 	IsAvailable bool              `json:"is_available"`
 	Balances    []EndpointBalance `json:"balances"`
 	Error       string            `json:"error,omitempty"`
+}
+
+// WindowFocusEvent 是 window.focus 的负载，指示被请求方把焦点切到指定桌面窗口。
+type WindowFocusEvent struct {
+	WindowID      string `json:"windowId"`
+	WorkspacePath string `json:"workspacePath"`
+}
+
+// WindowClaimParams 是 window.claim 的参数；WorkspacePath 为空表示释放当前占用的目录。
+type WindowClaimParams struct {
+	WindowID        string `json:"windowId"`
+	WorkspacePath   string `json:"workspacePath"`
+	FocusOnConflict bool   `json:"focusOnConflict"`
+}
+
+// WindowClaimResult 是 window.claim 的结果；Conflict 为 true 时 OwnerWindowID 指向占用窗口。
+type WindowClaimResult struct {
+	Claimed       bool   `json:"claimed"`
+	Conflict      bool   `json:"conflict"`
+	OwnerWindowID string `json:"ownerWindowId"`
+	WorkspacePath string `json:"workspacePath"`
+}
+
+// WindowResolveWorkspaceParams 是 window.resolve_workspace 的参数。
+type WindowResolveWorkspaceParams struct {
+	Path string `json:"path"`
+}
+
+// WindowResolveWorkspaceResult 是 window.resolve_workspace 的结果；
+// Matched 为 true 时 WindowID 指向登记该工作区的在线窗口。
+type WindowResolveWorkspaceResult struct {
+	WorkspacePath string `json:"workspacePath"`
+	Matched       bool   `json:"matched"`
+	WindowID      string `json:"windowId"`
 }

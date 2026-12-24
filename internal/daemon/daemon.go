@@ -157,6 +157,7 @@ func (d *Daemon) Run() int {
 	// 主Agent 会话经 dispatch 原生工具下发时复用同一条下发链路，后端在装配阶段注入。
 	sessions.SetDispatch(newDispatchBackend(dispatches))
 	terminals := newTerminalService(dp)
+	windowRegistry := newWindowService(dp)
 	services := []Service{
 		newSystemService(dp),
 		newWorkspaceService(dp),
@@ -180,6 +181,7 @@ func (d *Daemon) Run() int {
 		logs,
 		newSliceService(dp),
 		dispatches,
+		windowRegistry,
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -224,9 +226,15 @@ func (d *Daemon) Run() int {
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	defer serveCancel()
 	server := rpc.NewServer(router, b, logger.With("module", "rpc"))
-	// 两个回调由服务端在同一把锁内串行调用。单独启动的服务不随 CLI 探活退出，
+	// 三个回调由服务端在同一把锁内串行调用。单独启动的服务不随 CLI 探活退出，
 	// 桌面退出时仍有其他窗口或命令行任务则等最后一个连接结束。
 	desktopDisconnected := false
+	// 单连接断连只回收该连接占用工作区的终端，不影响其他在线桌面窗口的终端。
+	server.OnDisconnect = func(c *rpc.Conn) {
+		if ws := windowRegistry.releaseConn(c); ws != "" {
+			terminals.closeWorkspaceTerminals(ws)
+		}
+	}
 	server.OnLastDisconnect = func(info rpc.ClientInfo) {
 		if info.Client == api.ClientDesktop {
 			desktopDisconnected = true
