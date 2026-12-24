@@ -66,13 +66,38 @@ export function WorkspaceSetup({ path, open, onShow, onClose }: Props) {
     if (!open && inspected.current) return;
     if (open) inspected.current = true;
     let active = true;
-    setup({ path, action: open ? 'inspect' : 'auto' }).then(r => {
+    setup({ path, action: open ? 'inspect' : 'auto' }).then(async r => {
       if (!active || !r.items) return;
       inspected.current = true;
       load(r);
       const prefs = r.preferences;
-      if (!open && !prefs.disabled && !prefs.ignored?.some(dir => same(dir, path)) &&
-        (defaults(r).some(id => id !== 'commit') || r.items.some(i => i.state === 'conflict'))) show.current();
+      if (open || prefs.disabled || prefs.ignored?.some(dir => same(dir, path))) return;
+      if (r.mode === 'init') {
+        if (defaults(r).some(id => id !== 'commit') || r.items.some(i => i.state === 'conflict')) {
+          show.current();
+        }
+        return;
+      }
+      const mcpIds = r.items
+        .filter(i => i.group === 'L MCP' && (i.state === 'pending' || i.state === 'conflict') && !prefs.excluded?.includes(i.id))
+        .map(i => i.id);
+      const hasOtherChanges = r.items.some(i =>
+        i.group !== 'L MCP' &&
+        i.id !== 'commit' &&
+        ((i.state === 'pending' && !prefs.excluded?.includes(i.id)) || i.state === 'conflict'),
+      );
+      if (mcpIds.length > 0) {
+        try {
+          await setup({ path, action: 'apply', selected: mcpIds });
+          if (!active) return;
+          const refreshed = await setup({ path, action: 'inspect' });
+          if (!active || !refreshed.items) return;
+          load(refreshed);
+        } catch (e) {
+          if (active) setError(String(e));
+        }
+      }
+      if (active && hasOtherChanges) show.current();
     }).catch(e => { if (active) setError(String(e)); });
     return () => { active = false; };
   }, [path, open]);

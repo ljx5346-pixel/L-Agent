@@ -313,6 +313,76 @@ export async function openNewWindow(workspacePath: string, signal?: AbortSignal)
   }
 }
 
+export interface WindowSwitchResult {
+  switched: boolean;
+  focusedExisting?: boolean;
+  workspace?: string;
+}
+
+/**
+ * 通知桌面宿主切换工作目录（POST /api/window/switch）。
+ * 宿主按“拉起新进程 + 优雅关闭当前窗口”执行重启切换；空串表示切回选择工作目录初始页；
+ * 若目标目录已被其他窗口占用，宿主会置顶激活对方并返回 focusedExisting: true，本窗保持打开。
+ */
+export async function switchWindowWorkspace(
+  workspacePath: string,
+  signal?: AbortSignal,
+): Promise<WindowSwitchResult> {
+  let res: Response;
+  try {
+    res = await fetch(buildUrl('/api/window/switch'), {
+      method: 'POST',
+      headers: buildHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ path: workspacePath }),
+      signal,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new RpcClientError(-32603, `无法连接桌面宿主以切换工作目录：${msg}`);
+  }
+
+  let rawText = '';
+  let parsed: unknown = null;
+  try {
+    rawText = await res.text();
+    if (rawText.trim() !== '') {
+      parsed = JSON.parse(rawText) as unknown;
+    }
+  } catch {
+    // 非 JSON 响应走下方文本兜底。
+  }
+
+  if (typeof parsed === 'object' && parsed !== null && 'error' in parsed) {
+    const errObj = (parsed as RpcEnvelopeResponse<unknown>).error;
+    if (errObj) {
+      throw new RpcClientError(
+        errObj.code,
+        errObj.message || `切换工作目录失败（错误码 ${errObj.code}）`,
+        res.status,
+      );
+    }
+  }
+
+  if (!res.ok) {
+    const message =
+      res.status === 404
+        ? '当前桌面宿主尚未提供切换工作目录接口（HTTP 404）'
+        : rawText.trim() || `切换工作目录失败（HTTP ${res.status}）`;
+    throw new RpcClientError(-32603, message, res.status);
+  }
+
+  if (typeof parsed === 'object' && parsed !== null) {
+    const rec = parsed as Record<string, unknown>;
+    return {
+      switched: Boolean(rec.switched),
+      ...(rec.focusedExisting !== undefined ? { focusedExisting: Boolean(rec.focusedExisting) } : {}),
+      ...(typeof rec.workspace === 'string' ? { workspace: rec.workspace } : {}),
+    };
+  }
+
+  return { switched: false };
+}
+
 /* ==================== M3 渠道中心强类型调用辅助 ==================== */
 
 interface RpcCallOptions {

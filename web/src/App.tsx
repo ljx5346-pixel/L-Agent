@@ -1,6 +1,6 @@
 import { TitleBar } from './layout/TitleBar';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { bootstrap, openNewWindow, openWorkspaceIn, type WorkspaceApp, rpc, setWindowTitle, subscribeEvents } from './api/client';
+import { bootstrap, openNewWindow, openWorkspaceIn, type WorkspaceApp, rpc, setWindowTitle, subscribeEvents, switchWindowWorkspace } from './api/client';
 import {
   configurePopoutHostFromBootstrap,
   parseDisplayChangedEvent,
@@ -1181,16 +1181,37 @@ export function App() {
     }
   }, [applySkin]);
 
+  const flushPendingLayout = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      if (pathRef.current !== '' && loadedPathRef.current === pathRef.current) {
+        persistLayoutNow(pathRef.current, layoutRef.current);
+      }
+    }
+  }, [persistLayoutNow]);
+
+  const switchWorkspaceViaHost = useCallback(
+    async (targetPath: string): Promise<'switched' | 'focused' | 'same'> => {
+      flushPendingLayout();
+      const res = await switchWindowWorkspace(targetPath);
+      if (res.switched) {
+        // 宿主会拉起新窗口并在短暂延迟后关闭当前旧窗，这里不再在旧窗内加载新目录状态。
+        return 'switched';
+      }
+      if (res.focusedExisting) {
+        notify('info', '已在其他窗口打开', '该目录已在另一个 L 窗口打开，已为你切到对应窗口');
+        return 'focused';
+      }
+      return 'same';
+    },
+    [flushPendingLayout, notify],
+  );
+
   const enterWorkspace = useCallback(
     async (target: string): Promise<string> => {
       try {
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-          if (pathRef.current !== '' && loadedPathRef.current === pathRef.current) {
-            persistLayoutNow(pathRef.current, layoutRef.current);
-          }
-        }
+        flushPendingLayout();
         const item = await rpc(RPC_METHODS.WorkspaceOpen, { path: target });
         const [layoutRes, statusRes, terminals] = await Promise.all([
           rpc(RPC_METHODS.LayoutGet, { path: item.path }),
@@ -1236,7 +1257,7 @@ export function App() {
         return errorText(err);
       }
     },
-    [cancelCtrlW, persistLayoutNow],
+    [cancelCtrlW, flushPendingLayout],
   );
 
   const switchSkin = useCallback(
@@ -1448,6 +1469,13 @@ export function App() {
           return;
         case 'switch-workspace':
           cancelCtrlW();
+          if (pathRef.current !== '') {
+            void switchWorkspaceViaHost('').catch((err: unknown) => {
+              notify('err', '切换工作目录失败', errorText(err));
+            });
+            return;
+          }
+          setOverlay(null);
           setScreen('picker');
           void setWindowTitle('L').catch(() => {
             // 未选目录时标题回退失败不影响功能。
@@ -1558,11 +1586,13 @@ export function App() {
       cancelCtrlW,
       handleOpenProviders,
       handleWindowAction,
+      notify,
       openDesignDialog,
       openMainAgentPicker,
       restoreTerminals,
       skin,
       switchSkin,
+      switchWorkspaceViaHost,
       toggleCollapse,
     ],
   );
@@ -3094,11 +3124,7 @@ export function App() {
         if (key === 'o') {
           event.preventDefault();
           if (screenRef.current === 'main') {
-            setOverlay(null);
-            setScreen('picker');
-            void setWindowTitle('L').catch(() => {
-              // 标题回退失败不影响功能。
-            });
+            executeCommand('switch-workspace');
           }
           return;
         }
@@ -3165,7 +3191,7 @@ export function App() {
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [armCtrlW, cancelCtrlW, handleWindowAction, overlay, toggleCollapse]);
+  }, [armCtrlW, cancelCtrlW, executeCommand, handleWindowAction, overlay, toggleCollapse]);
 
   const notifyError = useCallback(
     (title: string, body: string) => {
@@ -3436,6 +3462,16 @@ export function App() {
           <WorkspacePicker
             items={workspaces}
             onOpen={async (target) => {
+              try {
+                const outcome = await switchWorkspaceViaHost(target);
+                if (outcome === 'switched' || outcome === 'focused') {
+                  return '';
+                }
+              } catch (err) {
+                const msg = errorText(err);
+                notify('err', '打开目录失败', msg);
+                return msg;
+              }
               const err = await enterWorkspace(target);
               if (err !== '') {
                 notify('err', '打开目录失败', err);
