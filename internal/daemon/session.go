@@ -1031,6 +1031,12 @@ func (s *sessionService) resolveSessionModel(ctx context.Context, row store.Sess
 	if err != nil {
 		return resolved, err
 	}
+	// DeepSeek 默认思考强度为 high（参见 DeepSeek 官方 thinking_mode 文档），
+	// 用户/档位均未显式指定 reasoning 时，按会话模式给一个更省的默认档，
+	// 避免每次新会话都要等模型自己调用 set_reasoning 才降档，白白多耗一轮高强度思考。
+	if strings.TrimSpace(row.Reasoning) == "" && isDeepSeekModelName(resolved.model) {
+		resolved.reasoning = defaultDeepSeekReasoningFor(row.Mode, resolved.reasoning)
+	}
 	cfg := s.d.cfg.Get()
 	tier, ok := cfg.Tiers[row.Tier]
 	if !ok {
@@ -1041,6 +1047,18 @@ func (s *sessionService) resolveSessionModel(ctx context.Context, row store.Sess
 		resolved.contextWindow = s.sessionWindow(ctx, row)
 	}
 	return resolved, nil
+}
+
+// defaultDeepSeekReasoningFor 在用户未显式指定思考强度时，按会话模式给出默认档位：
+// executor/subagent 属于自动化执行、无人工盯着中间过程，默认 low 可减少常规
+// 读写/执行等低复杂度步骤上的思考开销；interactive 场景沿用档位配置，
+// 配置也为空时同样兜底 low——比空字符串落到 DeepSeek 服务端默认 high 更省。
+// 已有档位配置（configured 非空）时一律尊重配置，不强行覆盖。
+func defaultDeepSeekReasoningFor(mode, configured string) string {
+	if strings.TrimSpace(configured) != "" {
+		return configured
+	}
+	return "low"
 }
 
 func (s *sessionService) resolveSessionTarget(row store.Session) (resolvedSessionModel, error) {
@@ -2138,6 +2156,17 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 		message := &taskMessageTool{backend: backend}
 		if toolAllowedByList(allowed, message.Name()) {
 			if err := reg.Register(message); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// 仅对 DeepSeek 模型暴露动态思考强度调节工具，供执行器（如 dev-ob）按当前步骤按需升降档；
+	// 其他模型不注册该工具，零打扰。
+	if isDeepSeekModelName(resolved.model) {
+		reasoningTool := &setReasoningTool{run: run}
+		if toolAllowedByList(allowed, reasoningTool.Name()) {
+			if err := reg.Register(reasoningTool); err != nil {
 				return nil, err
 			}
 		}

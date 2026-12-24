@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"os/exec"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -13,6 +14,7 @@ import (
 // 子进程及其全部后代进程都留在该作业内：超时、取消或句柄关闭时整棵进程树一并终止。
 // 与 internal/tools 中的同名实现等价；internal/executor 不得依赖 internal/tools，故在此独立保留一份。
 type job struct {
+	mu     sync.Mutex
 	handle windows.Handle
 }
 
@@ -53,19 +55,68 @@ func (j *job) assign(pid uint32) error {
 
 // terminate 强制终止作业内的全部进程。
 func (j *job) terminate() {
-	if j == nil || j.handle == 0 {
+	if j == nil {
 		return
 	}
-	_ = windows.TerminateJobObject(j.handle, 1)
+	j.mu.Lock()
+	h := j.handle
+	j.mu.Unlock()
+	if h == 0 {
+		return
+	}
+	_ = windows.TerminateJobObject(h, 1)
 }
 
 // close 关闭作业句柄；KILL_ON_JOB_CLOSE 保证此时仍存活的进程全部终止。
 func (j *job) close() {
-	if j == nil || j.handle == 0 {
+	if j == nil {
 		return
 	}
-	_ = windows.CloseHandle(j.handle)
+	j.mu.Lock()
+	h := j.handle
 	j.handle = 0
+	j.mu.Unlock()
+	if h == 0 {
+		return
+	}
+	_ = windows.CloseHandle(h)
+}
+
+// jobBasicAccountingInfo 对应 Win32 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION。
+type jobBasicAccountingInfo struct {
+	TotalUserTime             int64
+	TotalKernelTime           int64
+	ThisPeriodTotalUserTime   int64
+	ThisPeriodTotalKernelTime int64
+	TotalPageFaultCount       uint32
+	TotalProcesses            uint32
+	ActiveProcesses           uint32
+	TotalTerminatedProcesses  uint32
+}
+
+// queryAccounting 查询作业内当前存活进程数与累计 CPU 时间（100ns 单位）。
+func (j *job) queryAccounting() (activeProcs uint32, cpuTotal int64, ok bool) {
+	if j == nil {
+		return 0, 0, false
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.handle == 0 {
+		return 0, 0, false
+	}
+	var info jobBasicAccountingInfo
+	var retLen uint32
+	err := windows.QueryInformationJobObject(
+		j.handle,
+		windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+		&retLen,
+	)
+	if err != nil {
+		return 0, 0, false
+	}
+	return info.ActiveProcesses, info.TotalUserTime + info.TotalKernelTime, true
 }
 
 // startInJob 以挂起方式启动命令，纳入新建作业后恢复其主线程。

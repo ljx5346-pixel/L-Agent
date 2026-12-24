@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/llm"
 	"github.com/ljx5346-pixel/L-Agent/internal/session"
@@ -53,6 +54,14 @@ type TurnResult struct {
 	Usage          llm.Usage
 }
 
+// Runner 执行阶段常量，供外部观测器（如 task.wait 探活）判断 self 任务当前所处状态。
+const (
+	PhaseIdle          = "idle"
+	PhaseLLMRequesting = "llm_requesting"
+	PhaseLLMStreaming  = "llm_streaming"
+	PhaseToolRunning   = "tool_running"
+)
+
 // Runner 驱动单个会话的 Turn/Step 循环，协调模型流式响应、Hook 链、工具并发执行、超长落盘与自动压缩。
 type Runner struct {
 	log             *session.Log
@@ -79,6 +88,10 @@ type Runner struct {
 	accepting       bool
 	inputSeq        int
 	pending         []session.UserMessage
+	phase           string
+	phaseTool       string
+	phaseSince      time.Time
+	lastStreamAt    time.Time
 }
 
 // NewRunner 创建 Agent 执行器实例，并按配置接入内置的 step/pre 自动压缩与循环防护 Hook。
@@ -161,6 +174,51 @@ func (r *Runner) SetModel(client llm.Client, model, reasoningEffort string, cont
 	r.model = model
 	r.reasoningEffort = reasoningEffort
 	r.contextWindow = contextWindow
+	r.mu.Unlock()
+}
+
+// SetReasoningEffort 动态更新后续 Step 使用的思考强度。
+func (r *Runner) SetReasoningEffort(effort string) {
+	r.mu.Lock()
+	r.reasoningEffort = effort
+	r.mu.Unlock()
+}
+
+// ReasoningEffort 返回当前配置的思考强度。
+func (r *Runner) ReasoningEffort() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.reasoningEffort
+}
+
+// RuntimePhase 返回当前执行阶段、运行中的工具名、阶段起点与最近一次流式事件到达时间。
+func (r *Runner) RuntimePhase() (phase, toolName string, phaseSince, lastStream time.Time) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.phase == "" {
+		return PhaseIdle, "", r.phaseSince, r.lastStreamAt
+	}
+	return r.phase, r.phaseTool, r.phaseSince, r.lastStreamAt
+}
+
+func (r *Runner) setPhase(phase, toolName string) {
+	now := time.Now()
+	r.mu.Lock()
+	r.phase = phase
+	r.phaseTool = toolName
+	r.phaseSince = now
+	r.mu.Unlock()
+}
+
+func (r *Runner) touchStream() {
+	now := time.Now()
+	r.mu.Lock()
+	if r.phase != PhaseLLMStreaming {
+		r.phase = PhaseLLMStreaming
+		r.phaseTool = ""
+		r.phaseSince = now
+	}
+	r.lastStreamAt = now
 	r.mu.Unlock()
 }
 
@@ -282,6 +340,8 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string, opts ...TurnOpti
 	finishTurn := func(reason string, turnErr error) (TurnResult, error) {
 		r.mu.Lock()
 		r.accepting = false
+		r.phase = PhaseIdle
+		r.phaseTool = ""
 		var undelivered []string
 		for _, msg := range r.pending {
 			undelivered = append(undelivered, msg.InputID)
@@ -419,6 +479,11 @@ func (r *Runner) runStep(ctx context.Context, turnID, step int) (done bool, assi
 	}
 
 	// 7. 并发执行全部 tool_calls，按原始调用顺序写入 tool.result；异常或取消时补写失败结果。
+	toolNames := make([]string, 0, len(assistantMsg.ToolCalls))
+	for _, tc := range assistantMsg.ToolCalls {
+		toolNames = append(toolNames, tc.Name)
+	}
+	r.setPhase(PhaseToolRunning, strings.Join(toolNames, ","))
 	toolErr := r.executeToolsOrdered(ctx, turnID, step, assistantMsg.ToolCalls)
 	if toolErr != nil {
 		return false, &assistantMsg, usage, triggerStepPost(&assistantMsg, usage, toolErr)
@@ -440,6 +505,7 @@ type streamToolAcc struct {
 
 func (r *Runner) streamStep(ctx context.Context, client llm.Client, req llm.ChatRequest, turnID, step int) (session.AssistantMessage, llm.Usage, error) {
 	for {
+		r.setPhase(PhaseLLMRequesting, "")
 		stream, err := client.Stream(ctx, req)
 		if err != nil {
 			return session.AssistantMessage{}, llm.Usage{}, err
@@ -494,6 +560,7 @@ func (r *Runner) readStream(ctx context.Context, stream llm.Stream, turnID, step
 		if nextErr != nil {
 			return session.AssistantMessage{}, usage, nextErr
 		}
+		r.touchStream()
 
 		streamEv := r.newHookEvent(HookLLMStream, turnID, step)
 		seCopy := se

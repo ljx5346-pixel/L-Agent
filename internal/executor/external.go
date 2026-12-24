@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf16"
 
@@ -94,6 +96,16 @@ type ExternalRequest struct {
 	Follower *logwatch.Follower
 	// Contract 是本次执行的结果契约；nil 时按 dev-pro 六字段校验以兼容旧调用方。
 	Contract *ResultContract
+	// OnProbeReady 在外部子进程启动后回调，提供按需复核进程存活与 CPU 活跃度的探针函数。
+	OnProbeReady func(probe func(ctx context.Context) ProcessProbeResult)
+}
+
+// ProcessProbeResult 是外部执行器静默复核时的进程与 CPU 探针结果。
+type ProcessProbeResult struct {
+	Alive           bool
+	ActiveProcesses int
+	CPUActive       bool
+	Detail          string
 }
 
 // ExternalOutcome 是一次外部执行器调用的结果。
@@ -180,6 +192,13 @@ func RunExternal(ctx context.Context, req ExternalRequest) (*ExternalOutcome, er
 	j, err := startInJob(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("executor: 启动外部执行器 %s 失败: %w", name, err)
+	}
+	if req.OnProbeReady != nil {
+		pidFile := ""
+		if resolvedTpl.WSL {
+			pidFile = wslPidFilePath(req.LogPath)
+		}
+		req.OnProbeReady(makeExternalProbe(j, resolvedTpl.WSL, pidFile))
 	}
 
 	waitDone := make(chan error, 1)
@@ -323,7 +342,13 @@ func buildExternalCommand(name string, tpl Template, req ExternalRequest, forceS
 
 	// WSL 模板的提示词一律经临时文件投递，走脚本渲染，不再看 stdin_args。
 	if tpl.WSL {
-		return buildWSLCommand(tpl, program, slots, spec)
+		pidFileWSL := ""
+		if pidPath := wslPidFilePath(req.LogPath); pidPath != "" {
+			if converted, convErr := toWSLPath(pidPath); convErr == nil {
+				pidFileWSL = converted
+			}
+		}
+		return buildWSLCommand(tpl, program, slots, spec, pidFileWSL)
 	}
 
 	// stdin 两种投递方式不渲染 args：命令行取 stdin_args，提示词内容由调用方写入标准输入。
@@ -368,18 +393,180 @@ func buildStdinCommand(name string, tpl Template, slots *templateSlots, spec *ex
 
 // buildWSLCommand 让 WSL 直接启动登录 Bash。脚本只走标准输入，避免外层 shell 提前展开
 // 读取提示词的命令替换，把 dev-pro 约束里的换行和管道符解释成命令。
-func buildWSLCommand(tpl Template, program string, slots *templateSlots, spec *externalCommand) (*externalCommand, error) {
+func buildWSLCommand(tpl Template, program string, slots *templateSlots, spec *externalCommand, pidFileWSL string) (*externalCommand, error) {
 	inner, err := renderArgs(stripWSLShellPrefix(tpl.Args), slots.values, slots.multi)
 	if err != nil {
 		return nil, err
 	}
-	script, err := buildWSLScript(tpl, program, slots.values[phProject], inner, slots.wslPromptFile)
+	script, err := buildWSLScript(tpl, program, slots.values[phProject], inner, slots.wslPromptFile, pidFileWSL)
 	if err != nil {
 		return nil, err
 	}
 	spec.args = []string{"--exec", "bash", "-l", "-s", "--"}
 	spec.stdin = script
 	return spec, nil
+}
+
+func wslPidFilePath(logPath string) string {
+	trimmed := strings.TrimSpace(logPath)
+	if trimmed == "" {
+		return ""
+	}
+	return trimmed + ".wslpid"
+}
+
+const (
+	probeSampleInterval = 2 * time.Second
+	// 10ms（单位 100ns），低于此值认为采样窗口内进程树基本没有消耗 CPU。
+	winCPUActiveThreshold = 100_000
+)
+
+// makeExternalProbe 构造外部执行器的按需活性探针：
+// Windows 原生执行器直接查询 Job Object 进程数与 CPU 增量；
+// WSL 执行器优先在 Linux 侧通过 /proc 查询该 PID 进程树的存活数与 CPU jiffies 增量，失败时回退到 Windows Job Object。
+func makeExternalProbe(j *job, isWSL bool, pidFile string) func(ctx context.Context) ProcessProbeResult {
+	return func(ctx context.Context) ProcessProbeResult {
+		if isWSL && pidFile != "" {
+			if res, ok := probeWSLProcessTree(ctx, pidFile); ok {
+				return res
+			}
+		}
+		return probeWindowsJob(ctx, j)
+	}
+}
+
+func probeWindowsJob(ctx context.Context, j *job) ProcessProbeResult {
+	procs1, cpu1, ok := j.queryAccounting()
+	if !ok {
+		return ProcessProbeResult{Alive: false, Detail: "作业句柄已关闭或无法查询"}
+	}
+	if procs1 == 0 {
+		return ProcessProbeResult{Alive: false, ActiveProcesses: 0, Detail: "作业内已无存活进程"}
+	}
+	timer := time.NewTimer(probeSampleInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ProcessProbeResult{Alive: true, ActiveProcesses: int(procs1), CPUActive: true, Detail: "探测被取消"}
+	case <-timer.C:
+	}
+	procs2, cpu2, ok := j.queryAccounting()
+	if !ok || procs2 == 0 {
+		return ProcessProbeResult{Alive: false, ActiveProcesses: 0, Detail: "采样结束时作业内已无存活进程"}
+	}
+	delta := cpu2 - cpu1
+	cpuActive := delta >= winCPUActiveThreshold
+	detail := fmt.Sprintf("存活进程 %d，2s 内 CPU 耗时 %.1fms", procs2, float64(delta)/10000.0)
+	return ProcessProbeResult{
+		Alive:           true,
+		ActiveProcesses: int(procs2),
+		CPUActive:       cpuActive,
+		Detail:          detail,
+	}
+}
+
+// probeWSLProcessTree 通过 wsl.exe 轻量采样 Linux 侧进程树的存活进程数与 CPU jiffies 增量。
+// 仅在静默达到阈值时触发，平时不产生额外 WSL 调用。
+func probeWSLProcessTree(ctx context.Context, pidFile string) (ProcessProbeResult, bool) {
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return ProcessProbeResult{}, false
+	}
+	pidStr := strings.TrimSpace(string(raw))
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return ProcessProbeResult{}, false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	// 在 Linux 侧采样两次（间隔 2s）：遍历以 root PID 为根的进程树，累加 /proc/<p>/stat 第 14、15 项（utime+stime）。
+	script := fmt.Sprintf(`
+sample() {
+  local root=%d
+  if [ ! -d "/proc/$root" ]; then
+    echo "0 0"
+    return
+  fi
+  awk -v root="$root" '
+  BEGIN {
+    cmd = "ps -eo pid=,ppid="
+    while ((cmd | getline line) > 0) {
+      split(line, a)
+      p = a[1]+0; pp = a[2]+0
+      if (p > 0) parent[p] = pp
+    }
+    close(cmd)
+    in_tree[root] = 1
+    changed = 1
+    while (changed) {
+      changed = 0
+      for (p in parent) {
+        if (!(p in in_tree) && (parent[p] in in_tree)) {
+          in_tree[p] = 1
+          changed = 1
+        }
+      }
+    }
+    cnt = 0; cpu = 0
+    for (p in in_tree) {
+      f = "/proc/" p "/stat"
+      if ((getline st < f) > 0) {
+        close(f)
+        sub(/^[^)]*\) /, "", st)
+        split(st, flds)
+        cnt++
+        cpu += flds[12] + flds[13]
+      }
+    }
+    printf "%%d %%d\n", cnt, cpu
+  }'
+}
+s1=$(sample)
+c1=${s1%% *}
+if [ "$c1" = "0" ]; then
+  echo "0 0 0"
+  exit 0
+fi
+sleep 2
+s2=$(sample)
+echo "$s1 $s2"
+`, pid)
+
+	cmd := exec.CommandContext(probeCtx, "wsl.exe", "--exec", "bash", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	out, err := cmd.Output()
+	if err != nil {
+		return ProcessProbeResult{}, false
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) < 3 {
+		return ProcessProbeResult{}, false
+	}
+	if fields[0] == "0" {
+		return ProcessProbeResult{Alive: false, ActiveProcesses: 0, Detail: fmt.Sprintf("WSL 进程树（PID %d）已退出", pid)}, true
+	}
+	if len(fields) < 4 {
+		return ProcessProbeResult{}, false
+	}
+	cpu1, err1 := strconv.ParseInt(fields[1], 10, 64)
+	procs2, err2 := strconv.Atoi(fields[2])
+	cpu2, err3 := strconv.ParseInt(fields[3], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return ProcessProbeResult{}, false
+	}
+	if procs2 == 0 {
+		return ProcessProbeResult{Alive: false, ActiveProcesses: 0, Detail: fmt.Sprintf("WSL 进程树（PID %d）采样结束时已退出", pid)}, true
+	}
+	delta := cpu2 - cpu1
+	cpuActive := delta > 0
+	detail := fmt.Sprintf("WSL 存活进程 %d（根 PID %d），2s 内 CPU 增量 %d jiffies", procs2, pid, delta)
+	return ProcessProbeResult{
+		Alive:           true,
+		ActiveProcesses: procs2,
+		CPUActive:       cpuActive,
+		Detail:          detail,
+	}, true
 }
 
 // splitCoord 把整段下发坐标切分为参数表。

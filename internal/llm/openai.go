@@ -36,6 +36,20 @@ type openAIRequest struct {
 	MaxTokens       int               `json:"max_tokens,omitempty"`
 	Temperature     *float64          `json:"temperature,omitempty"`
 	Stop            []string          `json:"stop,omitempty"`
+	// Thinking 是 DeepSeek 专属扩展字段：显式开关思考模式。
+	// DeepSeek 官方文档（thinking_mode）明确要求关闭思考需要
+	// {"thinking":{"type":"disabled"}}，仅传 reasoning_effort 不保证真正关闭；
+	// 仅在目标模型为 DeepSeek 系列时才序列化该字段，避免污染其他 OpenAI 协议供应商的请求体。
+	Thinking *openAIThinking `json:"thinking,omitempty"`
+}
+
+type openAIThinking struct {
+	Type string `json:"type"`
+}
+
+// isDeepSeekModel 判断目标模型名是否属于 DeepSeek 系列（大小写不敏感）。
+func isDeepSeekModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "deepseek")
 }
 
 type openAIStreamOpts struct {
@@ -94,6 +108,19 @@ func (c *OpenAIClient) Stream(ctx context.Context, req ChatRequest) (Stream, err
 		MaxTokens:       req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stop:            req.Stop,
+	}
+	// DeepSeek 思考开关：reasoning_effort 为空或 none 时必须显式下发
+	// thinking:disabled，否则 DeepSeek 按文档默认即为思考模式、强度 high，
+	// 仅凭空缺的 reasoning_effort 字段不保证关闭思考。
+	// 非 none 档位则显式 enabled，避免依赖服务端缺省行为。
+	if isDeepSeekModel(req.Model) {
+		effort := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+		if effort == "" || effort == "none" || effort == "off" {
+			payload.Thinking = &openAIThinking{Type: "disabled"}
+			payload.ReasoningEffort = "" // DeepSeek 关闭思考时不应再传 reasoning_effort
+		} else {
+			payload.Thinking = &openAIThinking{Type: "enabled"}
+		}
 	}
 
 	bodyBytes, err := json.Marshal(payload)

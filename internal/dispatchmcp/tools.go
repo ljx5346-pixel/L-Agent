@@ -69,11 +69,12 @@ type taskListInput struct {
 }
 
 type taskWaitInput struct {
-	RunID         string   `json:"runId,omitempty" jsonschema:"单条等待的任务 runId，可与 runIds 合并"`
-	RunIDs        []string `json:"runIds,omitempty" jsonschema:"批量等待的任务 runId 列表（最多 100 条）"`
-	Mode          string   `json:"mode,omitempty" jsonschema:"等待模式：all（默认，全部完成）或 any（任意一条完成即返回）"`
-	TimeoutSec    int      `json:"timeoutSec,omitempty" jsonschema:"等待限时秒数（0..86400）；0 或省略表示等待直到满足条件或调用取消"`
-	IncludeResult *bool    `json:"includeResult,omitempty" jsonschema:"已完成记录是否附带结果文件原文，默认 true"`
+	RunID           string   `json:"runId,omitempty" jsonschema:"单条等待的任务 runId，可与 runIds 合并"`
+	RunIDs          []string `json:"runIds,omitempty" jsonschema:"批量等待的任务 runId 列表（最多 100 条）"`
+	Mode            string   `json:"mode,omitempty" jsonschema:"等待模式：all（默认，全部完成）或 any（任意一条完成即返回）"`
+	TimeoutSec      int      `json:"timeoutSec,omitempty" jsonschema:"等待限时秒数（0..86400）；0 或省略表示等待直到满足条件或调用取消"`
+	StallTimeoutSec *int     `json:"stallTimeoutSec,omitempty" jsonschema:"静默卡死探测阈值秒数（0..86400）；省略默认 300 秒（5 分钟，外部执行器会复核进程存活与 CPU 活跃度），0 表示关闭静默探测"`
+	IncludeResult   *bool    `json:"includeResult,omitempty" jsonschema:"已完成记录是否附带结果文件原文，默认 true"`
 }
 
 type taskCancelInput struct {
@@ -196,22 +197,26 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_wait",
-		Description: "挂起等待当前绑定工作区内的单条或多条任务（runId 或 runIds）进入终态，不阻塞其他查询或取消调用；mode 取 all（默认）或 any，timeoutSec 限时等待，includeResult 控制是否附带结果原文（默认 true）。取消等待不会取消目标任务。",
+		Description: "挂起等待当前绑定工作区内的单条或多条任务（runId 或 runIds）进入终态，不阻塞其他查询或取消调用；mode 取 all（默认）或 any，timeoutSec 限时等待，includeResult 控制是否附带结果原文（默认 true）。内置活性探测：若 self 任务等待人工审批/提问、流式僵死，或外部执行器（含 agy-wsl）连续 stallTimeoutSec（默认 300 秒）无输出且进程已死或 CPU 无活跃，将提前返回 stalled=true、probeReason 与 pending[].health 诊断信息（不会自动取消目标任务）。",
 	}, func(ctx context.Context, in taskWaitInput) (any, error) {
 		if err := validateWaitBounds(in.RunID, in.RunIDs, in.Mode, in.TimeoutSec); err != nil {
 			return nil, err
+		}
+		if in.StallTimeoutSec != nil && (*in.StallTimeoutSec < 0 || *in.StallTimeoutSec > api.TaskMaxWaitTimeoutSec) {
+			return nil, rpc.InvalidParams(fmt.Sprintf("stallTimeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxWaitTimeoutSec, *in.StallTimeoutSec))
 		}
 		includeResult := true
 		if in.IncludeResult != nil {
 			includeResult = *in.IncludeResult
 		}
 		res, err := rpc.Call(ctx, c, api.TaskWait, api.TaskWaitParams{
-			WorkspacePath: workspace,
-			RunID:         strings.TrimSpace(in.RunID),
-			RunIDs:        in.RunIDs,
-			Mode:          strings.TrimSpace(in.Mode),
-			TimeoutSec:    in.TimeoutSec,
-			IncludeResult: &includeResult,
+			WorkspacePath:   workspace,
+			RunID:           strings.TrimSpace(in.RunID),
+			RunIDs:          in.RunIDs,
+			Mode:            strings.TrimSpace(in.Mode),
+			TimeoutSec:      in.TimeoutSec,
+			StallTimeoutSec: in.StallTimeoutSec,
+			IncludeResult:   &includeResult,
 		})
 		if err != nil {
 			return nil, err

@@ -914,6 +914,8 @@ type TaskRecord struct {
 	Seq int64 `json:"seq"`
 	// Reused 表示本次提交命中同一请求键的已有回执，未新建运行。
 	Reused bool `json:"reused"`
+	// Health 是运行中任务的实时活性快照，仅在 task.wait 等探活返回中按需填充。
+	Health *TaskHealth `json:"health,omitempty"`
 }
 
 // TaskUpdatedEvent 是 task.updated 的负载。

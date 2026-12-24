@@ -189,7 +189,7 @@ type dispatchRun struct {
 	logPath    string
 	resultPath string
 
-	// mu 保护以下可变字段：取消原因、日志句柄、流标识与运行句柄都可被取消路径并发访问。
+	// mu 保护以下可变字段：取消原因、日志句柄、流标识、运行句柄与活性探针状态都可被并发访问。
 	mu       sync.Mutex
 	streamID string
 	handle   *executorRun
@@ -202,6 +202,12 @@ type dispatchRun struct {
 	reason      string
 	// done 在运行收尾时关闭，供等待结果的调用方阻塞。
 	done chan struct{}
+	// 活性探针字段：供 task.wait 在任务静默期间复核运行状态与进程 CPU。
+	startedAt      time.Time
+	lastActivityAt time.Time
+	lastLogSnippet string
+	externalProbe  func(ctx context.Context) executor.ProcessProbeResult
+	nextProbeAt    time.Time
 }
 
 // setReason 记录本次下发的取消原因；只保留首次写入的原因。
@@ -295,6 +301,48 @@ func (r *dispatchRun) closeLog() {
 		_ = r.logFile.Close()
 		r.logFile = nil
 	}
+}
+
+// touchActivity 刷新运行态最后活跃时间，并可选记录最近一行非空日志摘要。
+func (r *dispatchRun) touchActivity(snippet string) {
+	now := time.Now()
+	trimmed := strings.TrimSpace(snippet)
+	if trimmed != "" {
+		trimmed = strings.Join(strings.Fields(trimmed), " ")
+		if runes := []rune(trimmed); len(runes) > 160 {
+			trimmed = string(runes[:159]) + "…"
+		}
+	}
+	r.mu.Lock()
+	r.lastActivityAt = now
+	if trimmed != "" {
+		r.lastLogSnippet = trimmed
+	}
+	// 有新输出后清除已推迟的下一次 CPU 复核窗口。
+	r.nextProbeAt = time.Time{}
+	r.mu.Unlock()
+}
+
+func (r *dispatchRun) setExternalProbe(probe func(ctx context.Context) executor.ProcessProbeResult) {
+	r.mu.Lock()
+	r.externalProbe = probe
+	r.mu.Unlock()
+}
+
+func (r *dispatchRun) activitySnapshot() (lastActivity time.Time, snippet string, handle *executorRun, probe func(ctx context.Context) executor.ProcessProbeResult, nextProbe time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last := r.lastActivityAt
+	if last.IsZero() {
+		last = r.startedAt
+	}
+	return last, r.lastLogSnippet, r.handle, r.externalProbe, r.nextProbeAt
+}
+
+func (r *dispatchRun) deferNextProbe(until time.Time) {
+	r.mu.Lock()
+	r.nextProbeAt = until
+	r.mu.Unlock()
 }
 
 // dispatchService 承接切片下发：创建 executor 会话、实时落盘日志、校验结构化结果，
@@ -950,12 +998,15 @@ type dispatchStartParams struct {
 
 // startReservedRun 在运行记录已持久化后创建实际执行：先登记运行态，再按执行器类型启动。
 func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispatch, plan dispatchPlan, req dispatchRequest) error {
+	now := time.Now()
 	run := &dispatchRun{
-		runID:      rec.RunID,
-		timeout:    plan.timeout,
-		logPath:    rec.LogPath,
-		resultPath: rec.ResultPath,
-		done:       make(chan struct{}),
+		runID:          rec.RunID,
+		timeout:        plan.timeout,
+		logPath:        rec.LogPath,
+		resultPath:     rec.ResultPath,
+		done:           make(chan struct{}),
+		startedAt:      now,
+		lastActivityAt: now,
 	}
 	// 外部执行器由 RunExternal 自己打开日志文件并逐行追加，此处只给 self 路径预建句柄，
 	// 避免两个句柄同时写同一文件造成内容交错。
@@ -1128,6 +1179,13 @@ func (s *dispatchService) startSelfRun(ctx context.Context, run *dispatchRun, p 
 		Prompt:        p.prompt,
 		Contract:      p.contract,
 		OnActivity: func(sig activitySignal) {
+			snippet := ""
+			if sig.IsDelta {
+				snippet = sig.Delta
+			} else if !sig.WaitChanged {
+				snippet = sig.Event.Type
+			}
+			run.touchActivity(snippet)
 			select {
 			case activity <- struct{}{}:
 			default:
@@ -1216,19 +1274,22 @@ func (s *dispatchService) startExternalRun(ctx context.Context, run *dispatchRun
 		defer close(run.done)
 		defer cancel()
 		outcome, runErr := executor.RunExternal(runState, executor.ExternalRequest{
-			Kind:        executor.ExternalKind(p.executor),
-			Registry:    p.registry,
-			Coord:       p.coord,
-			ProjectDir:  p.project,
-			Prompt:      preparedPrompt,
-			SchemaPath:  schemaPath,
-			Slice:       p.sliceID,
-			LogPath:     run.logPath,
-			ResultPath:  run.resultPath,
-			IdleTimeout: run.timeout,
-			Follower:    follower,
-			Contract:    p.contract,
+			Kind:         executor.ExternalKind(p.executor),
+			Registry:     p.registry,
+			Coord:        p.coord,
+			ProjectDir:   p.project,
+			Prompt:       preparedPrompt,
+			SchemaPath:   schemaPath,
+			Slice:        p.sliceID,
+			LogPath:      run.logPath,
+			ResultPath:   run.resultPath,
+			IdleTimeout:  run.timeout,
+			OnLine:       func(line string) { run.touchActivity(line) },
+			Follower:     follower,
+			Contract:     p.contract,
+			OnProbeReady: func(probe func(ctx context.Context) executor.ProcessProbeResult) { run.setExternalProbe(probe) },
 		})
+		run.setExternalProbe(nil)
 		run.setExternal(outcome, runErr)
 		s.finalizeExternal(run, outcome, runErr)
 	}()
@@ -1596,10 +1657,11 @@ func (s *dispatchService) finalize(run *dispatchRun, handle *executorRun) {
 func (s *dispatchService) finishRun(run *dispatchRun, finish store.DispatchFinish, stderr string) {
 	rec, updated, err := s.d.dispatches.FinishIfActive(context.Background(), run.runID, finish)
 	if err != nil {
-		// 终态写库失败：释放执行资源与 WIP，保留原 runId，不发布成功事件。
+		// 终态写库失败：释放执行资源与 WIP，保留原 runId，唤醒等待者防止 task.wait 死等，不发布成功事件。
 		s.logger.Warn("写回下发终态失败，不发布终态事件", "run", run.runID, "err", err)
 		run.closeLog()
 		s.releaseRun(run.runID)
+		s.notifyWaiters(run.runID)
 		s.triggerQueued(run.record.WorkspacePath)
 		s.notifyStatus()
 		return

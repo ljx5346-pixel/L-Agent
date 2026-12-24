@@ -515,7 +515,18 @@ func (e *Engine) attempt(ctx context.Context, cand Candidate, req llm.ChatReques
 		return nil, nil, fmt.Errorf("%w: %s", core.ErrProviderNotFound, cand.Provider)
 	}
 	if req.ReasoningEffort != "" {
-		_, req.ReasoningEffort = TranslateReasoningEffort(req.ReasoningEffort, cand.efforts)
+		outcome, applied := TranslateReasoningEffort(req.ReasoningEffort, cand.efforts)
+		if outcome == "unexpressible" {
+			// 若调用方显式要求关闭思考（none/off），而目标渠道未在档位表声明 off，
+			// 仍向下游透传 "off"，避免下游把空串当成「未指定」而自动补回默认 high 档。
+			if rank, ok := ReasoningRankOf(strings.ToLower(strings.TrimSpace(req.ReasoningEffort))); ok && rank == 0 {
+				req.ReasoningEffort = "off"
+			} else {
+				req.ReasoningEffort = ""
+			}
+		} else {
+			req.ReasoningEffort = applied
+		}
 	}
 	exhausted := make(map[string]struct{})
 	opts, _ := ctx.Value(retryOptionsKey{}).(RetryOptions)

@@ -1,23 +1,17 @@
 /**
  * 可复用三档余量与资源包明细组件（对照 JetHub CreditBalanceRow）：
  * 独立展示 永久（绿色）/ 长期（黄色）/ 临期（红色 + 最早到期倒计时）及周期余额，
- * 严格按账号自身单位隔离展示、不做跨单位混加；悬停展示整行明细，点击包数查看全部资源包。
+ * 严格按账号自身单位隔离展示、不做跨单位混加；悬停展示整行明细与资源包概况（失效包保留最近三个）。
  */
 import { formatUnitSuffix } from './quota';
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useMemo } from 'react';
 import type { QuotaInfo, QuotaPackage } from '../../api/types';
-import { Package } from '../../components';
 
 export interface CreditBalanceChipsProps {
   quota: QuotaInfo | null;
   children?: ReactNode;
   windowDays?: number;
   now: number;
-}
-
-interface PopoverPos {
-  left: number;
-  top: number;
 }
 
 function pad2(value: number): string {
@@ -72,67 +66,7 @@ function sortPackages(packages: readonly QuotaPackage[], now: number): QuotaPack
   });
 }
 
-function computePopoverPosition(trigger: HTMLElement): PopoverPos {
-  const rect = trigger.getBoundingClientRect();
-  const estWidth = 340;
-  const estHeight = 240;
-  const left = Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - estWidth - 12));
-  const fitsBelow = rect.bottom + 6 + estHeight <= window.innerHeight - 12;
-  const top = fitsBelow
-    ? rect.bottom + 6
-    : Math.max(12, rect.top - estHeight - 6);
-  return { left, top };
-}
-
 export function CreditBalanceChips({ quota, now, children, windowDays }: CreditBalanceChipsProps) {
-  const [pinned, setPinned] = useState(false);
-  const [pos, setPos] = useState<PopoverPos>({ left: 12, top: 12 });
-
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
-  const open = pinned;
-
-  const updatePosition = useCallback(() => {
-    if (triggerRef.current) {
-      setPos(computePopoverPosition(triggerRef.current));
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    updatePosition();
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (
-        (triggerRef.current && triggerRef.current.contains(target)) ||
-        (popoverRef.current && popoverRef.current.contains(target))
-      ) {
-        return;
-      }
-      setPinned(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setPinned(false);
-      }
-    };
-    const onScrollOrResize = () => {
-      updatePosition();
-    };
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('resize', onScrollOrResize);
-    window.addEventListener('scroll', onScrollOrResize, true);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('resize', onScrollOrResize);
-      window.removeEventListener('scroll', onScrollOrResize, true);
-    };
-  }, [open, updatePosition]);
-
   const packages = useMemo(
     () => (quota && Array.isArray(quota.packages) ? sortPackages(quota.packages, now) : []),
     [quota, now],
@@ -202,7 +136,7 @@ export function CreditBalanceChips({ quota, now, children, windowDays }: CreditB
         windowDays === undefined ? '临期 = 已进入临期窗口，优先消耗' : `临期 = 距扣费截止不足 ${windowDays} 天，优先消耗`,
       ].join('\n')
     : '';
-  // 与 JetHub 一致，悬停仅保留最近三个失效包，点击包数仍可查看全部。
+  // 悬停仅保留最近三个失效包，避免过期记录过长。
   const inactive = packages.filter((pkg) => !pkg.active || (pkg.expiresAt > 0 && pkg.expiresAt <= now))
     .sort((a, b) => b.expiresAt - a.expiresAt);
   const active = packages.filter((pkg) => pkg.active && (pkg.expiresAt <= 0 || pkg.expiresAt > now));
@@ -222,80 +156,10 @@ export function CreditBalanceChips({ quota, now, children, windowDays }: CreditB
   // 浏览器优先显示子元素的 title，分档和金额共用外层全文。
   return (
     <div className="ma-providers__balance-tiers" title={title}>
-      <div className="ma-providers__balance-total">
-        {children}
-        {packages.length > 0 && (
-          <button
-            ref={triggerRef}
-            type="button"
-            className={['ma-providers__pkg-trigger', pinned ? 'ma-providers__pkg-trigger--active' : '']
-              .filter(Boolean)
-              .join(' ')}
-            aria-expanded={open}
-            aria-label={`查看资源包明细（可用 ${availablePackages.length} / 共 ${packages.length} 个）`}
-            onClick={(event) => {
-              event.stopPropagation();
-              updatePosition();
-              setPinned((prev) => !prev);
-            }}
-          >
-            <Package size={11} />
-            <span>{availablePackages.length > 0 ? `${availablePackages.length} 包` : `${packages.length} 包`}</span>
-          </button>
-        )}
-      </div>
+      {children ? <div className="ma-providers__balance-total">{children}</div> : null}
       {tiers.map(({ key, text }) => (
         <span key={key} className={`ma-providers__balance-tier-chip ma-providers__balance-tier-chip--${key}`}>{text}</span>
       ))}
-
-      {open && packages.length > 0 && (
-        <div
-          ref={popoverRef}
-          className="ma-providers__pkg-popover"
-          role="dialog"
-          title=""
-          aria-label="资源包明细"
-          style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
-        >
-          <div className="ma-providers__pkg-popover-head">
-            <strong>资源包明细</strong>
-            <span>
-              可用 {availablePackages.length} / 共 {packages.length} 个
-            </span>
-          </div>
-          <ul className="ma-providers__pkg-list">
-            {packages.map((pkg, idx) => {
-              const expired = pkg.expiresAt > 0 && pkg.expiresAt <= now;
-              const available = pkg.active && pkg.remaining > 0 && !expired;
-              const expiryLabel =
-                pkg.expiresAt > 0
-                  ? `${formatDateTime(pkg.expiresAt)} · ${expired ? '已过期' : `${formatDuration(pkg.expiresAt - now)}后到期`}`
-                  : '无到期时间（永久）';
-              return (
-                <li
-                  key={`${pkg.name}-${pkg.expiresAt}-${idx}`}
-                  className={['ma-providers__pkg-item', available ? '' : 'ma-providers__pkg-item--inactive']
-                    .filter(Boolean)
-                    .join(' ')}
-                >
-                  <div className="ma-providers__pkg-row">
-                    <span className="ma-providers__pkg-name">{pkg.name || '资源包'}</span>
-                    <span className="ma-providers__pkg-amount">
-                      {pkg.total > 0
-                        ? `${formatAmount(pkg.remaining)} / ${formatAmount(pkg.total)}${unitSuffix}`
-                        : `${formatAmount(pkg.remaining)}${unitSuffix}`}
-                    </span>
-                  </div>
-                  <div className="ma-providers__pkg-meta">
-                    <span className={expired ? 'ma-providers__pkg-expired' : undefined}>{expiryLabel}</span>
-                    {!pkg.active && <span className="ma-providers__pkg-badge">已失效</span>}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      )}
     </div>
   );
 }

@@ -10,8 +10,16 @@ import (
 	"time"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
+	"github.com/ljx5346-pixel/L-Agent/internal/core"
 	"github.com/ljx5346-pixel/L-Agent/internal/rpc"
 	"github.com/ljx5346-pixel/L-Agent/internal/store"
+)
+
+const (
+	// taskWaitProbeInterval 是 task.wait 巡检待等任务活性的周期。
+	taskWaitProbeInterval = 5 * time.Second
+	// taskSelfStreamStallThreshold 是 self 执行器处于 llm_streaming 阶段但零字节到达的僵死阈值。
+	taskSelfStreamStallThreshold = 120 * time.Second
 )
 
 // taskWaiter 表示一条挂起中的任务等待监听。
@@ -108,6 +116,10 @@ func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, s
 	if err != nil {
 		return api.TaskWaitResult{}, err
 	}
+	stallTimeout, err := normalizeStallTimeout(p.StallTimeoutSec)
+	if err != nil {
+		return api.TaskWaitResult{}, err
+	}
 
 	workspacePath, err := resolveWaitWorkspace(p.WorkspacePath, scope)
 	if err != nil {
@@ -167,6 +179,18 @@ func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, s
 		}, nil
 	}
 
+	// 进入阻塞等待前先做一次即时活性核对（如任务已处于等人工审批/提问，或句柄已失联），
+	// 避免白等一个巡检周期。
+	if reason := s.probePendingTasks(ctx, pending, stallTimeout); reason != "" {
+		return api.TaskWaitResult{
+			Mode:        mode,
+			Completed:   completed,
+			Pending:     pending,
+			Stalled:     true,
+			ProbeReason: reason,
+		}, nil
+	}
+
 	var (
 		timer     *time.Timer
 		timeoutCh <-chan time.Time
@@ -176,6 +200,9 @@ func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, s
 		defer timer.Stop()
 		timeoutCh = timer.C
 	}
+
+	probeTicker := time.NewTicker(taskWaitProbeInterval)
+	defer probeTicker.Stop()
 
 	for {
 		select {
@@ -191,12 +218,43 @@ func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, s
 					Pending:   pending,
 				}, nil
 			}
+			if reason := s.probePendingTasks(ctx, pending, stallTimeout); reason != "" {
+				return api.TaskWaitResult{
+					Mode:        mode,
+					Completed:   completed,
+					Pending:     pending,
+					Stalled:     true,
+					ProbeReason: reason,
+				}, nil
+			}
+		case <-probeTicker.C:
+			completed, pending, err = inspect(ctx)
+			if err != nil {
+				return api.TaskWaitResult{}, err
+			}
+			if waitSatisfied(mode, completed, pending) {
+				return api.TaskWaitResult{
+					Mode:      mode,
+					Completed: completed,
+					Pending:   pending,
+				}, nil
+			}
+			if reason := s.probePendingTasks(ctx, pending, stallTimeout); reason != "" {
+				return api.TaskWaitResult{
+					Mode:        mode,
+					Completed:   completed,
+					Pending:     pending,
+					Stalled:     true,
+					ProbeReason: reason,
+				}, nil
+			}
 		case <-timeoutCh:
 			// 限时到达后再复查一次，若恰好已有任务在边界完成，按已完成结果返回，不丢回执。
 			completed, pending, err = inspect(context.WithoutCancel(ctx))
 			if err != nil {
 				return api.TaskWaitResult{}, err
 			}
+			s.attachHealthSnapshots(pending)
 			return api.TaskWaitResult{
 				Mode:      mode,
 				Completed: completed,
@@ -322,6 +380,196 @@ func normalizeWaitTimeout(timeoutSec int) (time.Duration, error) {
 		return 0, rpc.InvalidParams(fmt.Sprintf("timeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxWaitTimeoutSec, timeoutSec))
 	}
 	return time.Duration(timeoutSec) * time.Second, nil
+}
+
+func normalizeStallTimeout(stallSec *int) (time.Duration, error) {
+	if stallSec == nil {
+		return time.Duration(api.TaskDefaultStallTimeoutSec) * time.Second, nil
+	}
+	if *stallSec < 0 || *stallSec > api.TaskMaxWaitTimeoutSec {
+		return 0, rpc.InvalidParams(fmt.Sprintf("stallTimeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxWaitTimeoutSec, *stallSec))
+	}
+	return time.Duration(*stallSec) * time.Second, nil
+}
+
+// probePendingTasks 逐条评估未完成任务的活性，填入 rec.Health；
+// 任一条命中 orphaned、waiting_input 或 stalled 时返回对应原因，驱动 task.wait 提前返回。
+func (s *dispatchService) probePendingTasks(ctx context.Context, pending []api.TaskRecord, stallTimeout time.Duration) string {
+	triggerReason := ""
+	for i := range pending {
+		health := s.probeSingleTask(ctx, pending[i], stallTimeout)
+		pending[i].Health = &health
+		if triggerReason == "" {
+			switch health.State {
+			case api.TaskHealthOrphaned, api.TaskHealthWaitingInput, api.TaskHealthStalled:
+				triggerReason = health.State
+			}
+		}
+	}
+	return triggerReason
+}
+
+// attachHealthSnapshots 为超时返回时的 pending 任务补充轻量活性快照（不做阻塞式 CPU 采样）。
+func (s *dispatchService) attachHealthSnapshots(pending []api.TaskRecord) {
+	for i := range pending {
+		h := s.probeSingleTask(context.Background(), pending[i], 0)
+		pending[i].Health = &h
+	}
+}
+
+func (s *dispatchService) probeSingleTask(ctx context.Context, rec api.TaskRecord, stallTimeout time.Duration) api.TaskHealth {
+	if rec.Status == store.DispatchStatusQueued {
+		return api.TaskHealth{
+			State:  api.TaskHealthQueued,
+			Phase:  "queued",
+			Detail: "任务排队中，等待前序任务释放并发名额",
+		}
+	}
+
+	s.mu.Lock()
+	run := s.runs[rec.RunID]
+	s.mu.Unlock()
+	if run == nil {
+		return api.TaskHealth{
+			State:  api.TaskHealthOrphaned,
+			Phase:  "orphaned",
+			Detail: "数据库状态仍为运行中，但服务内存中已无执行句柄（可能已异常终止或写回失败）",
+		}
+	}
+
+	now := time.Now()
+	lastAct, snippet, handle, extProbe, nextProbeAt := run.activitySnapshot()
+	idle := now.Sub(lastAct)
+	if idle < 0 {
+		idle = 0
+	}
+	idleSec := int(idle / time.Second)
+
+	// 1. 内置 self 执行器：直接基于内部运行状态机精准判断。
+	if handle != nil && handle.run != nil {
+		pendingStatus := handle.run.pendingStatus()
+		if pendingStatus == store.SessionStatusWaitingApproval {
+			return api.TaskHealth{
+				State:          api.TaskHealthWaitingInput,
+				Phase:          "waiting_approval",
+				IdleSec:        idleSec,
+				LastLogSnippet: snippet,
+				Detail:         "self 任务正在等待人工审批，需要用户处理后才能继续",
+			}
+		}
+		if pendingStatus == store.SessionStatusWaitingInput {
+			return api.TaskHealth{
+				State:          api.TaskHealthWaitingInput,
+				Phase:          "waiting_question",
+				IdleSec:        idleSec,
+				LastLogSnippet: snippet,
+				Detail:         "self 任务正在等待人工回答提问，需要用户处理后才能继续",
+			}
+		}
+
+		phase := "running"
+		toolName := ""
+		var lastStream time.Time
+		handle.run.mu.Lock()
+		runner := handle.run.runner
+		handle.run.mu.Unlock()
+		if runner != nil {
+			phase, toolName, _, lastStream = runner.RuntimePhase()
+		}
+		phaseLabel := phase
+		if phase == core.PhaseToolRunning && toolName != "" {
+			phaseLabel = phase + ":" + toolName
+		}
+
+		// 流式接收阶段：若超过流僵死阈值（min(stallTimeout, 120s)）无任何流事件到达，直接判流僵死。
+		if stallTimeout > 0 && phase == core.PhaseLLMStreaming && !lastStream.IsZero() {
+			streamLimit := taskSelfStreamStallThreshold
+			if stallTimeout < streamLimit {
+				streamLimit = stallTimeout
+			}
+			if streamIdle := now.Sub(lastStream); streamIdle >= streamLimit {
+				return api.TaskHealth{
+					State:          api.TaskHealthStalled,
+					Phase:          phaseLabel,
+					IdleSec:        int(streamIdle / time.Second),
+					LastLogSnippet: snippet,
+					Detail:         fmt.Sprintf("self 任务处于流式接收阶段，已连续 %d 秒未收到任何流式数据，疑似连接僵死", int(streamIdle/time.Second)),
+				}
+			}
+		}
+		// 其他阶段（如工具执行/等待模型响应）超过静默阈值时报告疑似卡死。
+		if stallTimeout > 0 && idle >= stallTimeout {
+			return api.TaskHealth{
+				State:          api.TaskHealthStalled,
+				Phase:          phaseLabel,
+				IdleSec:        idleSec,
+				LastLogSnippet: snippet,
+				Detail:         fmt.Sprintf("self 任务在阶段 %s 下已连续 %d 秒无活动", phaseLabel, idleSec),
+			}
+		}
+		return api.TaskHealth{
+			State:          api.TaskHealthActive,
+			Phase:          phaseLabel,
+			IdleSec:        idleSec,
+			LastLogSnippet: snippet,
+		}
+	}
+
+	// 2. 外部执行器（含 agy-wsl / agy / codex / claude）：
+	// 未达静默阈值直接判活跃；达到静默阈值后，复核进程存活与 CPU 活跃度再做判定。
+	if stallTimeout > 0 && idle >= stallTimeout && (nextProbeAt.IsZero() || !now.Before(nextProbeAt)) {
+		if extProbe != nil {
+			res := extProbe(ctx)
+			alive := res.Alive
+			cpuActive := res.CPUActive
+			if !res.Alive {
+				return api.TaskHealth{
+					State:          api.TaskHealthOrphaned,
+					Phase:          "exited",
+					IdleSec:        idleSec,
+					ProcessAlive:   &alive,
+					LastLogSnippet: snippet,
+					Detail:         "外部执行器进程树已退出但任务尚未收尾：" + res.Detail,
+				}
+			}
+			if res.CPUActive {
+				// 进程树仍在消耗 CPU（例如长编译/打包/测试），不算卡死，顺延下一个静默窗口后再复核。
+				run.deferNextProbe(now.Add(stallTimeout))
+				return api.TaskHealth{
+					State:          api.TaskHealthActive,
+					Phase:          "running_cpu_active",
+					IdleSec:        idleSec,
+					ProcessAlive:   &alive,
+					CPUActive:      &cpuActive,
+					LastLogSnippet: snippet,
+					Detail:         "静默复核确认进程仍在活跃工作：" + res.Detail,
+				}
+			}
+			return api.TaskHealth{
+				State:          api.TaskHealthStalled,
+				Phase:          "stalled",
+				IdleSec:        idleSec,
+				ProcessAlive:   &alive,
+				CPUActive:      &cpuActive,
+				LastLogSnippet: snippet,
+				Detail:         fmt.Sprintf("已连续 %d 秒无输出且采样期间 CPU 无活跃：%s", idleSec, res.Detail),
+			}
+		}
+		return api.TaskHealth{
+			State:          api.TaskHealthStalled,
+			Phase:          "stalled",
+			IdleSec:        idleSec,
+			LastLogSnippet: snippet,
+			Detail:         fmt.Sprintf("已连续 %d 秒无执行器输出（无可用进程探针）", idleSec),
+		}
+	}
+
+	return api.TaskHealth{
+		State:          api.TaskHealthActive,
+		Phase:          "running",
+		IdleSec:        idleSec,
+		LastLogSnippet: snippet,
+	}
 }
 
 // resolveWaitWorkspace 归一化等待绑定的工作区；作用域已绑定工作区时拒绝请求体篡改。

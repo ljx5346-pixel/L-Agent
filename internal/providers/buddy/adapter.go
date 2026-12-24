@@ -810,6 +810,11 @@ func (p *provider) resolveEffort(req llm.ChatRequest) string {
 	efforts, defaultEffort := p.effortsFor(model)
 	requested := strings.TrimSpace(req.ReasoningEffort)
 	if requested != "" {
+		// 显式要求关闭思考时直接省略 reasoning_effort（实测 DeepSeek 系不发该字段即 reasoning_tokens=0），
+		// 不回退到默认 high 档。
+		if strings.EqualFold(requested, "none") || strings.EqualFold(requested, "off") {
+			return ""
+		}
 		for _, effort := range efforts {
 			if effort == requested {
 				return requested

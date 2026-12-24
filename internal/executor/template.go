@@ -322,8 +322,13 @@ func toWSLPath(path string) (string, error) {
 // buildWSLScript 拼出 wsl.exe 里 bash 执行的脚本：先加载代理脚本，再进入项目目录 exec WSL 内层程序。
 // 内层程序与参数逐项加引号留在脚本里，因此不受 Windows 命令行转义影响；
 // 提示词只在 Bash 内作为单个参数传给执行器，正文不进入脚本。
-func buildWSLScript(tpl Template, program, projectWSL string, args []string, promptWSL string) (string, error) {
+// 若 pidFileWSL 非空，在 exec 前把当前 shell 的 Linux PID 写入该文件（exec 保持同 PID），
+// 供静默复核探针检查 WSL 侧进程树的存活与 CPU 活跃度。
+func buildWSLScript(tpl Template, program, projectWSL string, args []string, promptWSL, pidFileWSL string) (string, error) {
 	var sb strings.Builder
+	if pidFileWSL != "" {
+		sb.WriteString("printf '%s\\n' \"$$\" > " + shellQuote(pidFileWSL) + "\n")
+	}
 	if proxy := strings.TrimSpace(tpl.WSLProxyScript); proxy != "" {
 		// bash -l 只加载登录脚本；代理脚本按配置显式加载，缺失时继续执行以免整条下发被阻断。
 		ref := shellPathRef(proxy)
