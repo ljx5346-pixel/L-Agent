@@ -1,0 +1,4 @@
+.session-diff { overflow: auto; margin: 0; background: var(--inset); color: var(--text); font-family: var(--font-mono); }
+.session-diff > div { min-width: max-content; }
+.session-diff > div > span { display: inline-block; width: 3em; color: var(--dim); text-align: right; padding-right: var(--space-2); user-select: none; }
+.session-diff__add { background: var(--ok-soft); } .session-diff__remove { background: var(--err-soft); }

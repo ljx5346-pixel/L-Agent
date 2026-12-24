@@ -1,0 +1,6 @@
+.session-file-card { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); color: var(--text); }
+.session-file-card__type { padding: var(--space-1); border-radius: var(--radius-xs); background: var(--accent-soft); color: var(--accent); font-size: var(--font-size-xs); }
+.session-file-card__body { display: grid; min-width: 0; }
+.session-file-card__body > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-file-card small { color: var(--dim); }
+.session-file-card button { border: 0; background: transparent; color: var(--dim); cursor: pointer; }

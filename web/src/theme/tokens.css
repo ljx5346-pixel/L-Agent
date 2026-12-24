@@ -1,0 +1,149 @@
+/*
+ * MyAgent 语义色与现代设计令牌
+ * 保留全部 24 个既有语义色变量以保持向下兼容，并补充圆角阶梯、柔和阴影、半透明微光叠加与过渡时长令牌。
+ * 严格兼容「夜航（night）」与「纸白（paper）」双皮肤。
+ */
+
+:root,
+[data-theme='night'] {
+  color-scheme: dark;
+
+  /* 24 个语义色（夜航，默认深色皮肤） */
+  --bg: #0b0e14;
+  --chrome: #080a0f;
+  --panel: #121722;
+  --header: #171e2c;
+  --raised: #1e2636;
+  --inset: #080b10;
+  --pressed: #151c29;
+  --border: #232c3d;
+  --border-strong: #344158;
+  --text: #eef2f8;
+  --dim: #98a4b8;
+  --accent: #aba5ff;
+  --accent-edge: #8a83ef;
+  --on-accent: #041221;
+  --ok: #3ecf8e;
+  --ok-bg: #102a20;
+  --warn: #f5b942;
+  --on-warn: #241700;
+  --err: #f87171;
+  --err-edge: #c03939;
+  --on-err: #ffffff;
+  --err-bg: #2f1519;
+  --sel: #292943;
+  --scrim: rgba(4, 7, 13, 0.65);
+
+  /* 半透明表面与柔和状态叠加色（夜航） */
+  --hover: rgba(255, 255, 255, 0.05);
+  --accent-soft: rgba(171, 165, 255, 0.14);
+  --warn-soft: rgba(245, 185, 66, 0.14);
+  --err-soft: rgba(248, 113, 113, 0.14);
+  --ok-soft: rgba(62, 207, 142, 0.14);
+
+  /* 柔和层级阴影（夜航） */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
+  --shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+[data-theme='paper'] {
+  color-scheme: light;
+
+  /* 24 个语义色（纸白，浅色皮肤） */
+  --bg: #f1f2f7;
+  --chrome: #f5f6fa;
+  --panel: #ffffff;
+  --header: #f8f9fb;
+  --raised: #f1f3f6;
+  --inset: #f6f7f9;
+  --pressed: #e5e8ed;
+  --border: #e1e4ea;
+  --border-strong: #c8cdd6;
+  --text: #202337;
+  --dim: #656b80;
+  --accent: #574bd6;
+  --accent-edge: #473bbd;
+  --on-accent: #ffffff;
+  --ok: #15803d;
+  --ok-bg: #eaf7ef;
+  --warn: #b45309;
+  --on-warn: #ffffff;
+  --err: #dc2626;
+  --err-edge: #b91c1c;
+  --on-err: #ffffff;
+  --err-bg: #fef2f2;
+  --sel: #ebe9ff;
+  --scrim: rgba(15, 23, 42, 0.35);
+
+  /* 半透明表面与柔和状态叠加色（纸白） */
+  --hover: rgba(15, 23, 42, 0.04);
+  --accent-soft: rgba(87, 75, 214, 0.1);
+  --warn-soft: rgba(180, 83, 9, 0.1);
+  --err-soft: rgba(220, 38, 38, 0.1);
+  --ok-soft: rgba(21, 128, 61, 0.1);
+
+  /* 柔和层级阴影（纸白） */
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 14px 32px rgba(15, 23, 42, 0.12), 0 4px 10px rgba(15, 23, 42, 0.06);
+}
+
+:root {
+  /* 排版：界面使用 Segoe UI Variable 与微软雅黑 UI 回退，中文会话优先微软雅黑 UI，代码与终端优先 Cascadia Mono、Consolas */
+  --font-sans: 'Segoe UI Variable', 'Segoe UI Variable Text', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --font-chat: 'Microsoft YaHei UI', 'Segoe UI Variable', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+
+  /* 字号与字重阶梯：标题 16/600、正文 15/400、菜单控件 14/400、按钮标签 13/500、辅助与状态 12/400 */
+  --font-size-title: 16px;
+  --font-size-body: 15px;
+  --font-size-control: 14px;
+  --font-size-label: 13px;
+  --font-size-caption: 12px;
+  --font-size-xs: var(--font-size-caption);
+  --font-size-sm: var(--font-size-label);
+  --font-size-md: var(--font-size-control);
+  --font-size-lg: var(--font-size-title);
+  --font-weight-title: 600;
+  --font-weight-body: 400;
+  --font-weight-control: 400;
+  --font-weight-label: 500;
+  --font-weight-caption: 400;
+  --line-height: 1.6;
+  --line-height-tight: 1.45;
+
+  /* 圆角阶梯与线框 */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --border-width: 1px;
+  --focus-width: 2px;
+  --focus-offset: 2px;
+
+  /* 公共控件高度与焦点态 */
+  --control-height: 34px;
+  --control-height-sm: 30px;
+  --control-padding-x: 12px;
+  --focus-ring: 0 0 0 2px var(--accent-soft);
+
+  /* 过渡时长 */
+  --transition-fast: 120ms ease;
+  --transition-base: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* 间距 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* 层级（对应架构设计 7.8：停靠 < 浮动 < 浮层 < 通知） */
+  --z-docked: 1;
+  --z-floating: 100;
+  --z-overlay: 200;
+  --z-toast: 300;
+}

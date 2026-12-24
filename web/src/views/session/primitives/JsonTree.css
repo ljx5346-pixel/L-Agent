@@ -1,0 +1,5 @@
+.session-json { padding: var(--space-2); background: var(--inset); color: var(--text); font-family: var(--font-mono); overflow-wrap: anywhere; }
+.session-json header { display: flex; justify-content: flex-end; gap: var(--space-1); }
+.session-json button { border: 0; background: transparent; color: var(--dim); cursor: pointer; }
+.session-json__node .session-json__node { padding-left: var(--space-4); }
+.session-json__key { color: var(--accent); } .session-json__string { color: var(--ok); } .session-json__number { color: var(--warn); } .session-json__boolean, .session-json__null { color: var(--err); }

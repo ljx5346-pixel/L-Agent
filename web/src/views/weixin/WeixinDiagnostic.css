@@ -1,0 +1,74 @@
+/* 连接诊断展示：脱敏错误正文与可展开的诊断详情列表。 */
+
+.ma-weixin-diag {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  line-height: 1.7;
+}
+
+.ma-weixin-diag__message {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.ma-weixin-diag[data-warning='true'] .ma-weixin-diag__message {
+  color: var(--warn);
+}
+
+.ma-weixin-diag__details summary {
+  cursor: pointer;
+  color: var(--dim);
+}
+
+.ma-weixin-diag__list {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0;
+}
+
+.ma-weixin-diag__row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+}
+
+.ma-weixin-diag__row dt {
+  color: var(--dim);
+}
+
+.ma-weixin-diag__row dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.ma-weixin-diag__note {
+  margin: 0;
+  color: var(--dim);
+}
+
+.ma-weixin-diag__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.ma-weixin-diag__manual {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.ma-weixin-diag__manual textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background-color: var(--bg);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+  resize: vertical;
+}

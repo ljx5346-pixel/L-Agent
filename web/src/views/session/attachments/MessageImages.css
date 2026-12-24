@@ -1,0 +1,2 @@
+.session-message-attachments { display: grid; gap: var(--space-2); }
+.session-message-images { display: flex; flex-wrap: wrap; gap: var(--space-2); }

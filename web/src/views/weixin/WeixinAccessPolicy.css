@@ -1,0 +1,142 @@
+/* 账号访问策略编辑：私聊与群聊场景的模式、默认命令权限与用户条目。 */
+
+.ma-weixin-access {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.ma-weixin-access__state {
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  border-radius: var(--radius);
+  background-color: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-access__scene {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-4);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+}
+
+.ma-weixin-access__scene legend {
+  padding: 0 6px;
+}
+
+.ma-weixin-access__legend {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-access__controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-3);
+}
+
+.ma-weixin-access__unsupported {
+  display: grid;
+  gap: 4px;
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background-color: var(--inset);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-access__unsupported strong {
+  color: var(--text);
+}
+
+.ma-weixin-access__unsupported p {
+  margin: 0;
+}
+
+.ma-weixin-access__users {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.ma-weixin-access__users-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ma-weixin-access__users-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-access__add {
+  padding: 2px 10px;
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-access__empty {
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background-color: var(--inset);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-access__user-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ma-weixin-access__user-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px auto;
+  align-items: end;
+  gap: var(--space-2);
+}
+
+.ma-weixin-access__user-id input {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-access__delete {
+  padding: 8px 12px;
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-access__feedback {
+  margin: 0;
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-access__feedback[data-tone='success'] {
+  color: var(--ok);
+}
+
+.ma-weixin-access__feedback[data-tone='error'] {
+  color: var(--err);
+}
+
+.ma-weixin-access__actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .ma-weixin-access__user-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

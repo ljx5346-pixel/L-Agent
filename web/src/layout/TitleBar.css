@@ -1,0 +1,66 @@
+#root {
+  --titlebar-height: 32px;
+  padding-top: var(--titlebar-height);
+}
+
+.ma-titlebar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: calc(var(--z-toast) + 1);
+  height: var(--titlebar-height);
+  display: flex;
+  align-items: center;
+  padding-left: 10px;
+  gap: 4px;
+  background: var(--chrome);
+  color: var(--text);
+  box-shadow: inset 0 -1px var(--border);
+  user-select: none;
+}
+
+.ma-titlebar > svg { margin-right: 6px; }
+
+.ma-titlebar button {
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--dim);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 6px;
+  gap: 6px;
+}
+
+.ma-titlebar button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.ma-titlebar button:focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ma-titlebar .ma-titlebar__dir {
+  max-width: 35vw;
+  color: var(--text);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
+}
+
+.ma-titlebar__dir span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ma-titlebar__dir svg { flex: none; color: var(--dim); }
+.ma-titlebar__drag { flex: 1; height: 100%; touch-action: none; }
+.ma-titlebar__controls { display: flex; height: 100%; }
+.ma-titlebar__controls button { border-radius: 0; height: 100%; width: 44px; color: var(--text); }
+.ma-titlebar__controls button:focus-visible { outline-offset: -3px; }
+.ma-titlebar__controls button:last-child:hover { background: #c42b1c; color: white; }
+.ma-titlebar__controls svg { width: 12px; height: 12px; fill: none; stroke: currentColor; }

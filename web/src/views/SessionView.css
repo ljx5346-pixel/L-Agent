@@ -1,0 +1,1017 @@
+/*
+ * 会话窗口现代视觉样式
+ * 顶栏视图切换、对话/轨迹视图容器与输入区外框。对话流、输入卡片与轨迹视图各自在子模块维护样式。
+ * 严格只消费 tokens.css 设计令牌，兼容夜航与纸白双皮肤。
+ */
+
+.ma-session {
+  container-type: size;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--panel);
+  color: var(--text);
+  --conversation-width: 900px;
+}
+
+.ma-session__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ma-session__view-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: var(--space-2);
+  padding: 2px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--inset);
+}
+
+.ma-session__view-tab {
+  padding: 2px 10px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background-color: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ma-session__view-tab:hover {
+  color: var(--text);
+}
+
+.ma-session__view-tab--active {
+  background-color: var(--raised);
+  color: var(--text);
+}
+
+.ma-session__detail-toggle[aria-pressed='true'] {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ma-session__actions { position: relative; }
+
+.ma-session__flow {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 26px clamp(14px, 4cqi, 64px) 16px;
+}
+
+.ma-session__flow-inner {
+  min-height: 100%;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  max-width: var(--conversation-width);
+}
+
+.ma-session__trajectory {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ==================== 底部输入区外框 ==================== */
+.ma-session__jump {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  box-shadow: var(--shadow-md);
+}
+
+.ma-session__composer-wrap {
+  position: relative;
+  background-color: var(--panel);
+  flex-shrink: 0;
+}
+
+.ma-session__notice {
+  max-width: var(--conversation-width);
+  margin: 0 auto 4px;
+  color: var(--warn);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+  max-height: 15cqh;
+  overflow-y: auto;
+}
+
+@container (max-height: 480px) {
+  .ma-session__flow { padding: 10px 14px; }
+  .ma-session__flow-inner { gap: 12px; }
+}
+
+.ma-session__workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.ma-session__chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ma-session__chat { flex: 1; }
+.ma-session__state { flex: none; font-size: var(--font-size-sm); color: var(--dim); }
+
+.ma-session__model-info {
+  padding: 4px 12px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+
+/* ==================== 分组模型 / 档位选择弹窗 ==================== */
+.ma-session__model-dialog {
+  width: min(780px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+}
+
+.ma-session__model-dialog .ma-overlay__body {
+  min-height: 0;
+}
+
+.ma-session__model-help {
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+  line-height: 1.5;
+}
+
+.ma-session__model-dialog .ma-session__model-list {
+  max-height: none;
+  min-height: 120px;
+  scroll-padding-block: 8px;
+}
+
+.ma-session__model-toolbar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background-color: var(--header);
+  border-bottom: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+}
+
+.ma-session__model-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ma-session__model-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  min-width: 0;
+  background-color: var(--panel);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.ma-session__model-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.ma-session__model-search-icon {
+  margin-left: 9px;
+  color: var(--dim);
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.ma-session__model-search input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--font-size-sm);
+  outline: none;
+}
+
+.ma-session__model-search input::placeholder {
+  color: var(--dim);
+}
+
+.ma-session__model-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.ma-session__model-search-clear:hover {
+  background-color: var(--hover);
+  color: var(--text);
+}
+
+.ma-session__reasoning-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ma-session__reasoning-label {
+  font-size: var(--font-size-xs);
+  color: var(--dim);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ma-session__reasoning-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background-color: var(--inset);
+  border: var(--border-width) solid var(--border);
+  gap: 2px;
+}
+
+.ma-session__reasoning-btn {
+  padding: 3px 8px;
+  border: none;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.ma-session__reasoning-btn:hover {
+  color: var(--text);
+}
+
+.ma-session__reasoning-btn.is-active {
+  background-color: var(--panel);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.ma-session__model-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 2px;
+}
+
+.ma-session__model-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  background-color: var(--panel);
+  color: var(--dim);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ma-session__model-tab:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ma-session__model-tab.is-active {
+  background-color: var(--sel);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ma-session__model-tab-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.ma-session__model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  background-color: var(--panel);
+}
+
+.ma-session__model-group {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--panel);
+  overflow: hidden;
+}
+
+.ma-session__model-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background-color: var(--header);
+  border-bottom: var(--border-width) solid var(--border);
+  color: var(--dim);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.ma-session__model-group-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+
+.ma-session__model-group-title {
+  color: var(--text);
+}
+
+.ma-session__model-group-count {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--inset);
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.ma-session__model-group-items {
+  display: flex;
+  flex-direction: column;
+}
+
+.ma-session__model-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: none;
+  border-left: 2px solid transparent;
+  border-bottom: var(--border-width) solid color-mix(in srgb, var(--border) 60%, transparent);
+  background-color: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ma-session__model-item:last-child {
+  border-bottom: none;
+}
+
+.ma-session__model-item:hover {
+  background-color: var(--hover);
+}
+
+.ma-session__model-item.is-selected {
+  background-color: var(--sel);
+  border-left-color: var(--accent);
+}
+
+.ma-session__model-item-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ma-session__model-item-name {
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-session__model-item.is-selected .ma-session__model-item-name {
+  font-weight: 600;
+}
+
+.ma-session__model-item-id {
+  flex-shrink: 0;
+  max-width: 46%;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-session__model-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ma-session__model-badge--free {
+  color: var(--ok);
+  background-color: var(--ok-soft);
+  border: var(--border-width) solid color-mix(in srgb, var(--ok) 30%, transparent);
+}
+
+.ma-session__model-badge--current {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+  border: var(--border-width) solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+/* ==================== 会话内定时任务 ==================== */
+/* 布局按定稿设计 d-cf7fbad4a4de729c：页头时钟入口、触发与创建卡片、会话内任务页签。 */
+
+.ma-session-schedule__root {
+  position: relative;
+  display: inline-flex;
+  margin-left: var(--space-1);
+}
+
+.ma-session-schedule__trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ma-session-schedule__trigger:hover,
+.ma-session-schedule__trigger[aria-expanded='true'] {
+  background-color: var(--hover);
+  color: var(--text);
+}
+
+.ma-session-schedule__trigger:focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: var(--focus-offset);
+}
+
+.ma-session-schedule__menu {
+  position: fixed;
+  z-index: var(--z-overlay);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 336px;
+  max-width: min(336px, calc(100vw - 32px));
+  max-height: min(420px, calc(100vh - 140px));
+  margin: 0;
+  padding: 3px;
+  overflow: auto;
+  list-style: none;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-lg);
+  background-color: var(--panel);
+  box-shadow: var(--shadow-lg);
+}
+
+.ma-session-schedule__row {
+  display: flex;
+  align-items: flex-start;
+  flex-shrink: 0;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px var(--space-3);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: var(--font-size-caption);
+}
+
+.ma-session-schedule__row--task {
+  position: relative;
+}
+
+.ma-session-schedule__row--task:hover {
+  background-color: var(--hover);
+}
+
+.ma-session-schedule__row--overdue,
+.ma-session-schedule__row--overdue:hover {
+  background-color: var(--warn-soft);
+}
+
+.ma-session-schedule__row--danger {
+  color: var(--err);
+}
+
+.ma-session-schedule__retry {
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--raised);
+  color: var(--text);
+  font: inherit;
+  padding: 2px var(--space-2);
+  cursor: pointer;
+}
+
+.ma-session-schedule__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ma-session-schedule__open {
+  display: block;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ma-session-schedule__open::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius);
+}
+
+.ma-session-schedule__open:focus-visible {
+  outline: none;
+}
+
+.ma-session-schedule__open:focus-visible::after {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ma-session-schedule__title {
+  font-size: var(--font-size-label);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule__meta,
+.ma-session-schedule__next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.ma-session-schedule__meta--overdue {
+  color: var(--warn);
+}
+
+.ma-session-schedule__relative {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule__delete {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.ma-session-schedule__delete:hover:not(:disabled) {
+  background-color: var(--hover);
+  color: var(--text);
+}
+
+.ma-session-schedule__delete:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+/* ---------- 触发回合与创建任务卡片 ---------- */
+
+.ma-session-schedule-turns,
+.ma-session-schedule-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.ma-session-schedule-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--panel);
+}
+
+.ma-session-schedule-card__glyph {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--accent);
+}
+
+.ma-session-schedule-card__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ma-session-schedule-card__title {
+  color: var(--text);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-card__meta {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-card__task {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ma-session-schedule-card__task-name {
+  color: var(--text);
+  font-size: var(--font-size-label);
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-card__prompt {
+  flex-basis: 100%;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-card__open {
+  flex: none;
+  padding: 2px var(--space-3);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.ma-session-schedule-card__open:hover {
+  background-color: var(--hover);
+}
+
+/* ---------- 会话行标记与悬停任务 ---------- */
+
+.ma-session-schedule-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  color: var(--dim);
+}
+
+.ma-session-schedule-mark__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.ma-session-schedule-hover {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ma-session-schedule-hover__task {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ma-session-schedule-hover__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--accent);
+}
+
+.ma-session-schedule-hover__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ma-session-schedule-hover__name {
+  color: var(--text);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-hover__timing {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-hover__relative {
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.ma-session-schedule-hover__omitted {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+/* ---------- 会话内任务页签 ---------- */
+
+.ma-session-schedule-tab {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.ma-session-schedule-tab__list {
+  flex: none;
+  width: 280px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-3);
+  overflow: auto;
+  border-right: var(--border-width) solid var(--border);
+  background-color: var(--chrome);
+}
+
+.ma-session-schedule-tab__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ma-session-schedule-tab__heading {
+  color: var(--text);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
+}
+
+.ma-session-schedule-tab__link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+  padding: 0;
+}
+
+.ma-session-schedule-tab__link:hover {
+  text-decoration: underline;
+}
+
+.ma-session-schedule-tab__note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-session-schedule-tab__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-3);
+  text-align: center;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-session-schedule-tab__empty p {
+  margin: 0;
+}
+
+.ma-session-schedule-tab__hint {
+  color: var(--dim);
+  opacity: 0.85;
+}
+
+.ma-session-schedule-tab__rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ma-session-schedule-tab__row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 10px;
+  text-align: left;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.ma-session-schedule-tab__row:hover {
+  background-color: var(--hover);
+}
+
+.ma-session-schedule-tab__row--selected {
+  background-color: var(--sel);
+  border-color: var(--accent-edge);
+}
+
+.ma-session-schedule-tab__row--inactive {
+  color: var(--dim);
+}
+
+.ma-session-schedule-tab__glyph {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius);
+  background-color: var(--raised);
+  color: var(--dim);
+}
+
+.ma-session-schedule-tab__row--selected .ma-session-schedule-tab__glyph {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ma-session-schedule-tab__content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ma-session-schedule-tab__title {
+  font-size: var(--font-size-control);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-session-schedule-tab__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.ma-session-schedule-tab__meta {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-session-schedule-tab__detail-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 详情本身再嵌一层 .ma-schedule 作用域，取任务管理页的控件样式。 */
+.ma-session-schedule-tab__detail {
+  flex: 1;
+  min-height: 0;
+}
+
+.ma-session-schedule-tab__placeholder {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  padding: var(--space-6);
+  color: var(--dim);
+  font-size: var(--font-size-label);
+}
+
+.ma-session__schedule {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}

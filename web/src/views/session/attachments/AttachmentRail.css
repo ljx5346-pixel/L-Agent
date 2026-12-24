@@ -1,0 +1,4 @@
+.session-attachment-rail { display: flex; gap: var(--space-2); overflow-x: auto; }
+.session-attachment-rail__image { position: relative; flex: none; }
+.session-attachment-rail__image .session-image-preview { width: 100px; height: 80px; }
+.session-attachment-rail__image > button:not(.session-image-preview) { position: absolute; z-index: 1; top: 0; right: 0; border: 0; border-radius: var(--radius-pill); background: var(--panel); color: var(--text); cursor: pointer; }

@@ -1,0 +1,22 @@
+/* 占位视图样式，只消费语义色变量。 */
+
+.ma-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background-color: var(--panel);
+  color: var(--dim);
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-body);
+  line-height: var(--line-height);
+}
+
+.ma-placeholder__text {
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) dashed var(--border);
+  border-radius: var(--radius);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-caption);
+}

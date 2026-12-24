@@ -1,0 +1,616 @@
+/* 日志观测窗口：单窗格绑定一条日志流，沿用 tokens.css 的夜航与纸白语义色。 */
+
+.ma-logwatch {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--panel);
+  color: var(--text);
+}
+
+/* 顶栏：标题、执行器、任务终态与停止入口 */
+.ma-logwatch__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 42px;
+  padding: 6px var(--space-3);
+  background-color: var(--header);
+  border-bottom: var(--border-width) solid var(--border);
+  flex-shrink: 0;
+}
+
+.ma-logwatch__header > svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.ma-logwatch__title {
+  min-width: 0;
+  flex: 1 1 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-title);
+  font-weight: var(--font-weight-title);
+}
+
+.ma-logwatch__executor {
+  flex: none;
+  padding-left: var(--space-2);
+  border-left: var(--border-width) solid var(--border-strong);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+}
+
+.ma-logwatch__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+}
+
+.ma-logwatch__status--accent { color: var(--accent); }
+.ma-logwatch__status--ok { color: var(--ok); }
+.ma-logwatch__status--warn { color: var(--warn); }
+.ma-logwatch__status--err { color: var(--err); }
+
+.ma-logwatch__stop,
+.ma-logwatch__follow-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ma-logwatch__stop { color: var(--err); }
+.ma-logwatch__stop:hover:not(:disabled) { background-color: var(--err-soft); }
+.ma-logwatch__follow-stop:hover:not(:disabled) { background-color: var(--hover); color: var(--text); }
+.ma-logwatch__stop:disabled,
+.ma-logwatch__follow-stop:disabled { opacity: 0.55; cursor: default; }
+
+.ma-logwatch__confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
+  background-color: var(--err-soft);
+  border-bottom: var(--border-width) solid color-mix(in srgb, var(--err) 28%, var(--border));
+  color: var(--err);
+  font-size: var(--font-size-caption);
+  flex-shrink: 0;
+}
+
+.ma-logwatch__confirm > span {
+  min-width: 0;
+  flex: 1 1 180px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.ma-logwatch__confirm button {
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ma-logwatch__confirm button:hover:not(:disabled) { background-color: var(--hover); color: var(--text); }
+.ma-logwatch__confirm .ma-logwatch__stop { color: var(--err); }
+.ma-logwatch__confirm .ma-logwatch__stop:hover:not(:disabled) { background-color: var(--panel); color: var(--err); }
+
+/* 工具栏：搜索、仅看错误、自动滚动 */
+.ma-logwatch__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px var(--space-3);
+  background-color: color-mix(in srgb, var(--header) 48%, var(--panel));
+  border-bottom: var(--border-width) solid var(--border);
+  flex-shrink: 0;
+}
+
+.ma-logwatch__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 150px;
+  min-width: 0;
+  max-width: 360px;
+  height: var(--control-height-sm);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--inset);
+  border: var(--border-width) solid var(--border);
+  color: var(--dim);
+}
+
+.ma-logwatch__search:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.ma-logwatch__search input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--text);
+  font-size: var(--font-size-caption);
+}
+
+.ma-logwatch__search input::placeholder { color: var(--dim); }
+
+.ma-logwatch__search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.ma-logwatch__search-clear:hover { background-color: var(--hover); color: var(--text); }
+
+.ma-logwatch__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-height-sm);
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: var(--border-width) solid var(--border-strong);
+  background-color: var(--raised);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-label);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.ma-logwatch__toggle:hover { background-color: var(--header); color: var(--text); }
+
+.ma-logwatch__toggle--accent {
+  background-color: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--accent);
+}
+
+.ma-logwatch__toggle--resume {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ma-logwatch__toggle--err[aria-pressed='true'] {
+  background-color: var(--err-soft);
+  border-color: color-mix(in srgb, var(--err) 42%, transparent);
+  color: var(--err);
+}
+
+.ma-logwatch__badge { font-weight: 500; font-variant-numeric: tabular-nums; }
+.ma-logwatch__toggle--err .ma-logwatch__badge { color: var(--err); }
+
+.ma-logwatch__dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--border-strong);
+}
+
+.ma-logwatch__dot--on {
+  background-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* 提示、等待与接入态 */
+.ma-logwatch__connecting {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  color: var(--dim);
+  font-size: var(--font-size-sm);
+}
+
+.ma-logwatch__waiting {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
+  background-color: var(--warn-soft);
+  border-bottom: var(--border-width) solid color-mix(in srgb, var(--warn) 28%, var(--border));
+  color: var(--warn);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+
+.ma-logwatch__note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
+  background-color: var(--err-soft);
+  border-bottom: var(--border-width) solid color-mix(in srgb, var(--err) 28%, var(--border));
+  color: var(--err);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+
+.ma-logwatch__start {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  padding: clamp(12px, 4cqi, 32px);
+  background-color: var(--bg);
+}
+
+.ma-logwatch__open-file {
+  width: min(100%, 720px);
+  margin: auto;
+  padding: clamp(16px, 4cqi, 28px);
+  box-shadow: var(--shadow-sm);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-lg);
+  background-color: var(--panel);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-logwatch__section-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+  color: var(--text);
+  font-size: var(--font-size-title);
+  font-weight: var(--font-weight-title);
+}
+
+.ma-logwatch__section-title svg {
+  box-sizing: content-box;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: var(--radius);
+  padding: var(--space-2);
+}
+
+.ma-logwatch__open {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ma-logwatch__open .ma-input-field { min-width: 0; }
+.ma-logwatch__open .ma-input-box,
+.ma-logwatch__open > button { height: var(--control-height); }
+.ma-logwatch__open .ma-input-control { font-size: var(--font-size-label); }
+
+@container (max-width: 600px) {
+  .ma-logwatch__open { grid-template-columns: minmax(0, 1fr) auto; }
+  .ma-logwatch__open .ma-input-field { grid-column: 1 / -1; }
+}
+
+@container (max-width: 320px) {
+  .ma-logwatch__open { grid-template-columns: minmax(0, 1fr); }
+}
+
+.ma-logwatch__format {
+  height: var(--control-height);
+  padding: 0 8px;
+  background-color: var(--inset);
+  color: var(--text);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.ma-logwatch__format:focus { border-color: var(--accent); outline: var(--focus-width) solid var(--accent); outline-offset: var(--focus-offset); }
+
+.ma-logwatch__hint {
+  margin: var(--space-3) 0 0;
+  color: var(--dim);
+  line-height: var(--line-height);
+}
+
+
+/* 日志正文：事件行、结构化详情与原始报文 */
+.ma-logwatch__body {
+  overflow-anchor: none;
+  min-width: 0;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--space-1) 0;
+  background-color: var(--inset);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-label);
+  line-height: var(--line-height);
+  scrollbar-width: thin;
+}
+
+.ma-logwatch__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4);
+  max-width: 500px;
+  text-align: center;
+  font-family: var(--font-sans);
+}
+
+.ma-logwatch__empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ma-logwatch__empty-title { font-size: var(--font-size-title); font-weight: var(--font-weight-title); color: var(--text); }
+.ma-logwatch__empty-desc { font-size: var(--font-size-caption); color: var(--dim); line-height: var(--line-height); }
+
+.ma-logevent {
+  display: flex;
+  flex-direction: column;
+  border-bottom: var(--border-width) solid transparent;
+}
+
+.ma-logevent--error { background-color: var(--err-soft); box-shadow: inset 3px 0 0 var(--err); }
+.ma-logevent--warn { box-shadow: inset 2px 0 0 var(--warn); }
+
+.ma-logevent__row {
+  display: grid;
+  grid-template-columns: 38px 64px 36px minmax(0, 1fr) 14px;
+  gap: 9px;
+  align-items: baseline;
+  padding: 5px var(--space-3);
+  color: var(--text);
+  cursor: pointer;
+  outline: none;
+  transition: background-color var(--transition-fast);
+}
+
+.ma-logevent--untimed .ma-logevent__row { grid-template-columns: 38px 36px minmax(0, 1fr) 14px; }
+.ma-logevent--untimed { --log-detail-indent: 55px; }
+.ma-logevent__row:hover { background-color: var(--hover); }
+.ma-logevent__row:focus-visible { outline: var(--focus-width) solid var(--accent); outline-offset: -2px; }
+.ma-logevent--expanded .ma-logevent__row { background-color: var(--sel); }
+
+.ma-logevent__seq {
+  text-align: right;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--dim) 68%, transparent);
+  user-select: none;
+}
+
+.ma-logevent__time {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--dim) 86%, transparent);
+  white-space: nowrap;
+}
+
+.ma-logevent--error .ma-logevent__time { color: color-mix(in srgb, var(--err) 75%, var(--dim)); }
+
+.ma-logevent__kind {
+  color: var(--accent);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-label);
+  white-space: nowrap;
+}
+
+.ma-logevent[data-kind='text'] .ma-logevent__kind { color: var(--ok); }
+.ma-logevent[data-kind='tool'] .ma-logevent__kind { color: var(--warn); }
+.ma-logevent[data-kind='status'] .ma-logevent__kind { color: var(--dim); }
+.ma-logevent--warn .ma-logevent__kind { color: var(--warn); }
+.ma-logevent--error .ma-logevent__kind { color: var(--err); }
+
+.ma-logevent__summary {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ma-logevent--error .ma-logevent__summary { color: color-mix(in srgb, var(--err) 68%, var(--text)); }
+
+.ma-logevent__chevron {
+  display: inline-flex;
+  align-self: center;
+  color: var(--dim);
+  opacity: 0.55;
+}
+
+.ma-logevent__row:hover .ma-logevent__chevron,
+.ma-logevent--expanded .ma-logevent__chevron { opacity: 1; }
+
+.ma-logevent__detail {
+  display: grid;
+  gap: 6px;
+  margin: 0 var(--space-3) var(--space-2) var(--log-detail-indent, 128px);
+  padding: 7px 10px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--panel);
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height);
+}
+
+.ma-logevent__block { display: grid; gap: 4px; min-width: 0; }
+.ma-logevent__label { color: var(--dim); font-family: var(--font-sans); font-size: var(--font-size-caption); }
+
+.ma-logevent__detail pre {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background-color: var(--header);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: inherit;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.ma-logevent__command pre { color: var(--text); font-weight: 500; }
+.ma-logevent__output pre { color: var(--dim); }
+.ma-logevent--error .ma-logevent__output pre { color: var(--err); }
+
+.ma-logevent__files { display: flex; flex-wrap: wrap; gap: 5px; }
+.ma-logevent__files code {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background-color: var(--raised);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.ma-logevent__patch {
+  max-height: 240px;
+  overflow: auto;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-xs);
+  background-color: var(--panel);
+  line-height: 1.55;
+}
+
+.ma-logevent__patch div { padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ma-logevent__patch-plus { color: var(--ok); background-color: var(--ok-soft); }
+.ma-logevent__patch-minus { color: var(--err); background-color: var(--err-soft); }
+
+.ma-logevent__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ma-logevent__raw {
+  margin: 0 var(--space-3) var(--space-2) var(--log-detail-indent, 128px);
+  padding: 9px 12px;
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-xs);
+  background-color: var(--header);
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 280px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.ma-logevent--error .ma-logevent__detail,
+.ma-logevent--error .ma-logevent__raw { color: var(--text); }
+
+/* 底栏：跟随状态、条数、终态错误摘要与清屏 */
+.ma-logwatch__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 12px;
+  min-height: 30px;
+  padding: 3px var(--space-3);
+  border-top: var(--border-width) solid var(--border);
+  background-color: var(--header);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  flex-shrink: 0;
+}
+
+.ma-logwatch__footer-counts { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.ma-logwatch__footer-error {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--err);
+}
+
+.ma-logwatch__clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  color: var(--dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ma-logwatch__clear:hover { background-color: var(--hover); color: var(--text); }
+
+/* 窄窗：保留命令与错误摘要，隐藏序号与非关键列后再压缩间距 */
+@container (max-width: 540px) {
+  .ma-logwatch__header { padding: 5px 8px; gap: 5px; }
+  .ma-logwatch__controls { padding: 5px 8px; gap: 4px; }
+  .ma-logwatch__search { flex-basis: 100%; max-width: none; }
+  .ma-logwatch__toggle { padding: 3px 8px; }
+  .ma-logevent__row { grid-template-columns: 54px 32px minmax(0, 1fr) 12px; gap: 5px; padding: 5px 7px; }
+  .ma-logevent--untimed .ma-logevent__row { grid-template-columns: 32px minmax(0, 1fr) 12px; }
+  .ma-logevent__seq { display: none; }
+  .ma-logevent__detail { margin: 0 7px 6px; padding: 6px 8px; }
+  .ma-logevent__raw { margin: 0 7px 6px; padding: 7px 8px; }
+  .ma-logwatch__footer { padding-inline: 8px; gap: 4px 8px; }
+  .ma-logevent__detail pre { max-height: 150px; }
+}
+
+@container (max-width: 340px) {
+  .ma-logevent__row { grid-template-columns: 48px 30px minmax(0, 1fr) 10px; gap: 4px; padding: 5px 6px; }
+  .ma-logevent--untimed .ma-logevent__row { grid-template-columns: 30px minmax(0, 1fr) 10px; }
+  .ma-logevent__summary { line-height: 1.65; }
+  .ma-logwatch__executor { display: none; }
+  .ma-logevent__detail { margin-inline: 5px; padding: 5px 6px; }
+  .ma-logevent__raw { margin-inline: 5px; }
+  .ma-logevent__detail pre { padding: 5px 6px; }
+}

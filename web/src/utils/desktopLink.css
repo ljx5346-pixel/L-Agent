@@ -1,0 +1,30 @@
+.ma-link-actions, .ma-link-error {
+  position: fixed;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  padding: var(--space-1);
+  font-size: var(--font-size-sm);
+}
+.ma-link-actions { margin: 0; inset: auto; }
+.ma-link-actions button {
+  display: block;
+  width: 100%;
+  padding: 6px 14px;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+  border: 0;
+}
+.ma-link-actions button:hover { background: var(--hover); }
+.ma-link-error {
+  z-index: 9999;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 80vw;
+  overflow-wrap: anywhere;
+  padding: 10px 16px;
+}

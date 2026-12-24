@@ -1,0 +1,358 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ljx5346-pixel/L-Agent/internal/api"
+	"github.com/ljx5346-pixel/L-Agent/internal/rpc"
+	"github.com/ljx5346-pixel/L-Agent/internal/store"
+)
+
+// taskWaiter 表示一条挂起中的任务等待监听。
+// sig 使用容量 1 的缓冲通道：在状态落库后唤醒、在复查数据库前消费，
+// 保证多个任务近同时完成或刚进入等待时都不会丢信号。
+type taskWaiter struct {
+	sig chan struct{}
+}
+
+func (w *taskWaiter) notify() {
+	select {
+	case w.sig <- struct{}{}:
+	default:
+	}
+}
+
+// taskWaitScope 约束等待操作允许访问的工作区与发起会话范围。
+type taskWaitScope struct {
+	workspacePath    string
+	requireWorkspace bool
+	// sessionID 非空时限定只能等待由该发起会话创建的任务。
+	sessionID string
+}
+
+// registerWaiter 为目标 runId 集合登记等待监听，返回释放函数（幂等可重复调用）。
+// 调用方必须在读取数据库终态之前先登记，并在函数退出时释放监听。
+func (s *dispatchService) registerWaiter(runIDs []string) (*taskWaiter, func()) {
+	w := &taskWaiter{sig: make(chan struct{}, 1)}
+	s.waitMu.Lock()
+	if s.waiters == nil {
+		s.waiters = make(map[string]map[*taskWaiter]struct{})
+	}
+	for _, id := range runIDs {
+		group := s.waiters[id]
+		if group == nil {
+			group = make(map[*taskWaiter]struct{})
+			s.waiters[id] = group
+		}
+		group[w] = struct{}{}
+	}
+	s.waitMu.Unlock()
+
+	var once sync.Once
+	unregister := func() {
+		once.Do(func() {
+			s.waitMu.Lock()
+			for _, id := range runIDs {
+				group := s.waiters[id]
+				if group == nil {
+					continue
+				}
+				delete(group, w)
+				if len(group) == 0 {
+					delete(s.waiters, id)
+				}
+			}
+			s.waitMu.Unlock()
+		})
+	}
+	return w, unregister
+}
+
+// notifyWaiters 在某条任务终态写回存储后唤醒全部等待该 runId 的监听者。
+func (s *dispatchService) notifyWaiters(runID string) {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return
+	}
+	s.waitMu.Lock()
+	for w := range s.waiters[id] {
+		w.notify()
+	}
+	s.waitMu.Unlock()
+}
+
+// taskWait 实现 task.wait RPC：要求明确绑定工作区，拒绝跨工作区等待。
+func (s *dispatchService) taskWait(ctx context.Context, p api.TaskWaitParams) (api.TaskWaitResult, error) {
+	return s.waitTasks(ctx, p, taskWaitScope{requireWorkspace: true})
+}
+
+// waitTasks 在 runStatus 基础上统一承接单条、any、all 及限时等待：
+// 先登记监听再读终态，收到信号后复查全部目标，分别返回已完成与未完成集合；
+// 超时或调用上下文取消都只释放监听，不取消目标任务。
+func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, scope taskWaitScope) (api.TaskWaitResult, error) {
+	ids, err := normalizeWaitRunIDs(p.RunID, p.RunIDs)
+	if err != nil {
+		return api.TaskWaitResult{}, err
+	}
+	mode, err := normalizeWaitMode(p.Mode)
+	if err != nil {
+		return api.TaskWaitResult{}, err
+	}
+	timeout, err := normalizeWaitTimeout(p.TimeoutSec)
+	if err != nil {
+		return api.TaskWaitResult{}, err
+	}
+
+	workspacePath, err := resolveWaitWorkspace(p.WorkspacePath, scope)
+	if err != nil {
+		return api.TaskWaitResult{}, err
+	}
+
+	includeResult := true
+	if p.IncludeResult != nil {
+		includeResult = *p.IncludeResult
+	}
+
+	// 先登记监听，再读取持久化状态，消除「读后完成」的竞态窗口；
+	// 任意路径返回（完成、超时、取消或错误）都通过 defer 释放监听。
+	waiter, unregister := s.registerWaiter(ids)
+	defer unregister()
+
+	inspect := func(qctx context.Context) ([]api.TaskRecord, []api.TaskRecord, error) {
+		completed := make([]api.TaskRecord, 0, len(ids))
+		pending := make([]api.TaskRecord, 0, len(ids))
+		for _, id := range ids {
+			rec, getErr := s.d.dispatches.Get(qctx, id)
+			if getErr != nil {
+				return nil, nil, mapDispatchGetError(getErr, id)
+			}
+			if workspacePath != "" {
+				if wsErr := checkWorkspaceScope(workspacePath, rec.WorkspacePath); wsErr != nil {
+					return nil, nil, wsErr
+				}
+			}
+			if scope.sessionID != "" {
+				if sessErr := checkTaskSessionScope(scope.sessionID, rec); sessErr != nil {
+					return nil, nil, sessErr
+				}
+			}
+			if !api.TaskStatusActive(rec.Status) {
+				var resultJSON json.RawMessage
+				if includeResult {
+					resultJSON = readResultJSON(rec.ResultPath)
+				}
+				completed = append(completed, toTaskRecord(rec, resultJSON, false))
+			} else {
+				pending = append(pending, toTaskRecord(rec, nil, false))
+			}
+		}
+		return completed, pending, nil
+	}
+
+	completed, pending, err := inspect(ctx)
+	if err != nil {
+		return api.TaskWaitResult{}, err
+	}
+	if waitSatisfied(mode, completed, pending) {
+		return api.TaskWaitResult{
+			Mode:      mode,
+			Completed: completed,
+			Pending:   pending,
+		}, nil
+	}
+
+	var (
+		timer     *time.Timer
+		timeoutCh <-chan time.Time
+	)
+	if timeout > 0 {
+		timer = time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	for {
+		select {
+		case <-waiter.sig:
+			completed, pending, err = inspect(ctx)
+			if err != nil {
+				return api.TaskWaitResult{}, err
+			}
+			if waitSatisfied(mode, completed, pending) {
+				return api.TaskWaitResult{
+					Mode:      mode,
+					Completed: completed,
+					Pending:   pending,
+				}, nil
+			}
+		case <-timeoutCh:
+			// 限时到达后再复查一次，若恰好已有任务在边界完成，按已完成结果返回，不丢回执。
+			completed, pending, err = inspect(context.WithoutCancel(ctx))
+			if err != nil {
+				return api.TaskWaitResult{}, err
+			}
+			return api.TaskWaitResult{
+				Mode:      mode,
+				Completed: completed,
+				Pending:   pending,
+				TimedOut:  !waitSatisfied(mode, completed, pending),
+			}, nil
+		case <-ctx.Done():
+			return api.TaskWaitResult{}, ctx.Err()
+		case <-s.stopCh:
+			completed, pending, err = inspect(context.Background())
+			if err != nil {
+				return api.TaskWaitResult{}, err
+			}
+			if waitSatisfied(mode, completed, pending) {
+				return api.TaskWaitResult{
+					Mode:      mode,
+					Completed: completed,
+					Pending:   pending,
+				}, nil
+			}
+			return api.TaskWaitResult{}, rpc.InternalError("服务正在关闭，等待已终止")
+		}
+	}
+}
+
+// runStatus 查询一条下发记录；wait 为 true 时复用 waitTasks 阻塞到任务进入终态。
+// ctx 结束时放弃等待并返回当前快照，不把等待取消上报为任务失败，也不取消目标任务。
+func (s *dispatchService) runStatus(ctx context.Context, runID string, wait bool) (dispatchStatusResult, error) {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return dispatchStatusResult{}, rpc.InvalidParams("runId 不能为空")
+	}
+	if !wait {
+		rec, err := s.d.dispatches.Get(ctx, id)
+		if err != nil {
+			return dispatchStatusResult{}, mapDispatchGetError(err, id)
+		}
+		return dispatchStatusResult{
+			Record: toDispatchRecord(rec, readResultJSON(rec.ResultPath)),
+			Final:  !api.TaskStatusActive(rec.Status),
+		}, nil
+	}
+
+	_, err := s.waitTasks(ctx, api.TaskWaitParams{
+		RunID: id,
+		Mode:  api.TaskWaitModeAll,
+	}, taskWaitScope{requireWorkspace: false})
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return dispatchStatusResult{}, err
+	}
+
+	rec, getErr := s.d.dispatches.Get(context.Background(), id)
+	if getErr != nil {
+		return dispatchStatusResult{}, mapDispatchGetError(getErr, id)
+	}
+	return dispatchStatusResult{
+		Record: toDispatchRecord(rec, readResultJSON(rec.ResultPath)),
+		Final:  !api.TaskStatusActive(rec.Status),
+	}, nil
+}
+
+// waitSatisfied 按等待模式判断当前已完成与未完成集合是否满足返回条件。
+func waitSatisfied(mode string, completed, pending []api.TaskRecord) bool {
+	switch mode {
+	case api.TaskWaitModeAny:
+		return len(completed) > 0
+	default:
+		return len(pending) == 0
+	}
+}
+
+// normalizeWaitRunIDs 校验并合并 runId 与 runIds，限制集合规模并按首次出现顺序去重。
+func normalizeWaitRunIDs(runID string, runIDs []string) ([]string, error) {
+	rawCount := len(runIDs)
+	single := strings.TrimSpace(runID)
+	if single != "" {
+		rawCount++
+	}
+	if rawCount == 0 {
+		return nil, rpc.InvalidParams("runId 与 runIds 至少提供一个")
+	}
+	if rawCount > api.TaskMaxWaitRunIDs {
+		return nil, rpc.InvalidParams(fmt.Sprintf("单次等待任务数不能超过 %d，实际为 %d", api.TaskMaxWaitRunIDs, rawCount))
+	}
+
+	seen := make(map[string]struct{}, rawCount)
+	out := make([]string, 0, rawCount)
+	add := func(id string) {
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if single != "" {
+		add(single)
+	}
+	for _, raw := range runIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, rpc.InvalidParams("runIds 中包含空的 runId")
+		}
+		add(id)
+	}
+	return out, nil
+}
+
+// normalizeWaitMode 校验并归一化等待模式；空串默认为 all。
+func normalizeWaitMode(mode string) (string, error) {
+	switch m := strings.ToLower(strings.TrimSpace(mode)); m {
+	case "", api.TaskWaitModeAll:
+		return api.TaskWaitModeAll, nil
+	case api.TaskWaitModeAny:
+		return api.TaskWaitModeAny, nil
+	default:
+		return "", rpc.InvalidParams(fmt.Sprintf("mode 只接受 all 或 any，实际为 %q", mode))
+	}
+}
+
+// normalizeWaitTimeout 校验等待限时秒数。
+func normalizeWaitTimeout(timeoutSec int) (time.Duration, error) {
+	if timeoutSec < 0 || timeoutSec > api.TaskMaxWaitTimeoutSec {
+		return 0, rpc.InvalidParams(fmt.Sprintf("timeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxWaitTimeoutSec, timeoutSec))
+	}
+	return time.Duration(timeoutSec) * time.Second, nil
+}
+
+// resolveWaitWorkspace 归一化等待绑定的工作区；作用域已绑定工作区时拒绝请求体篡改。
+func resolveWaitWorkspace(requested string, scope taskWaitScope) (string, error) {
+	bound := strings.TrimSpace(scope.workspacePath)
+	req := strings.TrimSpace(requested)
+	if bound != "" {
+		normBound, err := store.NormalizePath(bound)
+		if err != nil {
+			return "", rpc.InvalidParams(err.Error())
+		}
+		if req != "" {
+			normReq, reqErr := store.NormalizePath(req)
+			if reqErr != nil {
+				return "", rpc.InvalidParams(reqErr.Error())
+			}
+			if !strings.EqualFold(normBound, normReq) {
+				return "", rpc.InvalidParams("工作区与当前绑定范围不一致，拒绝跨工作区等待")
+			}
+		}
+		return normBound, nil
+	}
+	if req == "" {
+		if scope.requireWorkspace {
+			return "", rpc.InvalidParams("workspacePath 不能为空")
+		}
+		return "", nil
+	}
+	normReq, err := store.NormalizePath(req)
+	if err != nil {
+		return "", rpc.InvalidParams(err.Error())
+	}
+	return normReq, nil
+}

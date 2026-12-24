@@ -1,0 +1,4 @@
+
+[mcp_servers.L]
+args = ['mcp']
+command = './dist/L.exe'

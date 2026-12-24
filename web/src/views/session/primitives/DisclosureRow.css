@@ -1,0 +1,5 @@
+.session-disclosure__header { display: flex; align-items: center; gap: var(--space-2); width: 100%; border: 0; padding: var(--space-2); background: var(--header); color: var(--text); text-align: left; cursor: pointer; }
+.session-disclosure__summary { flex: 1; color: var(--dim); }
+.session-disclosure__content { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--transition-base); }
+.session-disclosure__content[data-open='true'] { grid-template-rows: 1fr; }
+.session-disclosure__content > div { overflow: hidden; }

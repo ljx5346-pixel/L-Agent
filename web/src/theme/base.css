@@ -1,0 +1,103 @@
+/*
+ * MyAgent 全局基础样式
+ * 现代桌面应用排版层次、柔和焦点环与隐形细滚动条。
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-body);
+  line-height: var(--line-height);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-size: var(--font-size-title);
+  font-weight: var(--font-weight-title);
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+
+code,
+pre,
+kbd,
+.ma-mono {
+  font-family: var(--font-mono);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  font-size: var(--font-size-control);
+  font-weight: var(--font-weight-control);
+  line-height: var(--line-height-tight);
+  color: inherit;
+}
+
+button {
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
+}
+
+small,
+.ma-caption {
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-caption);
+}
+
+::selection {
+  background-color: var(--sel);
+  color: var(--text);
+}
+
+/* 通用焦点态：柔和 2px accent 焦点框 */
+:focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: var(--focus-offset);
+}
+
+/* 隐形优雅细滚动条（仅引用语义色变量） */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--border-strong) 55%, transparent);
+  border-radius: var(--radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

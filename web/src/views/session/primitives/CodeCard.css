@@ -1,0 +1,9 @@
+.session-code { border: 1px solid var(--border); border-radius: var(--radius); background: var(--inset); color: var(--text); overflow: hidden; }
+.session-code header { display: flex; justify-content: space-between; padding: var(--space-2); background: var(--header); color: var(--dim); }
+.session-code button { border: 0; background: transparent; color: var(--text); cursor: pointer; }
+.session-code pre { margin: 0; padding: var(--space-2); overflow: auto; font-family: var(--font-mono); }
+.session-code__number { display: inline-block; width: 3em; color: var(--dim); user-select: none; }
+.session-code__comment { color: var(--dim); }
+.session-code__string { color: var(--ok); }
+.session-code__literal { color: var(--warn); }
+.session-code__keyword { color: var(--accent); }

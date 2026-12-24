@@ -1,0 +1,30 @@
+{
+  "name": "myagent-design-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:react": "node driver.mjs dev --root ./react --framework react",
+    "build:react": "node driver.mjs build --root ./react --framework react",
+    "dev:vue": "node driver.mjs dev --root ./vue --framework vue",
+    "build:vue": "node driver.mjs build --root ./vue --framework vue",
+    "dev:html": "node driver.mjs dev --root ./html --framework html",
+    "build:html": "node driver.mjs build --root ./html --framework html"
+  },
+  "dependencies": {
+    "@types/react": "19.1.0",
+    "@types/react-dom": "19.1.0",
+    "@vitejs/plugin-react": "4.5.0",
+    "@vitejs/plugin-vue": "5.2.4",
+    "@vue/compiler-sfc": "3.5.13",
+    "autoprefixer": "10.4.21",
+    "postcss": "8.5.3",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "sass": "1.86.3",
+    "tailwindcss": "3.4.17",
+    "typescript": "5.8.3",
+    "vite": "6.3.5",
+    "vue": "3.5.13"
+  }
+}

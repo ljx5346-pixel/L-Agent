@@ -1,0 +1,125 @@
+/* 账号别名编辑弹窗与展示名提示。 */
+
+.ma-weixin-alias__name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ma-weixin-alias__name h3 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-title);
+}
+
+.ma-weixin-alias__entry {
+  display: inline-flex;
+  flex: none;
+}
+
+.ma-weixin-alias__edit {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-color: transparent;
+  background: none;
+  color: var(--dim);
+}
+
+.ma-weixin-alias__edit:hover:enabled {
+  color: var(--accent);
+}
+
+.ma-weixin-alias__tooltip {
+  position: fixed;
+  z-index: var(--z-floating);
+  max-width: 320px;
+  padding: 6px 10px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--panel);
+  color: var(--text);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.ma-weixin-alias__dialog {
+  display: grid;
+  gap: var(--space-3);
+  width: min(420px, calc(100vw - 32px));
+  padding: var(--space-4);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background-color: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+
+.ma-weixin-alias__dialog::backdrop {
+  background-color: var(--scrim);
+}
+
+.ma-weixin-alias__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ma-weixin-alias__header h3 {
+  margin: 0;
+  font-size: var(--font-size-title);
+}
+
+.ma-weixin-alias__close {
+  padding: 2px 8px;
+  border-color: transparent;
+  background: none;
+  color: var(--dim);
+  font-size: var(--font-size-title);
+}
+
+.ma-weixin-alias__original {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-alias__help {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-alias__error {
+  color: var(--err);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-alias__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.ma-weixin-alias__restore {
+  border-color: transparent;
+  background: none;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-alias__actions {
+  display: inline-flex;
+  gap: var(--space-2);
+  margin-left: auto;
+}

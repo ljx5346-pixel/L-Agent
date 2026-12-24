@@ -1,0 +1,316 @@
+/*
+ * DSH 风格纵向输入卡片：附件条、全宽多行自适应输入框、底部左右分栏工具条始终纵向堆叠。
+ * 只消费 theme/tokens.css 语义令牌，兼容夜航与纸白双皮肤。
+ */
+
+.ma-composer {
+  width: 100%;
+  padding: 4px 8px 8px;
+  background-color: var(--panel);
+  flex-shrink: 0;
+}
+
+.ma-composer__card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: var(--conversation-width, 900px);
+  margin: 0 auto;
+  padding: 10px 12px 8px;
+  background-color: var(--panel);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.ma-composer__card:focus-within {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    var(--shadow-md);
+}
+
+.ma-composer__rail {
+  width: 100%;
+  min-width: 0;
+}
+
+.ma-composer__refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.ma-composer__ref {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: 3px 6px 3px 8px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+}
+
+.ma-composer__ref--invalid {
+  border-color: var(--err);
+  background-color: var(--err-soft);
+}
+
+.ma-composer__ref:focus-within {
+  outline: var(--focus-ring);
+}
+
+.ma-composer__ref-main {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ma-composer__ref-name {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-composer__ref-warn {
+  color: var(--err);
+}
+
+.ma-composer__ref-remove {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+  color: var(--dim);
+  font-size: var(--font-size-md);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ma-composer__ref-remove:hover {
+  background-color: var(--hover);
+  color: var(--text);
+}
+
+.ma-composer__input {
+  display: block;
+  width: 100%;
+  min-height: 56px;
+  max-height: 240px;
+  margin: 0;
+  padding: 2px 2px;
+  background-color: transparent;
+  color: var(--text);
+  border: none;
+  font-family: inherit;
+  font-size: var(--font-size-md);
+  line-height: var(--line-height);
+  resize: none;
+  overflow-y: auto;
+  outline: none;
+}
+
+.ma-composer__input:focus-visible {
+  outline: none;
+}
+
+.ma-composer__input::placeholder {
+  color: var(--dim);
+}
+
+.ma-composer__input:disabled {
+  color: var(--dim);
+  cursor: not-allowed;
+}
+
+.ma-composer__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.ma-composer__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ma-composer__trailing {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  margin-left: auto;
+}
+
+.ma-composer__add {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  background-color: var(--raised);
+  color: var(--text);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ma-composer__add:hover:not(:disabled) {
+  background-color: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.ma-composer__add:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ma-composer__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--border-width) solid var(--border);
+  background-color: var(--header);
+  color: var(--text);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.ma-composer__pill span {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ma-composer__pill--btn {
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ma-composer__pill--btn:hover:not(:disabled) {
+  background-color: var(--raised);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ma-composer__pill--btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ma-composer__send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+  color: var(--on-accent);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
+.ma-composer__send:hover:not(:disabled) {
+  background-color: var(--accent-edge);
+}
+
+.ma-composer__send:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ma-composer__send--stop {
+  background-color: var(--err);
+  color: var(--on-err);
+}
+
+.ma-composer__send--stop:hover:not(:disabled) {
+  background-color: var(--err-edge);
+}
+
+.ma-composer__card { position: relative; }
+
+.ma-composer__suggestions {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: min(100%, 620px);
+  z-index: 10;
+  max-height: min(32vh, 300px);
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+  font-size: var(--font-size-sm);
+}
+
+.ma-composer__suggestions button,
+.ma-composer__suggestions [role="status"] {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.ma-composer__suggestions button { cursor: pointer; }
+.ma-composer__suggestions button:hover,
+.ma-composer__suggestions [aria-selected="true"] { background: var(--accent-soft); }
+.ma-composer__suggestions span { overflow-wrap: anywhere; }
+.ma-composer__suggestions small {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: .75;
+}
+.ma-composer__suggestions em { color: var(--accent); font-style: normal; flex: none; }

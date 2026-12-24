@@ -1,0 +1,445 @@
+/* 账号设置编辑器（工作区、模型与思考强度、Agent 预设、上下文增强）的局部样式。 */
+
+.ma-weixin-editor {
+  position: relative;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.ma-weixin-editor__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ma-weixin-editor__title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--dim);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-editor__status {
+  color: var(--accent);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-editor__error {
+  color: var(--err);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-editor__hint {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-editor__help,
+.ma-weixin-context__help,
+.ma-weixin-access__help {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ma-weixin-editor__help-button,
+.ma-weixin-context__help-button,
+.ma-weixin-access__help-button {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border-color: var(--border-strong);
+  background: none;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-editor__tooltip,
+.ma-weixin-context__tooltip,
+.ma-weixin-access__tooltip {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: var(--z-floating);
+  display: grid;
+  gap: 4px;
+  width: max-content;
+  max-width: 320px;
+  padding: 8px 12px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--panel);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  line-height: 1.7;
+  white-space: normal;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--transition-fast);
+}
+
+.ma-weixin-editor__help-button:hover + .ma-weixin-editor__tooltip,
+.ma-weixin-editor__help-button:focus-visible + .ma-weixin-editor__tooltip,
+.ma-weixin-context__help-button:hover + .ma-weixin-context__tooltip,
+.ma-weixin-context__help-button:focus-visible + .ma-weixin-context__tooltip,
+.ma-weixin-access__help-button:hover + .ma-weixin-access__tooltip,
+.ma-weixin-access__help-button:focus-visible + .ma-weixin-access__tooltip {
+  opacity: 1;
+}
+
+.ma-weixin-model__row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  text-align: left;
+}
+
+.ma-weixin-model__row-label {
+  color: var(--dim);
+  font-size: var(--font-size-label);
+  flex: none;
+}
+
+.ma-weixin-model__value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-weixin-model__chevron {
+  flex: none;
+  transition: transform var(--transition-fast);
+}
+
+.ma-weixin-model__menu {
+  display: grid;
+  gap: var(--space-1);
+  max-height: 320px;
+  padding: var(--space-2);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius);
+  background-color: var(--panel);
+  box-shadow: var(--shadow-md);
+  overflow: auto;
+}
+
+.ma-weixin-model__group-title {
+  padding: 6px 8px 2px;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-model__option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 8px 10px;
+  border-color: transparent;
+  background: none;
+  text-align: left;
+}
+
+.ma-weixin-model__option[aria-checked='true'] {
+  background-color: var(--sel);
+  color: var(--accent);
+}
+
+.ma-weixin-model__option-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ma-weixin-model__option-name {
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-model__option-desc {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+
+.ma-weixin-model__check {
+  flex: none;
+  width: 14px;
+  text-align: center;
+}
+
+.ma-weixin-preset__select {
+  width: 100%;
+  height: var(--control-height);
+  background-color: var(--bg);
+}
+
+.ma-weixin-workspace {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.ma-weixin-workspace__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--dim);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-workspace__path {
+  display: block;
+  padding: 8px 12px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-weixin-context__entry {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  text-align: left;
+}
+
+.ma-weixin-context__entry-label {
+  flex: 1 1 auto;
+  color: var(--dim);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-context__status {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-context__status[data-active='true'] {
+  color: var(--ok);
+}
+
+.ma-weixin-context__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background-color: var(--scrim);
+}
+
+.ma-weixin-context__dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(680px, 100%);
+  max-height: calc(100vh - 48px);
+  padding: var(--space-4);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background-color: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+  overflow: auto;
+}
+
+.ma-weixin-context__dialog:focus {
+  outline: none;
+}
+
+.ma-weixin-context__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.ma-weixin-context__header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ma-weixin-context__close {
+  padding: 4px 8px;
+  border-color: transparent;
+  background: none;
+  color: var(--dim);
+}
+
+.ma-weixin-context__tabs {
+  display: flex;
+  gap: var(--space-2);
+  border-bottom: var(--border-width) solid var(--border);
+}
+
+.ma-weixin-context__tab {
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  color: var(--dim);
+  padding: 8px 4px;
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-context__tab[aria-selected='true'] {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+
+.ma-weixin-context__tab-panel[hidden] {
+  display: none;
+}
+
+.ma-weixin-context__scope {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+}
+
+.ma-weixin-context__switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--dim);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-context__switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ma-weixin-context__unavailable {
+  color: var(--warn);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-context__switch {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.ma-weixin-context__block {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.ma-weixin-context__legend {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-context__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-2);
+}
+
+.ma-weixin-context__field {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.ma-weixin-context__field input {
+  margin-top: 3px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.ma-weixin-context__field-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ma-weixin-context__field-name {
+  color: var(--text);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-context__field-key {
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-context__editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ma-weixin-context__editor-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--dim);
+  font-size: var(--font-size-label);
+}
+
+.ma-weixin-context__text-actions {
+  display: inline-flex;
+  gap: var(--space-2);
+}
+
+.ma-weixin-context__text-actions button {
+  padding: 4px 10px;
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-context__scope textarea {
+  width: 100%;
+  resize: vertical;
+  background-color: var(--bg);
+  line-height: 1.7;
+}
+
+.ma-weixin-context__error {
+  color: var(--err);
+  font-size: var(--font-size-caption);
+}
+
+.ma-weixin-context__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}

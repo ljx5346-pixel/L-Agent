@@ -1,0 +1,31 @@
+# 数据备份快照（说明文件除外）
+Document/数据备份/*
+!Document/数据备份/README.md
+
+# AI 工具项目级连接点（Junction 挂载点，不进版本库）
+/.claude/skills
+/.claude/agents
+/.codex/skills
+/.agents/skills
+/.agents/agents
+/.qoder/skills
+/.kimi-code/skills
+/.hermes/skills
+
+# Go 构建产物
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# 前端依赖与构建产物
+web/node_modules/
+web/dist/
+
+# 桌面宿主内嵌前端产物：assets 由 web/dist 同步生成，不入版本库；
+# internal/desktop/dist/index.html 保留极简占位，保证裸 go build 也能通过。
+internal/desktop/dist/assets/
+
+# 本地设计工作台稿件与缓存
+.lhub/designs/

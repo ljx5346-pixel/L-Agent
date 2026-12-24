@@ -1,0 +1,147 @@
+/*
+ * 上下文占用计量器与 Token 明细浮层。
+ * 只消费 theme/tokens.css 语义令牌，兼容夜航与纸白双皮肤。
+ */
+
+.ma-context {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.ma-context__trigger,
+.ma-context__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 2px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ma-context__trigger:hover,
+.ma-context__pill:hover,
+.ma-context__trigger[aria-expanded='true'],
+.ma-context__pill[aria-expanded='true'] {
+  background-color: var(--hover);
+  color: var(--text);
+}
+
+.ma-context__pill {
+  gap: 8px;
+  padding: 2px 10px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  background-color: var(--raised);
+}
+
+.ma-context__ring {
+  display: block;
+  flex: none;
+}
+
+.ma-context__track {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 2;
+}
+
+.ma-context__fill {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke-dasharray var(--transition-fast);
+}
+
+.ma-context__panel {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: var(--z-floating);
+  width: min(240px, calc(100vw - 24px));
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius);
+  background-color: var(--panel);
+  box-shadow: var(--shadow-lg);
+  color: var(--dim);
+  font-size: var(--font-size-sm);
+  line-height: 20px;
+}
+
+.ma-context__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ma-context__headline {
+  color: var(--dim);
+}
+
+.ma-context__percent {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ma-context__figures {
+  margin-left: auto;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.ma-context__bar {
+  height: 4px;
+  margin: 10px 0 12px;
+  border-radius: var(--radius-pill);
+  background-color: var(--inset);
+  overflow: hidden;
+}
+
+.ma-context__bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background-color: var(--accent);
+  transition: width var(--transition-base);
+}
+
+.ma-context__rows {
+  display: grid;
+  gap: 2px;
+  margin: 6px 0 0;
+}
+
+.ma-context__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 2px 0;
+}
+
+.ma-context__row dt {
+  color: var(--dim);
+}
+
+.ma-context__row dd {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
