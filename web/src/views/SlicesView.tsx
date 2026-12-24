@@ -246,11 +246,18 @@ function RunBadge({ run, now }: RunBadgeProps) {
   const active = running || run.status === DISPATCH_STATUS_QUEUED;
   const kind = runStatusKind(run);
   const elapsed = running ? (now - run.startedAt) / 1000 : run.elapsedSec;
+  // 已完成（含失败/取消/超时）的切片把执行耗时也带出来，排队中没有有效耗时故不展示。
+  const finished = !active;
+  const showElapsed = active || (finished && run.elapsedSec > 0);
   return (
     <span title={runStatusText(run)} className={`ma-slices__run-pill ma-slices__run-pill--${statusTagVariant(kind)}`}>
       <StatusGlyph status={kind} spinning={running} />
       <span className="ma-slices__run-text">{runStatusText(run)}</span>
-      {active && <span className="ma-slices__run-time">{formatElapsed(elapsed)}</span>}
+      {showElapsed && (
+        <span className="ma-slices__run-time" title={finished ? `执行耗时 ${formatElapsed(elapsed)}` : undefined}>
+          {formatElapsed(elapsed)}
+        </span>
+      )}
     </span>
   );
 }

@@ -1014,7 +1014,9 @@ export function SessionView({
   const configuredModel = configuredChoice?.name || (usesPreset ? selectedTier?.model : current?.modelId)
     || current?.lastRoute?.model || '未选择模型';
   const sourceName = configuredChoice?.group || (usesPreset ? selectedTier?.channel : current?.modelSource);
-  const modelLabel = [sourceName, configuredModel, current?.reasoning || (usesPreset && selectedTier?.reasoning) || '默认推理'].filter(Boolean).join(' · ');
+  // 思考强度单独成片展示，模型胶囊本身只拼渠道与模型名，避免三段文本挤在一起被截断。
+  const modelLabel = [sourceName, configuredModel].filter(Boolean).join(' · ');
+  const reasoningLabel = current?.reasoning || (usesPreset && selectedTier?.reasoning) || '默认推理';
   /** 配置模型与实际路由在模型或渠道上不一致时才展示实际路由，便于发现回落与切换。 */
   const routeDiff = (() => {
     const route = current?.lastRoute;
@@ -1033,6 +1035,14 @@ export function SessionView({
       return '';
     }
     return [route.providerName || route.provider, route.accountName, route.model].filter((part) => part !== '').join(' · ');
+  })();
+  // 聚合渠道按候选池动态路由，配置本身看不出命中了哪个供应商/账号，故常驻显示，不依赖 routeDiff 的“与配置不同才显示”逻辑。
+  const aggregateRoute = (() => {
+    const route = current?.lastRoute;
+    if (!current || current.modelSource !== 'aggregate' || !route) {
+      return '';
+    }
+    return [route.providerName || route.provider, route.accountName].filter((part) => part !== '').join(' · ');
   })();
 
   const handleReopenDesign = useCallback(() => {
@@ -1609,6 +1619,9 @@ export function SessionView({
       {current && routeDiff !== '' && (
         <div className="ma-session__model-info" title="配置模型与实际命中渠道不同">实际路由：{routeDiff}</div>
       )}
+      {current && routeDiff === '' && aggregateRoute !== '' && (
+        <div className="ma-session__model-info ma-session__model-info--muted" title="聚合渠道当前命中的供应商与账号">当前命中：{aggregateRoute}</div>
+      )}
       {models && modelChoices.length === 0 && <div className="ma-session__notice">未配置可用渠道或官方 API。 <button type="button" onClick={() => onOpenProviders('providers')}>渠道中心</button> <button type="button" onClick={() => onOpenProviders('official')}>官方 API 配置</button></div>}
       <div className="ma-session__workspace">
         <div className="ma-session__chat">
@@ -1706,6 +1719,7 @@ export function SessionView({
               tierLabel={modelLabel}
               tierDisabled={!current || (modelChoices.length === 0)}
               onOpenTier={() => openPanel('tier')}
+              reasoningLabel={current ? reasoningLabel : undefined}
               onOpenBalances={() => onOpenProviders('balances')}
               onOpenUsage={() => onOpenProviders('usage')}
               inputTokens={meterInput}

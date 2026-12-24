@@ -607,8 +607,10 @@ func (r *ledgerRepo) ByProvider(ctx context.Context, from, to string) ([]Provide
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT provider, SUM(requests), SUM(input_tokens), SUM(output_tokens),
 			SUM(cache_read_tokens), SUM(cache_write_tokens)
-		 FROM token_ledger_daily WHERE day BETWEEN ? AND ?
-		 GROUP BY provider ORDER BY SUM(requests) DESC, provider`, from, to)
+		 FROM token_ledger_daily WHERE day BETWEEN ? AND ? AND provider <> ?
+		 GROUP BY provider ORDER BY SUM(requests) DESC, provider`,
+		// aggregate 是聚合路由失败时的占位 provider，不是真实渠道，不计入“按渠道”用量看板。
+		from, to, ModelSourceAggregate)
 	if err != nil {
 		return nil, fmt.Errorf("按渠道汇总用量: %w", err)
 	}
@@ -629,8 +631,10 @@ func (r *ledgerRepo) ByModel(ctx context.Context, from, to string) ([]ModelUsage
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT provider, model, SUM(requests), SUM(input_tokens), SUM(output_tokens),
 			SUM(cache_read_tokens), SUM(cache_write_tokens)
-		 FROM token_ledger_daily WHERE day BETWEEN ? AND ?
-		 GROUP BY provider, model ORDER BY SUM(requests) DESC, provider, model`, from, to)
+		 FROM token_ledger_daily WHERE day BETWEEN ? AND ? AND provider <> ?
+		 GROUP BY provider, model ORDER BY SUM(requests) DESC, provider, model`,
+		// 同上：aggregate 占位 provider 不代表真实渠道，按模型视角也应排除，避免展示一行“provider=aggregate”的噪声。
+		from, to, ModelSourceAggregate)
 	if err != nil {
 		return nil, fmt.Errorf("按模型汇总用量: %w", err)
 	}
@@ -1004,9 +1008,11 @@ func (r *ledgerRepo) TaskProviderTotals(ctx context.Context, fromTs, toTs int64)
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT provider, COALESCE(SUM(estimated_credits), 0), COALESCE(SUM(requests), 0),
 			COALESCE(SUM(errors), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
-		 FROM task_run_breakdowns WHERE updated_at >= ? AND (? = 0 OR updated_at <= ?)
+		 FROM task_run_breakdowns WHERE updated_at >= ? AND (? = 0 OR updated_at <= ?) AND provider <> ?
 		 GROUP BY provider ORDER BY COALESCE(SUM(estimated_credits), 0) DESC, provider`,
-		fromTs, toTs, toTs)
+		// aggregate 是聚合路由失败时的占位 provider（网关 recordComm 兜底写入，见 gateway/handlers.go），
+		// 不是真实渠道，不能计入“各渠道消耗积分”汇总，否则会多出一个不存在的渠道。
+		fromTs, toTs, toTs, ModelSourceAggregate)
 	if err != nil {
 		return nil, fmt.Errorf("汇总渠道估算消耗: %w", err)
 	}

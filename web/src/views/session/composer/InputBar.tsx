@@ -36,6 +36,8 @@ export interface InputBarProps {
   tierLabel: string;
   tierDisabled?: boolean;
   onOpenTier?: () => void;
+  /** 当前会话的思考强度标签；单独展示，不与模型胶囊拼在一起，未提供时不渲染。 */
+  reasoningLabel?: string;
   /** 供 / 命令建议识别余量入口；未提供时该命令不再出现。 */
   onOpenBalances?: () => void;
   /** 供 / 命令建议识别用量入口；未提供时该命令不再出现。 */
@@ -72,6 +74,7 @@ export function InputBar(props: InputBarProps) {
     tierLabel,
     tierDisabled = false,
     onOpenTier,
+    reasoningLabel,
     inputTokens,
     outputTokens,
     contextWindow = 0,
@@ -227,6 +230,17 @@ export function InputBar(props: InputBarProps) {
               <span>{tierLabel}</span>
               <ChevronDown size={11} />
             </button>
+            {reasoningLabel !== undefined && (
+              <button
+                type="button"
+                className="ma-composer__pill ma-composer__pill--muted ma-composer__pill--btn"
+                disabled={tierDisabled}
+                title="当前思考强度，点击可在模型切换面板调整"
+                onClick={onOpenTier}
+              >
+                <span>{reasoningLabel}</span>
+              </button>
+            )}
           </div>
           <div className="ma-composer__trailing">
             <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} contextWindow={contextWindow} />

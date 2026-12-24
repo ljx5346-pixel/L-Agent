@@ -233,6 +233,19 @@
   cursor: not-allowed;
 }
 
+/* 思考强度等弱化信息标签：比普通胶囊更轻，不抢模型胶囊的视觉重量。 */
+.ma-composer__pill--muted {
+  padding: 3px 7px;
+  background-color: transparent;
+  border-style: dashed;
+  color: var(--dim);
+  font-weight: 500;
+}
+
+.ma-composer__pill--muted:hover:not(:disabled) {
+  color: var(--text);
+}
+
 .ma-composer__send {
   display: grid;
   place-items: center;

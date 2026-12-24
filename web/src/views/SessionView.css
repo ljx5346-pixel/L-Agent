@@ -141,6 +141,12 @@
   overflow-wrap: anywhere;
 }
 
+/* 聚合渠道常驻路由提示：日常信息而非告警，用中性色避免和“回落/异常”提示混淆。 */
+.ma-session__model-info--muted {
+  color: var(--dim);
+  background: var(--inset);
+}
+
 /* ==================== 分组模型 / 档位选择弹窗 ==================== */
 .ma-session__model-dialog {
   width: min(780px, calc(100vw - 32px));
