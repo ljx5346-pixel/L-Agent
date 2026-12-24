@@ -76,10 +76,10 @@ func (s *designService) registerHistoryRPC(r *rpc.Router) {
 		}
 		return api.DesignConfirmedDetail{
 			DesignConfirmedInfo: *toAPIConfirmed(confirmed),
-			WorkspacePath: rec.WorkspacePath,
-			Entry:         v.Manifest.Entry,
-			Pages:         append([]string{}, v.Manifest.Pages...),
-			HasArtifact:   v.ArtifactDir != "",
+			WorkspacePath:       rec.WorkspacePath,
+			Entry:               v.Manifest.Entry,
+			Pages:               append([]string{}, v.Manifest.Pages...),
+			HasArtifact:         v.ArtifactDir != "",
 		}, nil
 	})
 }

@@ -486,6 +486,8 @@ type sessionService struct {
 	schedule *scheduleService
 	// mainAgents 记录主Agent 会话的默认注入设置，键为会话 ID。
 	mainAgents map[string]mainAgentInjection
+	// approvals 保存各会话的“总是允许”记录。
+	approvals map[string]*approval.Memory
 
 	wg sync.WaitGroup
 }
@@ -498,6 +500,7 @@ func newSessionService(d *deps, status *statusService) *sessionService {
 		status:     status,
 		running:    make(map[string]*sessionRun),
 		mainAgents: make(map[string]mainAgentInjection),
+		approvals:  make(map[string]*approval.Memory),
 	}
 }
 
@@ -1909,6 +1912,23 @@ func (s *sessionService) endRun(run *sessionRun) {
 	}
 }
 
+// approvalRoots 是免审批读取的目录：工作目录、超长输出落盘、本会话附件与全局技能。
+func approvalRoots(row store.Session, loader *skills.Loader) []string {
+	return []string{row.WorkspacePath, session.SpillDir(), session.AttachmentsDir(row.ID), loader.GlobalDir()}
+}
+
+// approvalMemory 返回会话级审批记忆，使“总是允许”跨轮次生效。
+func (s *sessionService) approvalMemory(id string) *approval.Memory {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.approvals[id]
+	if !ok {
+		m = approval.NewMemory()
+		s.approvals[id] = m
+	}
+	return m
+}
+
 // policyFor 返回会话模式对应的审批策略：executor 强制 bypass，其余取配置默认策略。
 func (s *sessionService) policyFor(mode string) approval.Policy {
 	if mode == store.SessionModeExecutor {
@@ -2149,6 +2169,8 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 		Tools:         cfg.Approval.Allowlist.Tools,
 		ShellPrefixes: cfg.Approval.Allowlist.ShellPrefixes,
 		Slice:         approvalSlice(row),
+		Roots:         approvalRoots(row, loader),
+		Memory:        s.approvalMemory(row.ID),
 		Prompter: approval.PrompterFunc(func(ctx context.Context, req approval.Request) (string, error) {
 			return s.promptApproval(ctx, run, log, req)
 		}),
@@ -2452,9 +2474,9 @@ func (s *sessionService) deleteSession(ctx context.Context, id string) error {
 		s.logger.Warn("删除会话日志失败", "session", row.ID, "err", err)
 	}
 	// 会话已删除，主Agent 注入记录随之失效，避免同一 ID 被复用时沿用旧名单。
-	s.mu.Lock()
+	// 此处仍持有 s.mu，不可再次加锁。
 	delete(s.mainAgents, row.ID)
-	s.mu.Unlock()
+	delete(s.approvals, row.ID)
 	return nil
 }
 

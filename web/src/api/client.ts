@@ -103,8 +103,8 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
 }
 
 /**
- * 拉取宿主初始启动参数（initialPath / gallery / connected / token），
- * 并自动缓存服务端下发的访问令牌用于后续 rpc() 与 SSE 订阅。
+ * 拉取宿主初始启动参数（initialPath / gallery / connected）。
+ * 访问令牌由宿主写在页面地址上，本请求也需携带。
  */
 export async function bootstrap(signal?: AbortSignal): Promise<BootstrapInfo> {
   const res = await fetch(buildUrl('/api/bootstrap'), {
@@ -122,11 +122,7 @@ export async function bootstrap(signal?: AbortSignal): Promise<BootstrapInfo> {
     );
   }
 
-  const info = (await res.json()) as BootstrapInfo;
-  if (info.token) {
-    config.token = info.token;
-  }
-  return info;
+  return (await res.json()) as BootstrapInfo;
 }
 
 /**

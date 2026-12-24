@@ -39,16 +39,16 @@ const (
 )
 
 var (
-	kernel32PopDLL          = windows.NewLazySystemDLL("kernel32.dll")
-	procGetModuleHandleW    = kernel32PopDLL.NewProc("GetModuleHandleW")
-	user32PopDLL            = windows.NewLazySystemDLL("user32.dll")
-	procRegisterClassExW    = user32PopDLL.NewProc("RegisterClassExW")
-	procCreateWindowExW     = user32PopDLL.NewProc("CreateWindowExW")
-	procDefWindowProcW      = user32PopDLL.NewProc("DefWindowProcW")
-	procUpdateWindow        = user32PopDLL.NewProc("UpdateWindow")
-	procSetFocus            = user32PopDLL.NewProc("SetFocus")
-	procLoadCursorW         = user32PopDLL.NewProc("LoadCursorW")
-	procSetWindowTextW      = user32PopDLL.NewProc("SetWindowTextW")
+	kernel32PopDLL       = windows.NewLazySystemDLL("kernel32.dll")
+	procGetModuleHandleW = kernel32PopDLL.NewProc("GetModuleHandleW")
+	user32PopDLL         = windows.NewLazySystemDLL("user32.dll")
+	procRegisterClassExW = user32PopDLL.NewProc("RegisterClassExW")
+	procCreateWindowExW  = user32PopDLL.NewProc("CreateWindowExW")
+	procDefWindowProcW   = user32PopDLL.NewProc("DefWindowProcW")
+	procUpdateWindow     = user32PopDLL.NewProc("UpdateWindow")
+	procSetFocus         = user32PopDLL.NewProc("SetFocus")
+	procLoadCursorW      = user32PopDLL.NewProc("LoadCursorW")
+	procSetWindowTextW   = user32PopDLL.NewProc("SetWindowTextW")
 
 	popoutClassOnce sync.Once
 	popoutClassErr  error
@@ -300,11 +300,11 @@ type comPermissionArgs struct {
 
 type comNewWindowArgsVtbl struct {
 	comIUnknownVtbl
-	GetURI            uintptr
-	PutNewWindow      uintptr
-	GetNewWindow      uintptr
-	PutHandled        uintptr
-	GetHandled        uintptr
+	GetURI             uintptr
+	PutNewWindow       uintptr
+	GetNewWindow       uintptr
+	PutHandled         uintptr
+	GetHandled         uintptr
 	GetIsUserInitiated uintptr
 }
 
@@ -382,8 +382,8 @@ var (
 )
 
 func comQueryInterface(_, _, _ uintptr) uintptr { return 0 }
-func comAddRef(_ uintptr) uintptr              { return 1 }
-func comRelease(_ uintptr) uintptr             { return 1 }
+func comAddRef(_ uintptr) uintptr               { return 1 }
+func comRelease(_ uintptr) uintptr              { return 1 }
 
 type popoutConfig struct {
 	bridge    *bridge
@@ -399,17 +399,17 @@ type popoutManager struct {
 	cfg popoutConfig
 	log *slog.Logger
 
-	mu             sync.Mutex
-	closed         bool
-	byPopoutID     map[string]*popoutWindow
-	byWindowID     map[string]*popoutWindow
-	uiQueue        []func()
-	env            *comWebViewEnv
-	envHandler     *comCallbackObject
-	envHandlerID   uintptr
+	mu              sync.Mutex
+	closed          bool
+	byPopoutID      map[string]*popoutWindow
+	byWindowID      map[string]*popoutWindow
+	uiQueue         []func()
+	env             *comWebViewEnv
+	envHandler      *comCallbackObject
+	envHandlerID    uintptr
 	envInitializing bool
-	envWaiters     []*popoutWindow
-	envPinner      runtime.Pinner
+	envWaiters      []*popoutWindow
+	envPinner       runtime.Pinner
 }
 
 type popoutOpenOutcome struct {
@@ -574,9 +574,9 @@ func (pm *popoutManager) open(ctx context.Context, workspace string, req PopoutO
 	title := sanitizeWindowTitle(req.Title, "L · 设计稿")
 
 	var (
-		existing       *popoutWindow
-		waitCh         chan popoutOpenOutcome
-		newWin         *popoutWindow
+		existing        *popoutWindow
+		waitCh          chan popoutOpenOutcome
+		newWin          *popoutWindow
 		initialMigrated bool
 	)
 

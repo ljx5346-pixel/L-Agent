@@ -469,7 +469,6 @@ export interface BootstrapInfo {
   initialPath: string;
   gallery: boolean;
   connected: boolean;
-  token: string;
 }
 
 /** 本地桥接 /api/rpc 错误对象。 */

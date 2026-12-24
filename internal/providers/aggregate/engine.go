@@ -497,6 +497,7 @@ func normalizeExpiryProbeBudget(raw *time.Duration) time.Duration {
 //   - 均分让每个账号都有机会，且快账号省下的预算自动滚给后续账号，避免首号慢死把后续账号永久饿死；
 //   - 下限 1500ms 避免账号多时均分过小（如 8s÷31=258ms）把正常渠道全截断成 UNUSABLE；
 //   - min(remaining, ...) 构成总时长硬上界，下限不得透支总预算（JetHub 实测漏此项时 31 号全挂跑了 46.8s）。
+//
 // budget == 0 表示不封顶，返回 0。
 func expiryProbeSlice(budget, remaining time.Duration, remainingAccounts int) time.Duration {
 	if budget == 0 || remaining <= 0 {
@@ -1698,7 +1699,7 @@ func blockerOf(candidates []Candidate) string {
 //     → expiry 升序（越早作废越先用；ExpiryNever 为 +Inf 排在具体到期时刻之后且仍可当选）
 //     → price 倍率升序（只看展示名解析结果，无标注为 +Inf）
 //     → 声明顺序兜底（靠 sort.SliceStable 保留 buildLogicalModels 产出的声明顺序，
-//       不再显式按 Provider/RealID 字典序重排）。
+//     不再显式按 Provider/RealID 字典序重排）。
 func sortCandidates(key string, candidates []Candidate, tables settingsTables) []Candidate {
 	var ranks map[string]int
 	if !IsAutoModel(key) && tables.orderMode == OrderModeCustom {

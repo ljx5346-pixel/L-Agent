@@ -104,31 +104,31 @@ type DesignRuntimeDiagnostic struct {
 
 // DesignRuntimeBuildInfo 记录最近一次成功或失败的构建摘要。
 type DesignRuntimeBuildInfo struct {
-	Generation int64    `json:"generation"`
-	Success    bool     `json:"success"`
-	DurationMs int64    `json:"durationMs"`
-	Files      []string `json:"files,omitempty"`
-	ArtifactDir string  `json:"artifactDir,omitempty"`
-	FinishedAt int64    `json:"finishedAt"`
-	Error      string   `json:"error,omitempty"`
+	Generation  int64    `json:"generation"`
+	Success     bool     `json:"success"`
+	DurationMs  int64    `json:"durationMs"`
+	Files       []string `json:"files,omitempty"`
+	ArtifactDir string   `json:"artifactDir,omitempty"`
+	FinishedAt  int64    `json:"finishedAt"`
+	Error       string   `json:"error,omitempty"`
 }
 
 // DesignRuntimeStatusResult 描述单个设计稿当前的运行状态、开发地址、产物代次与诊断摘要。
 type DesignRuntimeStatusResult struct {
-	ID                 string                    `json:"id"`
-	WorkspacePath      string                    `json:"workspacePath"`
-	Dir                string                    `json:"dir"`
-	Framework          string                    `json:"framework"`
-	AdaptMode          string                    `json:"adaptMode"`
-	Adapted            bool                      `json:"adapted"`
-	Status             string                    `json:"status"`
-	DevURL             string                    `json:"devUrl,omitempty"`
-	Host               string                    `json:"host,omitempty"`
-	Port               int                       `json:"port,omitempty"`
-	SourceGeneration   int64                     `json:"sourceGeneration"`
-	ArtifactGeneration int64                     `json:"artifactGeneration"`
-	HasArtifact        bool                      `json:"hasArtifact"`
-	ArtifactDir        string                    `json:"artifactDir,omitempty"`
+	ID                 string `json:"id"`
+	WorkspacePath      string `json:"workspacePath"`
+	Dir                string `json:"dir"`
+	Framework          string `json:"framework"`
+	AdaptMode          string `json:"adaptMode"`
+	Adapted            bool   `json:"adapted"`
+	Status             string `json:"status"`
+	DevURL             string `json:"devUrl,omitempty"`
+	Host               string `json:"host,omitempty"`
+	Port               int    `json:"port,omitempty"`
+	SourceGeneration   int64  `json:"sourceGeneration"`
+	ArtifactGeneration int64  `json:"artifactGeneration"`
+	HasArtifact        bool   `json:"hasArtifact"`
+	ArtifactDir        string `json:"artifactDir,omitempty"`
 	// ArtifactStale 为 true 表示当前源码尚未成功替换最近一次静态产物（正在构建或编译报错）。
 	ArtifactStale bool                      `json:"artifactStale"`
 	LeaseCount    int                       `json:"leaseCount"`

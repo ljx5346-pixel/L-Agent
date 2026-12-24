@@ -73,7 +73,7 @@ export function useRecentHistory(workspacePath: string, reloadToken: number) {
           if (signal.aborted) return;
           setError(page.warnings.join('\n'));
           if (page.items.length) {
-            latest = Math.max(latest, page.items[0].updatedAt);
+            latest = Math.max(latest, page.items[0]!.updatedAt);
             setItems((current) => mergeHistory(current, page.items));
           }
           before = page.next;

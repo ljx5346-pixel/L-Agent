@@ -288,9 +288,9 @@ func (placeholderSource) Fields() []api.StatusField {
 
 // 状态栏字段键：quota 与 today 由渠道中心服务接管 M0 占位数据源的同名字段。
 const (
-	statusFieldQuota     = "quota"
-	statusPartAccounts   = "accounts"
-	statusPartProviders  = "providers"
+	statusFieldQuota    = "quota"
+	statusPartAccounts  = "accounts"
+	statusPartProviders = "providers"
 	// statusFieldToday 是今日用量字段的键；M0 占位数据源沿用同一个键。
 	statusFieldToday = "today"
 	// statusFieldWeixin 是微信连接状态字段的键；由微信渠道服务接管。

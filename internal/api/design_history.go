@@ -2,12 +2,12 @@ package api
 
 var (
 	// 保持 design.info 的协议名和基础字段，旧客户端可继续按 DesignDetail 解码。
-	DesignHistoryInfo = Method[DesignInfoParams, DesignHistoryDetail]{DesignInfo.Name}
-	DesignSnapshot    = Method[DesignSnapshotParams, DesignDetail]{"design.snapshot"}
-	DesignRestore     = Method[DesignRestoreParams, DesignDetail]{"design.restore"}
-	DesignFork        = Method[DesignForkParams, DesignDetail]{"design.fork"}
-	DesignConfirm       = Method[DesignConfirmParams, DesignConfirmedInfo]{"design.confirm"}
-	DesignConfirmedGet  = Method[DesignInfoParams, DesignConfirmedDetail]{"design.confirmed"}
+	DesignHistoryInfo  = Method[DesignInfoParams, DesignHistoryDetail]{DesignInfo.Name}
+	DesignSnapshot     = Method[DesignSnapshotParams, DesignDetail]{"design.snapshot"}
+	DesignRestore      = Method[DesignRestoreParams, DesignDetail]{"design.restore"}
+	DesignFork         = Method[DesignForkParams, DesignDetail]{"design.fork"}
+	DesignConfirm      = Method[DesignConfirmParams, DesignConfirmedInfo]{"design.confirm"}
+	DesignConfirmedGet = Method[DesignInfoParams, DesignConfirmedDetail]{"design.confirmed"}
 )
 
 type DesignSnapshotParams struct {
@@ -41,7 +41,7 @@ type DesignConfirmedInfo struct {
 	SchemeID string `json:"schemeId"`
 	Name     string `json:"name"`
 	// Revision 是已封存并获确认的修订号，仅能按此修订读取定稿快照。
-	Revision int `json:"revision"`
+	Revision int    `json:"revision"`
 	Digest   string `json:"digest"`
 	// ConfirmedAt 是用户确认时间，Unix 毫秒。
 	ConfirmedAt int64 `json:"confirmedAt"`

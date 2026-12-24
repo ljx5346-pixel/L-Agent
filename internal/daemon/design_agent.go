@@ -49,7 +49,7 @@ const designTaskSystemPrompt = `## 本地设计工作台约定
 var (
 	reDraftID = regexp.MustCompile(`(?i)\bd-[0-9a-f]{8,64}\b`)
 	// 匹配稿件 ID 紧邻或同句指定的历史版本号，如 d-xxx@1、d-xxx#2、d-xxx v1、d-xxx 的第 2 版 / 修订 2 / 版本 2 / revision 2。
-	reDraftPinnedAfter = regexp.MustCompile(`(?i)\b(d-[0-9a-f]{8,64})\b[^\n。；;]{0,36}?(?:[@#]\s*(\d{1,5})\b|\b(?:rev(?:ision)?|v)\s*(\d{1,5})\b|(?:第\s*(\d{1,5})\s*(?:版|个版本|次修订))|(?:(?:版本|修订)\s*v?(\d{1,5})\b))`)
+	reDraftPinnedAfter  = regexp.MustCompile(`(?i)\b(d-[0-9a-f]{8,64})\b[^\n。；;]{0,36}?(?:[@#]\s*(\d{1,5})\b|\b(?:rev(?:ision)?|v)\s*(\d{1,5})\b|(?:第\s*(\d{1,5})\s*(?:版|个版本|次修订))|(?:(?:版本|修订)\s*v?(\d{1,5})\b))`)
 	reDraftPinnedBefore = regexp.MustCompile(`(?i)(?:\b(?:rev(?:ision)?|v)\s*(\d{1,5})\b|(?:第\s*(\d{1,5})\s*(?:版|个版本|次修订))|(?:(?:版本|修订)\s*v?(\d{1,5})\b))[^\n。；;]{0,24}?\b(d-[0-9a-f]{8,64})\b`)
 )
 

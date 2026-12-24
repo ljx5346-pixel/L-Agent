@@ -268,7 +268,9 @@ func (p *Provider) fetchRemoteCatalog(
 // parseCatalog 解析模型目录响应。
 //
 // 远端真实结构（对齐 JetHub `parseRaccoonModelCatalog`）：
-//   {"code": 0, "data": {"categories": [{"type": "chat", "models": [...]}]}}
+//
+//	{"code": 0, "data": {"categories": [{"type": "chat", "models": [...]}]}}
+//
 // 同时向后兼容裸数组或 `{data: [...]}` 形态。
 // `visible: false` 的条目（客户端内部模型）一律过滤：它们不是给用户选的。
 func parseCatalog(raw json.RawMessage) []modelMeta {

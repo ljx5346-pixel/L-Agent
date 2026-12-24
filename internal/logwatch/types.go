@@ -78,8 +78,8 @@ type Line struct {
 	Timestamp time.Time `json:"timestamp"`
 	// ReceivedAt 为跟随器接收到该行的本地时间，与来源时间分开记录。
 	ReceivedAt time.Time `json:"received_at"`
-	Level     Level     `json:"level"`
-	Kind      Kind      `json:"kind"`
+	Level      Level     `json:"level"`
+	Kind       Kind      `json:"kind"`
 	// Summary 是可直接展示的可读文本，一条原始行可能展开为多条。
 	Summary string `json:"summary"`
 	// Raw 是该行对应的原始日志文本，供窗口侧展开查看。

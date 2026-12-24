@@ -263,13 +263,13 @@ type Session struct {
 	ProfileDir string
 	CDP        *CDPClient
 
-	cmd        *exec.Cmd
-	job        *processJob
-	exitCh     chan error
-	mu         sync.Mutex
-	closed     bool
-	exited     bool
-	exitErr    error
+	cmd     *exec.Cmd
+	job     *processJob
+	exitCh  chan error
+	mu      sync.Mutex
+	closed  bool
+	exited  bool
+	exitErr error
 }
 
 // StartSession 启动隔离临时配置的本机 Edge/Chrome 实例并建立 CDP 调试连接。

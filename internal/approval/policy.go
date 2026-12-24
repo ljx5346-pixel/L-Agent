@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -96,14 +97,27 @@ type Options struct {
 	ShellPrefixes []string
 	// Slice 是审批块标题行显示的切片或模式标签。
 	Slice string
+	// Roots 是免审批读取的目录；首个为工作目录（相对路径的解析基准）。为空时不限制读取范围。
+	Roots []string
+	// Memory 保存“总是允许”的决策；同一会话的多轮复用同一实例。为空时仅在本实例内记忆。
+	Memory *Memory
 	// Prompter 是 ask 策略的挂起回调；为空时需要审批的调用一律拒绝。
 	Prompter Prompter
 	// NewRequestID 生成审批请求 ID；为空时使用内置的随机 ID。
 	NewRequestID func() string
 }
 
+// Memory 是会话级的“总是允许”记录，并发安全。
+type Memory struct {
+	mu   sync.RWMutex
+	keys map[string]struct{}
+}
+
+// NewMemory 创建空的审批记忆。
+func NewMemory() *Memory { return &Memory{keys: make(map[string]struct{})} }
+
 // Approver 实现强制禁令、审批策略与会话级白名单记忆，并发安全。
-// 一个实例对应一个会话：白名单只保存在内存中，会话结束即失效。
+// “总是允许”的记录保存在 Memory 中，由调用方决定其生命周期。
 type Approver struct {
 	policy        Policy
 	mode          string
@@ -113,8 +127,8 @@ type Approver struct {
 	prompter      Prompter
 	newRequestID  func() string
 
-	mu        sync.RWMutex
-	allowlist map[string]struct{}
+	roots  []string
+	memory *Memory
 }
 
 // New 创建审批器；策略取值非法时返回错误。
@@ -140,6 +154,10 @@ func New(opts Options) (*Approver, error) {
 	if newID == nil {
 		newID = randomRequestID
 	}
+	memory := opts.Memory
+	if memory == nil {
+		memory = NewMemory()
+	}
 	return &Approver{
 		policy:        policy,
 		mode:          opts.Mode,
@@ -148,7 +166,8 @@ func New(opts Options) (*Approver, error) {
 		slice:         opts.Slice,
 		prompter:      opts.Prompter,
 		newRequestID:  newID,
-		allowlist:     make(map[string]struct{}),
+		roots:         opts.Roots,
+		memory:        memory,
 	}, nil
 }
 
@@ -191,6 +210,14 @@ func (a *Approver) Hook() core.HookFunc {
 		case PolicyBypass:
 			return core.AllowResult(), nil
 		case PolicyAllowlist:
+			if path, outside := a.outsideRoots(toolName, ev.ToolCall.Arguments); outside {
+				return core.DenyResult(fmt.Sprintf("allowlist 策略：%q 在工作目录之外，已拒绝读取。", path)), nil
+			}
+			if toolName == ToolShell {
+				if reason := unsafeShellArgs(command, ev.ToolCall.Arguments, a.roots); reason != "" {
+					return core.DenyResult("allowlist 策略：" + reason + "，已拒绝执行。"), nil
+				}
+			}
 			return a.checkAllowlist(toolName, command), nil
 		default:
 			return a.checkAsk(ctx, toolName, command, ev.ToolCall.Arguments)
@@ -199,9 +226,15 @@ func (a *Approver) Hook() core.HookFunc {
 }
 
 // checkAllowlist 只放行配置白名单内的工具与命令前缀。
-// shell 命令要求每个子命令都命中前缀，避免借白名单前缀夹带其它命令。
+// shell 命令要求每个子命令都按词命中前缀，且不含重定向、子表达式等可夹带其它操作的语法。
 func (a *Approver) checkAllowlist(toolName, command string) core.HookResult {
 	if toolName == ToolShell {
+		if strings.ContainsAny(command, allowlistUnsafeChars) {
+			return core.DenyResult("allowlist 策略：命令含重定向、括号、变量或转义语法，已拒绝执行。")
+		}
+		if flag := dangerousFlag(command); flag != "" {
+			return core.DenyResult(fmt.Sprintf("allowlist 策略：参数 %q 可执行其它程序或写文件，已拒绝执行。", flag))
+		}
 		segments := Segments(command)
 		if len(segments) == 0 {
 			return core.DenyResult("allowlist 策略：shell 命令为空，已拒绝执行。")
@@ -222,13 +255,111 @@ func (a *Approver) checkAllowlist(toolName, command string) core.HookResult {
 	return core.DenyResult(fmt.Sprintf("allowlist 策略：工具 %q 不在白名单内，已拒绝执行。", toolName))
 }
 
+// matchShellPrefix 按词比较：前缀 "git status" 不匹配 "git statusfoo"。
 func (a *Approver) matchShellPrefix(segment string) bool {
-	seg := normalizeCommandText(segment)
-	if seg == "" {
-		return false
-	}
+	words := splitWords(segment)
 	for _, p := range a.shellPrefixes {
-		if strings.HasPrefix(seg, p) {
+		want := strings.Fields(p)
+		if len(want) == 0 || len(words) < len(want) {
+			continue
+		}
+		if strings.EqualFold(strings.Join(words[:len(want)], "\x00"), strings.Join(want, "\x00")) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	// allowlistUnsafeChars 是白名单命令中一律拒绝的语法字符；管道与分号由逐段匹配处理。
+	allowlistUnsafeChars = "<>(){}$`‘’‚‛“”„"
+	// compoundChars 额外包含命令分隔符，含任一字符的命令不按程序名记忆。
+	compoundChars = allowlistUnsafeChars + ";|&\n\r"
+)
+
+// dangerousFlag 返回命令中能让只读类命令执行其它程序或写文件的参数。
+func dangerousFlag(command string) string {
+	for _, w := range splitWords(command) {
+		name, _, _ := strings.Cut(strings.ToLower(w), "=")
+		if strings.HasPrefix(name, "--") {
+			name = name[1:]
+		}
+		switch name {
+		case "-exec", "-toolexec", "-vettool", "-ldflags", "-gcflags", "-asmflags",
+			"-overlay", "-o", "-output", "-ext-diff":
+			return w
+		}
+	}
+	return ""
+}
+
+// unsafeShellArgs 检查命令前缀之外的 shell 工具参数。
+func unsafeShellArgs(command, rawArgs string, roots []string) string {
+	var args struct {
+		Shell string `json:"shell"`
+		CWD   string `json:"cwd"`
+	}
+	_ = json.Unmarshal([]byte(rawArgs), &args)
+	// bash 的反斜杠是转义符，可把危险参数伪装过去；PowerShell 中它只是路径分隔符。
+	if strings.EqualFold(strings.TrimSpace(args.Shell), "bash") && strings.Contains(command, `\`) {
+		return "bash 命令含反斜杠转义"
+	}
+	if args.CWD != "" && !withinRoots(args.CWD, roots) {
+		return "cwd 在工作目录之外"
+	}
+	return ""
+}
+
+// outsideRoots 判断只读文件工具的目标是否落在允许目录之外。
+func (a *Approver) outsideRoots(toolName, rawArgs string) (string, bool) {
+	switch strings.ToLower(toolName) {
+	case "read", "glob", "grep":
+	default:
+		return "", false
+	}
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil || strings.TrimSpace(args.Path) == "" {
+		return "", false
+	}
+	if withinRoots(args.Path, a.roots) {
+		return "", false
+	}
+	return resolvePath(args.Path, a.roots), true
+}
+
+// resolvePath 按工具的解析规则取绝对路径，并尽量展开符号链接与目录联接。
+func resolvePath(p string, roots []string) string {
+	p = strings.TrimSpace(p)
+	if !filepath.IsAbs(p) && len(roots) > 0 {
+		p = filepath.Join(roots[0], p)
+	}
+	p = filepath.Clean(p)
+	// 目标可能尚不存在：展开最深的现存上级目录，使链接与 Windows 短文件名两侧一致。
+	rest := ""
+	for dir := p; ; dir = filepath.Dir(dir) {
+		if target, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(target, rest)
+		}
+		if filepath.Dir(dir) == dir {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
+func withinRoots(p string, roots []string) bool {
+	if len(roots) == 0 {
+		return true
+	}
+	target := resolvePath(p, roots)
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		rel, err := filepath.Rel(resolvePath(root, nil), target)
+		if err == nil && (rel == "." || filepath.IsLocal(rel)) {
 			return true
 		}
 	}
@@ -237,11 +368,16 @@ func (a *Approver) matchShellPrefix(segment string) bool {
 
 // checkAsk 放行只读工具与已记住的白名单项，其余经 Prompter 挂起等待用户决策。
 func (a *Approver) checkAsk(ctx context.Context, toolName, command, rawArgs string) (core.HookResult, error) {
-	if _, ok := readOnlyTools[strings.ToLower(toolName)]; ok {
+	outsidePath, outside := a.outsideRoots(toolName, rawArgs)
+	if _, ok := readOnlyTools[strings.ToLower(toolName)]; ok && !outside {
 		return core.AllowResult(), nil
 	}
 
 	key := a.memoryKey(toolName, command)
+	if outside {
+		// 工作目录外的读取按目录记忆，不因一次授权放开任意路径。
+		key = "outside:" + filepath.Dir(outsidePath)
+	}
 	if a.remembered(key) {
 		return core.AllowResult(), nil
 	}
@@ -275,9 +411,13 @@ func (a *Approver) checkAsk(ctx context.Context, toolName, command, rawArgs stri
 	}
 }
 
-// memoryKey 返回 always 决策记住的键：shell 工具记主程序名，MCP 工具与其余工具记工具全名。
+// memoryKey 返回 always 决策记住的键：简单 shell 命令记主程序名，复合命令只记原文，
+// 其余工具记工具全名。
 func (a *Approver) memoryKey(toolName, command string) string {
 	if toolName == ToolShell {
+		if strings.ContainsAny(command, compoundChars) {
+			return ToolShell + "=" + command
+		}
 		if prog := ShellProgram(command); prog != "" {
 			return ToolShell + ":" + prog
 		}
@@ -286,16 +426,16 @@ func (a *Approver) memoryKey(toolName, command string) string {
 }
 
 func (a *Approver) remembered(key string) bool {
-	a.mu.RLock()
-	_, ok := a.allowlist[key]
-	a.mu.RUnlock()
+	a.memory.mu.RLock()
+	_, ok := a.memory.keys[key]
+	a.memory.mu.RUnlock()
 	return ok
 }
 
 func (a *Approver) remember(key string) {
-	a.mu.Lock()
-	a.allowlist[key] = struct{}{}
-	a.mu.Unlock()
+	a.memory.mu.Lock()
+	a.memory.keys[key] = struct{}{}
+	a.memory.mu.Unlock()
 }
 
 // shellCommand 从 shell 工具参数中取出原始命令；非 shell 工具或参数无法解析时返回空串。

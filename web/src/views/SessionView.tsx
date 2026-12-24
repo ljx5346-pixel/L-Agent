@@ -240,7 +240,7 @@ function contextUsage(events: readonly SessionLogEvent[]) {
     return Math.ceil(ascii / 4) + other;
   };
   for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
+    const event = events[i]!;
     if (event.seq <= cutoff) break;
     const data = asRecord(event.data);
     if (event.type === 'context.summary') {

@@ -18,10 +18,10 @@ const (
 )
 
 var (
-	user32IconDLL             = windows.NewLazySystemDLL("user32.dll")
-	procCreateIconFromResEx   = user32IconDLL.NewProc("CreateIconFromResourceEx")
-	procSendMessageW          = user32IconDLL.NewProc("SendMessageW")
-	procDestroyIcon           = user32IconDLL.NewProc("DestroyIcon")
+	user32IconDLL           = windows.NewLazySystemDLL("user32.dll")
+	procCreateIconFromResEx = user32IconDLL.NewProc("CreateIconFromResourceEx")
+	procSendMessageW        = user32IconDLL.NewProc("SendMessageW")
+	procDestroyIcon         = user32IconDLL.NewProc("DestroyIcon")
 )
 
 type icoEntry struct {

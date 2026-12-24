@@ -3163,7 +3163,7 @@ export function ProvidersView({
             account={account}
             index={index}
             totalInProvider={accounts.length}
-            windowDays={overview?.expiringWindowDays}
+            windowDays={overviewState.expiringWindowDays}
             now={now}
             busy={busyAccount === account.id || bulkBusy}
             testResult={testResults[account.id]}

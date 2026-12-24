@@ -67,9 +67,9 @@ type BuildOptions struct {
 
 // OpenResult 是打开或复用独立预览源的结果。
 type OpenResult struct {
-	Target *Target
+	Target  *Target
 	LeaseID string
-	Status Status
+	Status  Status
 }
 
 // Status 描述单个预览目标（当前稿或历史修订）的运行与连接快照。

@@ -53,19 +53,19 @@ type DesignPreviewOpenParams struct {
 
 // DesignPreviewOpenResult 返回独立预览 URL、产物路径、打开去向及修订关联状态。
 type DesignPreviewOpenResult struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
 	WorkspacePath string `json:"workspacePath"`
-	Revision   int    `json:"revision"`
-	Historical bool   `json:"historical"`
-	PreviewKey string `json:"previewKey"`
-	OpenID     string `json:"openId,omitempty"`
-	LeaseID    string `json:"leaseId,omitempty"`
-	URL        string `json:"url"`
-	DevURL     string `json:"devUrl,omitempty"`
-	Origin     string `json:"origin"`
-	ServingMode string `json:"servingMode"`
-	Status     string `json:"status"`
+	Revision      int    `json:"revision"`
+	Historical    bool   `json:"historical"`
+	PreviewKey    string `json:"previewKey"`
+	OpenID        string `json:"openId,omitempty"`
+	LeaseID       string `json:"leaseId,omitempty"`
+	URL           string `json:"url"`
+	DevURL        string `json:"devUrl,omitempty"`
+	Origin        string `json:"origin"`
+	ServingMode   string `json:"servingMode"`
+	Status        string `json:"status"`
 	// OpenedIn 取 desktop、browser、reused 或 none。
 	OpenedIn           string                    `json:"openedIn"`
 	ClaimedBy          string                    `json:"claimedBy,omitempty"`

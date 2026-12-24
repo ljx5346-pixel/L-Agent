@@ -93,7 +93,6 @@ type bootstrapResponse struct {
 	InitialPath string `json:"initialPath"`
 	Gallery     bool   `json:"gallery"`
 	Connected   bool   `json:"connected"`
-	Token       string `json:"token"`
 	// Origin 是宿主自身来源，供前端校验窗口消息与认领归属。
 	Origin string `json:"origin"`
 	// WindowID 是本窗口实例标识（不含端口），认领预览事件时回传。
@@ -257,10 +256,24 @@ func newBridge(cfg bridgeConfig) (*bridge, error) {
 	mux.HandleFunc("/", b.handleStatic)
 
 	b.server = &http.Server{
-		Handler:           mux,
+		Handler:           b.requireLoopbackHost(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return b, nil
+}
+
+// requireLoopbackHost 拒绝 Host 不是本桥接监听地址的请求，阻断 DNS 重绑定。
+func (b *bridge) requireLoopbackHost(next http.Handler) http.Handler {
+	addr := b.ln.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+	local := net.JoinHostPort("localhost", port)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != addr && !strings.EqualFold(r.Host, local) {
+			writeJSONError(w, http.StatusForbidden, http.StatusForbidden, "forbidden host")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func generateToken() (string, error) {
@@ -345,7 +358,7 @@ func (b *bridge) verifyToken(got string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(b.token)) == 1
 }
 
-// applyCORS 处理同源与 DevURL 跨源访问；遇到 OPTIONS 预检请求时直接响应并返回 true。
+// applyCORS 处理同源与 DevURL 跨源访问；非法来源与 OPTIONS 预检在此直接响应并返回 true。
 func (b *bridge) applyCORS(w http.ResponseWriter, r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	allowed := origin == "" || origin == b.baseURL || (b.devOrigin != "" && origin == b.devOrigin)
@@ -355,11 +368,11 @@ func (b *bridge) applyCORS(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+tokenHeaderName+", X-MyAgent-Window-Id, X-MyAgent-Popout-Id")
 	}
+	if !allowed {
+		w.WriteHeader(http.StatusForbidden)
+		return true
+	}
 	if r.Method == http.MethodOptions {
-		if !allowed {
-			w.WriteHeader(http.StatusForbidden)
-			return true
-		}
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}
@@ -374,13 +387,17 @@ func (b *bridge) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// 令牌只经宿主导航地址下发；本接口不得向未持有令牌的调用方发放任何身份信息。
+	if !b.verifyToken(r.Header.Get(tokenHeaderName)) {
+		writeJSONError(w, http.StatusUnauthorized, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	connected := b.cfg.conn != nil && b.cfg.conn.Connected()
 	workspace := b.currentWorkspace()
 	resp := bootstrapResponse{
 		InitialPath: b.cfg.initialPath,
 		Gallery:     b.cfg.gallery,
 		Connected:   connected,
-		Token:       b.token,
 		Origin:      b.publicOrigin(),
 		WindowID:    b.windowID,
 		Workspace:   workspace,

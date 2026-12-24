@@ -27,17 +27,17 @@ const (
 )
 
 const (
-	externalMCPPrefix      = "mcp__"
-	maxBriefDiagnostics    = 5
-	maxBriefRecentLogs     = 5
-	maxDiagMessageRunes    = 240
-	maxDiagFrameRunes      = 240
-	maxDiagLogEntryRunes   = 200
-	maxInspectElements     = 64
-	maxInspectOverflow     = 24
-	maxInspectConsole      = 16
-	maxInspectTextRunes    = 2400
-	maxInspectLabelRunes   = 120
+	externalMCPPrefix    = "mcp__"
+	maxBriefDiagnostics  = 5
+	maxBriefRecentLogs   = 5
+	maxDiagMessageRunes  = 240
+	maxDiagFrameRunes    = 240
+	maxDiagLogEntryRunes = 200
+	maxInspectElements   = 64
+	maxInspectOverflow   = 24
+	maxInspectConsole    = 16
+	maxInspectTextRunes  = 2400
+	maxInspectLabelRunes = 120
 )
 
 var builtinDesignToolSet = map[string]struct{}{

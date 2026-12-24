@@ -54,12 +54,17 @@ func scanCommand(command, mode string, depth int) *Violation {
 	// 反引号在 PowerShell 中是转义符、在 bash 中是命令替换，两种语义无法从文本区分，
 	// 故把跨度大于 1 个字符的反引号对额外当作子命令扫描，宁可多查一次也不漏判。
 	segments := append(splitSegments(command), backtickSpans(command)...)
+	// 括号与花括号内可能是子表达式或脚本块（`(ssh h)`、`if ($x) { ssh h }`），引号外一律再切开查一次。
+	segments = append(segments, splitSegments(splitGroups(command))...)
 	for _, seg := range segments {
 		words := splitWords(seg)
 		if len(words) == 0 {
 			continue
 		}
 		cmd := parseCommand(words)
+		if cmd.encoded {
+			return &Violation{Rule: "obfuscated", Segment: seg, Reason: "禁止使用 PowerShell 编码命令（-EncodedCommand），请直接给出命令原文。"}
+		}
 		if cmd.inner != "" {
 			if v := scanCommand(cmd.inner, mode, depth+1); v != nil {
 				return v
@@ -85,6 +90,8 @@ type parsedCommand struct {
 	args []string
 	// inner 是包装器（cmd /c、powershell -Command、bash -c、Start-Process 等）给出的内层命令串。
 	inner string
+	// encoded 表示使用了无法审查内容的编码命令。
+	encoded bool
 }
 
 // parseCommand 剥离前导环境变量赋值与命令包装器，定位主程序及其参数。
@@ -96,13 +103,29 @@ func parseCommand(words []string) parsedCommand {
 	for i < len(words) {
 		base := strings.TrimSuffix(baseName(words[i]), ".exe")
 		switch base {
-		case "sudo", "doas", "nohup", "time", "command", "env", "exec", "wsl":
+		case "timeout":
+			i = skipWrapperArgs(words, i+1)
+			if i < len(words) && words[i] != "" && words[i][0] >= '0' && words[i][0] <= '9' {
+				i++
+			}
+			continue
+		case "sudo", "doas", "nohup", "time", "command", "env", "exec", "wsl", "xargs", "nice", "stdbuf", "setsid":
 			i = skipWrapperArgs(words, i+1)
 			continue
 		case "start-process":
 			return parsedCommand{inner: startProcessInner(words[i+1:])}
 		case "cmd":
 			rest := words[i+1:]
+			// `/c"ssh h"` 这类开关与命令粘连的写法。
+			for k, w := range rest {
+				if !strings.HasPrefix(w, "/") {
+					break
+				}
+				low := strings.ToLower(w)
+				if len(w) > 2 && (strings.HasPrefix(low, "/c") || strings.HasPrefix(low, "/k")) {
+					return parsedCommand{inner: strings.Join(append([]string{w[2:]}, rest[k+1:]...), " ")}
+				}
+			}
 			j := 0
 			for j < len(rest) && strings.HasPrefix(rest[j], "/") {
 				j++
@@ -113,8 +136,24 @@ func parseCommand(words []string) parsedCommand {
 			i = skipWrapperArgs(words, i+1)
 			continue
 		case "powershell", "pwsh":
-			if inner, ok := optionValue(words[i+1:], "-c", "-command"); ok {
-				return parsedCommand{inner: inner}
+			rest := words[i+1:]
+			for k, w := range rest {
+				name, value, joined := strings.Cut(w, ":")
+				name = strings.ToLower(name)
+				if len(name) < 2 || (name[0] != '-' && name[0] != '/') {
+					continue
+				}
+				name = name[1:]
+				// PowerShell 接受参数名的任意无歧义缩写。
+				if name == "ec" || strings.HasPrefix("encodedcommand", name) {
+					return parsedCommand{encoded: true}
+				}
+				if strings.HasPrefix("command", name) {
+					if joined {
+						return parsedCommand{inner: value}
+					}
+					return parsedCommand{inner: strings.Join(rest[k+1:], " ")}
+				}
 			}
 		case "bash", "sh", "zsh", "dash", "ksh":
 			if inner, ok := shellCommandArg(words[i+1:]); ok {
@@ -261,11 +300,19 @@ var gitWriteSubcommands = map[string]struct{}{
 	"reset": {}, "checkout": {}, "switch": {}, "restore": {}, "clean": {},
 	"cherry-pick": {}, "revert": {}, "stash": {}, "tag": {}, "rm": {}, "mv": {},
 	"init": {}, "clone": {}, "apply": {}, "am": {},
+	"update-ref": {}, "symbolic-ref": {}, "update-index": {}, "filter-branch": {},
+}
+
+// gitNestedWrites 是按二级动作区分读写的子命令。
+var gitNestedWrites = map[string]map[string]struct{}{
+	"remote":   {"add": {}, "remove": {}, "rm": {}, "rename": {}, "set-url": {}, "set-head": {}, "set-branches": {}, "prune": {}},
+	"worktree": {"add": {}, "move": {}, "remove": {}, "prune": {}},
 }
 
 // gitBranchWriteFlags 是 git branch 的写操作开关；不带这些开关的 git branch 为只读列举。
 var gitBranchWriteFlags = map[string]struct{}{
 	"-d": {}, "-D": {}, "-m": {}, "-M": {}, "--delete": {}, "--move": {},
+	"-f": {}, "--force": {}, "-c": {}, "-C": {}, "--copy": {},
 }
 
 // gitValueOptions 是自身带取值、需连同下一个词一起跳过的 git 全局选项。
@@ -275,6 +322,11 @@ var gitValueOptions = map[string]struct{}{
 }
 
 func checkGitWrite(args []string, segment string) *Violation {
+	for i, a := range args {
+		if a == "-c" && i+1 < len(args) && strings.HasPrefix(strings.ToLower(args[i+1]), "alias.") {
+			return gitViolation("git -c alias", segment)
+		}
+	}
 	sub, rest := gitSubcommand(args)
 	if sub == "" {
 		return nil
@@ -286,6 +338,17 @@ func checkGitWrite(args []string, segment string) *Violation {
 		for _, a := range rest {
 			if _, ok := gitBranchWriteFlags[a]; ok {
 				return gitViolation("git branch "+a, segment)
+			}
+		}
+		// 没有任何开关却带名称参数时是新建分支。
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			return gitViolation("git branch "+rest[0], segment)
+		}
+	}
+	if writes, ok := gitNestedWrites[sub]; ok {
+		if action, found := firstNonFlagArg(rest); found {
+			if _, banned := writes[action]; banned {
+				return gitViolation("git "+sub+" "+action, segment)
 			}
 		}
 	}
@@ -373,25 +436,6 @@ func firstNonFlagArg(args []string) (string, bool) {
 	return "", false
 }
 
-// optionValue 在参数中查找取值型选项，返回其值（多词时以空格连接）。
-func optionValue(args []string, names ...string) (string, bool) {
-	for i, a := range args {
-		low := strings.ToLower(a)
-		for _, n := range names {
-			if low == n {
-				if i+1 < len(args) {
-					return strings.Join(args[i+1:], " "), true
-				}
-				return "", false
-			}
-			if strings.HasPrefix(low, n+":") {
-				return a[len(n)+1:], true
-			}
-		}
-	}
-	return "", false
-}
-
 // shellCommandArg 查找类 Unix shell 的 -c 开关（兼容 -lc、-ic 等合并写法），返回其后内层命令串。
 func shellCommandArg(args []string) (string, bool) {
 	for i, a := range args {
@@ -443,6 +487,26 @@ func isEnvAssignment(word string) bool {
 		}
 	}
 	return true
+}
+
+// splitGroups 把引号外的圆括号与花括号替换为分号，使组内命令成为独立子命令。
+func splitGroups(command string) string {
+	var buf strings.Builder
+	var quote rune
+	for _, c := range command {
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '(' || c == ')' || c == '{' || c == '}':
+			c = ';'
+		}
+		buf.WriteRune(c)
+	}
+	return buf.String()
 }
 
 // splitSegments 按管道、分号、逻辑与、换行切分命令，并把 $(...) 内层表达式单独抽成一个子命令。

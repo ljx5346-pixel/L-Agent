@@ -31,17 +31,17 @@ import (
 )
 
 const (
-	weixinDirName               = "im/weixin"
-	weixinConfigFileName        = "config.json"
-	weixinWorkspacesFileName    = "workspaces.json"
-	weixinMaxDiagnosticEntries  = 100
-	weixinWatchIntervalIdle     = 2 * time.Second
-	weixinWatchIntervalActive   = 500 * time.Millisecond
-	weixinDefaultHistoryLimit   = 20
-	weixinMaxHistoryLimit       = 100
-	weixinDefaultReplyTimeout   = 10 * time.Minute
-	weixinPresetDefault         = "default"
-	weixinPresetMainAgent       = "main-agent"
+	weixinDirName              = "im/weixin"
+	weixinConfigFileName       = "config.json"
+	weixinWorkspacesFileName   = "workspaces.json"
+	weixinMaxDiagnosticEntries = 100
+	weixinWatchIntervalIdle    = 2 * time.Second
+	weixinWatchIntervalActive  = 500 * time.Millisecond
+	weixinDefaultHistoryLimit  = 20
+	weixinMaxHistoryLimit      = 100
+	weixinDefaultReplyTimeout  = 10 * time.Minute
+	weixinPresetDefault        = "default"
+	weixinPresetMainAgent      = "main-agent"
 )
 
 // weixinCredentialStore 把 store.CredentialStore（DPAPI）适配到 weixin.CredentialStore。

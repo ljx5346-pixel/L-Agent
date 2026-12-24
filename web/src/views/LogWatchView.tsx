@@ -209,8 +209,8 @@ function mergeLines(current: readonly LogLine[], incoming: readonly LogLine[]): 
   if (incoming.length === 0) {
     return current.length === 0 ? [] : [...current];
   }
-  if (incoming.length === 1 && incoming[0].seq > (current.at(-1)?.seq ?? 0)) {
-    return [...current, incoming[0]];
+  if (incoming.length === 1 && incoming[0]!.seq > (current.at(-1)?.seq ?? 0)) {
+    return [...current, incoming[0]!];
   }
   const bySeq = new Map<number, LogLine>();
   for (const line of current) {

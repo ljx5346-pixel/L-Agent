@@ -6,7 +6,7 @@
  * - 位置、尺寸与恢复意图由主窗口按工作区持久化，本模块只负责与宿主通信；
  * - 主窗口与副屏窗口之间用同源 BroadcastChannel 传递稿件状态与选区回传，不落盘、不跨项目。
  */
-import { configureBridge, getBridgeConfig } from './client';
+import { getBridgeConfig } from './client';
 import { designHostWindowId } from './design';
 import { asRecord, readBoolean, readNumber, readString } from './parse';
 
@@ -191,13 +191,7 @@ export async function popoutBootstrap(): Promise<unknown | null> {
   if (!res.ok) {
     throw new Error(`独立窗口启动参数获取失败（HTTP ${res.status}）`);
   }
-  const info = (await res.json()) as { token?: unknown };
-  const nextToken = readString(info.token);
-  if (nextToken !== undefined && nextToken !== '') {
-    // 后续 RPC、桥接与事件订阅统一使用宿主本次下发的令牌。
-    configureBridge({ token: nextToken });
-  }
-  return info;
+  return (await res.json()) as unknown;
 }
 
 interface PopoutEnvelope {

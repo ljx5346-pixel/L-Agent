@@ -65,7 +65,10 @@ function lineLinks(term: Terminal, row: number, handler: ILinkHandler): ILink[] 
     if (!quoted && value.endsWith(')') && !value.includes('(')) value = value.slice(0, -1);
     if (!value) continue;
     const offset = match.index! + Number(quoted);
-    const range = { start: cells[offset], end: cells[offset + value.length - 1] };
+    const start = cells[offset];
+    const end = cells[offset + value.length - 1];
+    if (!start || !end) continue;
+    const range = { start, end };
     if (range.start.y > row || range.end.y < row) continue;
     links.push({
       text: value, range,

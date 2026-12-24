@@ -18,10 +18,10 @@ import (
 
 // 环境变量覆盖名：按优先级依次检查。
 const (
-	EnvBrowserPath      = "MYAGENT_CHROME_PATH"
-	EnvFallbackBrowser  = "CHROME_PATH"
-	DeployNotFound      = "browser-not-found"
-	DeploySpawnFailed   = "browser-spawn-failed"
+	EnvBrowserPath     = "MYAGENT_CHROME_PATH"
+	EnvFallbackBrowser = "CHROME_PATH"
+	DeployNotFound     = "browser-not-found"
+	DeploySpawnFailed  = "browser-spawn-failed"
 )
 
 // BrowserInfo 描述探测到的本机 Chromium 内核浏览器可执行文件。

@@ -20,10 +20,10 @@ var (
 )
 
 const (
-	gwlExStyle      = ^uintptr(19) // -20 (GWL_EXSTYLE)
-	wsExToolWindow  = uintptr(0x00000080)
-	wsExAppWindow   = uintptr(0x00040000)
-	wsExNoActivate  = uintptr(0x08000000)
+	gwlExStyle     = ^uintptr(19) // -20 (GWL_EXSTYLE)
+	wsExToolWindow = uintptr(0x00000080)
+	wsExAppWindow  = uintptr(0x00040000)
+	wsExNoActivate = uintptr(0x08000000)
 )
 
 // processJob 封装带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Windows Job Object，

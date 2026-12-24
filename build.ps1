@@ -16,8 +16,8 @@ function Invoke-WebBuild {
         if ($LASTEXITCODE -ne 0) { throw 'pnpm install 失败' }
     }
 
-    pnpm --dir web exec vite build
-    if ($LASTEXITCODE -ne 0) { throw 'vite build 失败' }
+    pnpm --dir web run build
+    if ($LASTEXITCODE -ne 0) { throw '前端类型检查或构建失败' }
 
     # 同步构建产物到桌面宿主内嵌目录，保留 .gitkeep 占位
     $dist = 'internal/desktop/dist'

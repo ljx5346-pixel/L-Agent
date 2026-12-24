@@ -31,16 +31,16 @@ type Manager struct {
 	onStatus func(Status)
 	onClosed func(ClosedEvent)
 
-	mu             sync.RWMutex
-	closed         bool
-	targets        map[string]*Target
-	callerLeases   map[string]string
-	histBuildDiag  map[string][]designrt.Diagnostic
-	keyLocks       map[string]*sync.Mutex
-	claimMu        sync.Mutex
-	pendingClaims  map[string]*pendingClaim
-	claimHistory   map[string]*pendingClaim
-	claimTTL       time.Duration
+	mu            sync.RWMutex
+	closed        bool
+	targets       map[string]*Target
+	callerLeases  map[string]string
+	histBuildDiag map[string][]designrt.Diagnostic
+	keyLocks      map[string]*sync.Mutex
+	claimMu       sync.Mutex
+	pendingClaims map[string]*pendingClaim
+	claimHistory  map[string]*pendingClaim
+	claimTTL      time.Duration
 }
 
 // ClaimRequest 是桌面端认领一次预览打开请求时提交的校验上下文。
@@ -71,8 +71,8 @@ type ClaimResult struct {
 }
 
 const (
-	defaultClaimTTL      = 30 * time.Second
-	defaultClaimHistory  = 2 * time.Minute
+	defaultClaimTTL     = 30 * time.Second
+	defaultClaimHistory = 2 * time.Minute
 )
 
 // ClaimOffer 描述一次需要桌面端认领的预览打开请求；项目、稿件、版本与请求标识共同作为认领边界。
