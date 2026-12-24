@@ -36,6 +36,7 @@ var (
 	frameDLL         = windows.NewLazySystemDLL("user32.dll")
 	postFrameMessage = frameDLL.NewProc("PostMessageW")
 	isZoomed         = frameDLL.NewProc("IsZoomed")
+	bringWindowToTop = frameDLL.NewProc("BringWindowToTop")
 	commonControls   = windows.NewLazySystemDLL("comctl32.dll")
 	setFrameSubclass = commonControls.NewProc("SetWindowSubclass")
 	defFrameSubclass = commonControls.NewProc("DefSubclassProc")
@@ -260,6 +261,27 @@ func customFrameProc(hwnd, msg, wParam, lParam, subclassID, _ uintptr) uintptr {
 // 单独封装以避开 go vet 对 uintptr 直接转 unsafe.Pointer 的静态告警。
 func ptrFromUintptr(u uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&u))
+}
+
+// focusWindow 把主窗还原（若已最小化）并置顶到前台，供 window.focus 事件激活已有窗口使用。
+// 必须在窗口所属 UI 线程调用，避免跨线程操作窗口状态。
+func focusWindow(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	if isWindowMinimized(hwnd) {
+		procShowWindow.Call(hwnd, windows.SW_RESTORE)
+	}
+	bringWindowToTop.Call(hwnd)
+	procSetForegroundWindow.Call(hwnd)
+}
+
+// closeWindow 向主窗投递 WM_CLOSE，让窗口走正常关闭流程优雅退出。
+func closeWindow(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	postFrameMessage.Call(hwnd, wmClose, 0, 0)
 }
 
 // WebView2 的子窗口可能仍持有鼠标捕获，须在窗口线程释放后再交给系统拖动。

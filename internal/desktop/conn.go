@@ -83,6 +83,8 @@ func subscribe(parent context.Context, c *rpc.Client) error {
 type connManager struct {
 	log     *slog.Logger
 	onEvent func(api.Event)
+	// onReady 在首次连接成功与每次重连成功后被调用，供宿主重申领窗口目录登记。
+	onReady func()
 
 	mu     sync.RWMutex
 	client *rpc.Client
@@ -112,6 +114,7 @@ func (m *connManager) Start(parent context.Context) {
 	} else {
 		m.setClient(c)
 		m.log.Info("已连接服务并完成事件订阅", "daemon_pid", c.ServerInfo().Pid)
+		m.notifyReady()
 	}
 
 	m.wg.Add(1)
@@ -147,6 +150,23 @@ func (m *connManager) SetEventHandler(fn func(api.Event)) {
 	m.mu.Lock()
 	m.onEvent = fn
 	m.mu.Unlock()
+}
+
+// SetReadyHandler 线程安全地注册连接就绪/重连成功回调。
+func (m *connManager) SetReadyHandler(fn func()) {
+	m.mu.Lock()
+	m.onReady = fn
+	m.mu.Unlock()
+}
+
+// notifyReady 在连接就绪后调用已注册的回调，未注册时为空操作。
+func (m *connManager) notifyReady() {
+	m.mu.RLock()
+	fn := m.onReady
+	m.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // Close 停止后台重连并关闭当前管道连接；等待后台协程退出设上限，防止阻塞桌面进程退出。
@@ -232,6 +252,7 @@ func (m *connManager) loop(ctx context.Context) {
 		m.setClient(next)
 		m.log.Info("重连服务成功并已重新订阅事件", "daemon_pid", next.ServerInfo().Pid)
 		m.emit(api.Event{Topic: TopicBridgeReconnected})
+		m.notifyReady()
 	}
 }
 

@@ -79,6 +79,8 @@ var subscribeTopics = []string{
 	api.TopicDesignRuntimeDiagnostics,
 	api.TopicScheduleChanged,
 	api.TopicWeixinChanged,
+	// 多窗口单占互斥：daemon 在目录冲突时向占用窗口推送 window.focus 请求置顶激活。
+	api.TopicWindowFocus,
 }
 
 type bridgeConfig struct {
@@ -152,11 +154,14 @@ type bridge struct {
 	owner      atomic.Uintptr
 	popouts    *popoutManager
 	moveWindow func()
-	picking    atomic.Bool
-	started    atomic.Bool
-	serveDone  chan struct{}
-	closed     chan struct{}
-	closeOnce  sync.Once
+	// focusWindow 与 closeWindow 由桌面宿主注入：响应 window.focus 置顶主窗、切换目录后优雅关闭本窗。
+	focusWindow func()
+	closeWindow func()
+	picking     atomic.Bool
+	started     atomic.Bool
+	serveDone   chan struct{}
+	closed      chan struct{}
+	closeOnce   sync.Once
 
 	titleMu  sync.RWMutex
 	setTitle func(string)
@@ -249,6 +254,7 @@ func newBridge(cfg bridgeConfig) (*bridge, error) {
 	mux.HandleFunc("/api/window/paste-image", b.handlePasteImage)
 	mux.HandleFunc("/api/window/folder", b.handleFolder)
 	mux.HandleFunc("/api/window/new", b.openWorkspaceWith(b.spawnDesktopWindow))
+	mux.HandleFunc("/api/window/switch", b.handleWindowSwitch)
 	mux.HandleFunc("/api/window/vscode", b.openWorkspaceWith(openInVSCode))
 	mux.HandleFunc("/api/window/explorer", b.openWorkspaceWith(openInExplorer))
 	mux.HandleFunc("/api/design/", b.handleDesign)
@@ -312,6 +318,9 @@ func (b *bridge) SetTitleHandler(fn func(string)) {
 
 // Broadcast 将事件非阻塞广播给所有活跃 SSE 订阅者。
 func (b *bridge) Broadcast(ev api.Event) {
+	if ev.Topic == api.TopicWindowFocus {
+		b.handleWindowFocusEvent(ev)
+	}
 	b.subsMu.RLock()
 	defer b.subsMu.RUnlock()
 	for ch, queue := range b.subs {
@@ -717,6 +726,164 @@ func (b *bridge) openWorkspaceWith(open func(string) error) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
+}
+
+// windowSwitchRequest 是 POST /api/window/switch 的请求体；path 与 workspacePath 都接受，
+// 空串表示切回“选择工作目录”初始页。
+type windowSwitchRequest struct {
+	Path          string `json:"path"`
+	WorkspacePath string `json:"workspacePath"`
+}
+
+// claimWindowWorkspace 以本窗标识向 daemon 申领工作目录登记；空 workspacePath 表示释放本窗登记。
+func (b *bridge) claimWindowWorkspace(ctx context.Context, workspacePath string, focusOnConflict bool) (api.WindowClaimResult, error) {
+	var c *rpc.Client
+	if b.cfg.conn != nil {
+		c = b.cfg.conn.Client()
+	}
+	if c == nil {
+		return api.WindowClaimResult{}, errors.New("daemon disconnected")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, bridgeRPCTimeout)
+	defer cancel()
+	return rpc.Call(callCtx, c, api.WindowClaim, api.WindowClaimParams{
+		WindowID:        b.windowID,
+		WorkspacePath:   workspacePath,
+		FocusOnConflict: focusOnConflict,
+	})
+}
+
+// handleWindowFocusEvent 处理 daemon 下发的 window.focus 事件：仅当负载指向本窗口时才置顶激活主窗。
+func (b *bridge) handleWindowFocusEvent(ev api.Event) {
+	if len(ev.Data) == 0 {
+		return
+	}
+	var payload api.WindowFocusEvent
+	if err := json.Unmarshal(ev.Data, &payload); err != nil {
+		b.log.Warn("解析 window.focus 事件失败", "err", err.Error())
+		return
+	}
+	if strings.TrimSpace(payload.WindowID) != b.windowID {
+		return
+	}
+	if b.focusWindow != nil {
+		b.focusWindow()
+	}
+}
+
+// reclaimWorkspaceOnReconnect 在 daemon 连接就绪或重连后重申领本窗当前工作区，
+// 避免 daemon 重启或断线重连后丢失目录登记。
+func (b *bridge) reclaimWorkspaceOnReconnect() {
+	workspace := b.currentWorkspace()
+	if workspace == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), bridgeRPCTimeout)
+		defer cancel()
+		res, err := b.claimWindowWorkspace(ctx, workspace, false)
+		if err != nil {
+			b.log.Warn("重连后重新申领工作区失败", "workspace", workspace, "err", err.Error())
+			return
+		}
+		if res.Conflict {
+			b.log.Warn("重连后重新申领工作区发生冲突", "workspace", workspace, "owner", res.OwnerWindowID)
+		}
+	}()
+}
+
+// claimInitialWorkspace 在创建窗口前为启动参数指定的工作目录申领单占登记；
+// 返回 conflict 为 true 时说明该目录已被另一在线窗口打开，调用方应优雅退出。
+func (b *bridge) claimInitialWorkspace(ctx context.Context, workspacePath string) (conflict bool, err error) {
+	res, err := b.claimWindowWorkspace(ctx, workspacePath, true)
+	if err != nil {
+		return false, err
+	}
+	return res.Conflict, nil
+}
+
+// handleWindowSwitch 以“拉起新进程 + 优雅关闭当前窗口”的方式切换工作区。
+// 目标目录已被其他窗口占用时只激活对方窗口，本窗保持打开。
+func (b *bridge) handleWindowSwitch(w http.ResponseWriter, r *http.Request) {
+	if !b.authorizeWindowRequest(w, r) {
+		return
+	}
+	var req windowSwitchRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, api.ErrInvalidRequest, err.Error())
+		return
+	}
+	raw := strings.TrimSpace(req.Path)
+	if raw == "" {
+		raw = strings.TrimSpace(req.WorkspacePath)
+	}
+	target := normalizeWorkspacePath(raw)
+	current := b.currentWorkspace()
+
+	if target != "" {
+		if err := validateWorkspaceDirectory(target); err != nil {
+			writeJSONError(w, http.StatusBadRequest, api.ErrInvalidParams, err.Error())
+			return
+		}
+		if strings.EqualFold(target, current) {
+			writeJSON(w, http.StatusOK, map[string]any{"switched": false, "workspace": current})
+			return
+		}
+	}
+
+	if target != "" {
+		occupied, ownerWindowID := b.workspaceOccupiedByOther(r.Context(), target)
+		if occupied {
+			// 用本窗 windowID 申领目标目录会直接冲突且不改动本窗已有登记，同时按需广播 window.focus 激活对方窗口。
+			if _, err := b.claimWindowWorkspace(r.Context(), target, true); err != nil {
+				b.log.Warn("激活占用窗口失败", "workspace", target, "owner", ownerWindowID, "err", err.Error())
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"switched":        false,
+				"focusedExisting": true,
+				"workspace":       target,
+			})
+			return
+		}
+	}
+
+	if err := b.spawnDesktopWindow(target); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, api.ErrInternal, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"switched": true, "workspace": target})
+	// 延迟一小段时间再关闭本窗，确保上面的 HTTP 响应先发回前端。
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		if b.closeWindow != nil {
+			b.closeWindow()
+		}
+	}()
+}
+
+// workspaceOccupiedByOther 查询目标目录是否已被其他在线窗口精确占用。
+func (b *bridge) workspaceOccupiedByOther(ctx context.Context, target string) (bool, string) {
+	var c *rpc.Client
+	if b.cfg.conn != nil {
+		c = b.cfg.conn.Client()
+	}
+	if c == nil {
+		return false, ""
+	}
+	callCtx, cancel := context.WithTimeout(ctx, bridgeRPCTimeout)
+	defer cancel()
+	res, err := rpc.Call(callCtx, c, api.WindowResolveWorkspace, api.WindowResolveWorkspaceParams{Path: target})
+	if err != nil {
+		b.log.Warn("查询工作区占用失败，按未占用处理", "workspace", target, "err", err.Error())
+		return false, ""
+	}
+	if !res.Matched || strings.EqualFold(res.WindowID, b.windowID) {
+		return false, ""
+	}
+	if !strings.EqualFold(normalizeWorkspacePath(res.WorkspacePath), target) {
+		return false, ""
+	}
+	return true, res.WindowID
 }
 
 func validateWorkspaceDirectory(workspacePath string) error {
@@ -1376,6 +1543,17 @@ func (b *bridge) designBindSession(w http.ResponseWriter, req designRequest) {
 	next := normalizeWorkspacePath(req.WorkspacePath)
 	if next == "" {
 		writeJSONError(w, http.StatusBadRequest, api.ErrInvalidParams, "workspacePath is required")
+		return
+	}
+	// 绑定目录前先向 daemon 申领单占登记：目录已被其他在线窗口占用时返回 409 并提示已切到对应窗口。
+	if res, err := b.claimWindowWorkspace(context.Background(), next, true); err != nil {
+		b.log.Warn("申领工作目录失败", "workspace", next, "err", err.Error())
+	} else if res.Conflict {
+		writeJSON(w, http.StatusConflict, designResponse{Error: &rpcHTTPError{
+			Code:    api.ErrInvalidRequest,
+			Message: "该目录已在另一个 L 窗口打开，已为你切到对应窗口",
+			Data:    map[string]any{"focusedExisting": true, "ownerWindowId": res.OwnerWindowID},
+		}})
 		return
 	}
 	var staleLeases []string

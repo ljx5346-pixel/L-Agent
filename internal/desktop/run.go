@@ -109,6 +109,21 @@ func Run(opts Options) error {
 		conn.Close()
 	}()
 
+	// 启动时单目录互斥：命中已被其他在线窗口打开的目录时，daemon 已向对方广播 window.focus，
+	// 本进程记录日志后直接退出，不再创建重复窗口。
+	if !opts.Gallery && initialPath != "" {
+		conflict, claimErr := br.claimInitialWorkspace(ctx, initialPath)
+		if claimErr != nil {
+			log.Warn("启动时申领工作目录失败，继续创建窗口", "workspace", initialPath, "err", claimErr.Error())
+		} else if conflict {
+			log.Info("工作目录已在另一个窗口打开，已激活该窗口并退出", "workspace", initialPath)
+			return nil
+		}
+	}
+	// 重连成功后重申领本窗当前工作区，避免 daemon 重启或断线重连后丢失目录登记；
+	// 首次连接的申领由上面的启动互斥分支完成。
+	conn.SetReadyHandler(br.reclaimWorkspaceOnReconnect)
+
 	log.Info("启动桌面窗口", "bridge", br.URL(), "dev_url", opts.DevURL, "gallery", opts.Gallery)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
@@ -157,6 +172,21 @@ func Run(opts Options) error {
 		w.Dispatch(func() {
 			if !closed.Load() {
 				dragWindow(hwnd)
+			}
+		})
+	}
+	// window.focus 置顶主窗与切换目录后优雅关闭本窗都在 UI 线程执行，并检查退出竞态。
+	br.focusWindow = func() {
+		w.Dispatch(func() {
+			if !closed.Load() {
+				focusWindow(hwnd)
+			}
+		})
+	}
+	br.closeWindow = func() {
+		w.Dispatch(func() {
+			if !closed.Load() {
+				closeWindow(hwnd)
 			}
 		})
 	}
