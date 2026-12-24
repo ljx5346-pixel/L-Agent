@@ -4,7 +4,7 @@
       "args": [
         "mcp"
       ],
-      "command": "./dist/L.exe"
+      "command": "D:/WorkSpace/MyAgent/dist/L.exe"
     }
   }
 }
