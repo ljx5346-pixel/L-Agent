@@ -33,15 +33,19 @@ const (
 )
 
 var (
-	frameDLL         = windows.NewLazySystemDLL("user32.dll")
-	postFrameMessage = frameDLL.NewProc("PostMessageW")
-	isZoomed         = frameDLL.NewProc("IsZoomed")
-	bringWindowToTop = frameDLL.NewProc("BringWindowToTop")
-	commonControls   = windows.NewLazySystemDLL("comctl32.dll")
-	setFrameSubclass = commonControls.NewProc("SetWindowSubclass")
-	defFrameSubclass = commonControls.NewProc("DefSubclassProc")
-	removeSubclass   = commonControls.NewProc("RemoveWindowSubclass")
-	frameSubclass    = windows.NewCallback(customFrameProc)
+	frameDLL                 = windows.NewLazySystemDLL("user32.dll")
+	postFrameMessage         = frameDLL.NewProc("PostMessageW")
+	isZoomed                 = frameDLL.NewProc("IsZoomed")
+	bringWindowToTop         = frameDLL.NewProc("BringWindowToTop")
+	getWindowThreadProcessId = frameDLL.NewProc("GetWindowThreadProcessId")
+	attachThreadInput        = frameDLL.NewProc("AttachThreadInput")
+	frameKernelDLL           = windows.NewLazySystemDLL("kernel32.dll")
+	getCurrentThreadId       = frameKernelDLL.NewProc("GetCurrentThreadId")
+	commonControls           = windows.NewLazySystemDLL("comctl32.dll")
+	setFrameSubclass         = commonControls.NewProc("SetWindowSubclass")
+	defFrameSubclass         = commonControls.NewProc("DefSubclassProc")
+	removeSubclass           = commonControls.NewProc("RemoveWindowSubclass")
+	frameSubclass            = windows.NewCallback(customFrameProc)
 )
 
 type minMaxInfo struct {
@@ -271,6 +275,22 @@ func focusWindow(hwnd uintptr) {
 	}
 	if isWindowMinimized(hwnd) {
 		procShowWindow.Call(hwnd, windows.SW_RESTORE)
+	} else {
+		procShowWindow.Call(hwnd, windows.SW_SHOW)
+	}
+	curTid, _, _ := getCurrentThreadId.Call()
+	var fgTid uintptr
+	if fg, _, _ := procGetForegroundWindow.Call(); fg != 0 {
+		fgTid, _, _ = getWindowThreadProcessId.Call(fg, 0)
+	}
+	if fgTid != 0 && fgTid != curTid {
+		attached, _, _ := attachThreadInput.Call(curTid, fgTid, 1)
+		bringWindowToTop.Call(hwnd)
+		procSetForegroundWindow.Call(hwnd)
+		if attached != 0 {
+			attachThreadInput.Call(curTid, fgTid, 0)
+		}
+		return
 	}
 	bringWindowToTop.Call(hwnd)
 	procSetForegroundWindow.Call(hwnd)
