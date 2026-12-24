@@ -163,6 +163,9 @@ interface BridgeDesignResponse {
 
 const DESIGN_BRIDGE_PREFIX = '/api/design';
 
+/** 宿主在目录已被另一 L 窗口占用时返回的错误提示片段，前端据此把 409 冲突与其他绑定失败区分开。 */
+const DESIGN_WORKSPACE_CONFLICT_HINT = '已在另一个 L 窗口打开';
+
 /** 宿主在 bootstrap 阶段告知的窗口标识与来源，只驻留内存，不写入持久化布局。 */
 interface DesignHostInfo {
   windowId: string;
@@ -641,6 +644,8 @@ export async function designPreviewCloseLease(
 /**
  * 告知桌面宿主本窗口实际打开并确认的工作目录，宿主据此限定设计稿接口边界。
  * 必须在 workspace.open 成功后调用，切换目录前旧项目的稿件不会进入新窗口。
+ * 目标目录已被另一 L 窗口占用时宿主返回 409 冲突并激活对方窗口，此时向上抛出该冲突，
+ * 供调用方停留在选目录页；其余绑定失败仍按原逻辑吞掉，不阻断进入工作区。
  */
 export async function designBindWorkspace(workspacePath: string): Promise<{ workspace: string; windowId: string } | null> {
   try {
@@ -653,10 +658,18 @@ export async function designBindWorkspace(workspacePath: string): Promise<{ work
       workspace: readString(rec.workspace) ?? workspacePath,
       windowId: readString(rec.windowId) ?? '',
     };
-  } catch {
+  } catch (err) {
+    if (errorText(err).includes(DESIGN_WORKSPACE_CONFLICT_HINT)) {
+      throw err;
+    }
     // 绑定失败不阻断进入工作区，后续设计稿请求会按宿主空边界被拒绝并提示。
     return null;
   }
+}
+
+/** 判断绑定工作目录失败是否属于“该目录已被另一 L 窗口占用”的单占冲突。 */
+export function isDesignWorkspaceConflict(err: unknown): boolean {
+  return errorText(err).includes(DESIGN_WORKSPACE_CONFLICT_HINT);
 }
 
 /** 把设计稿桥接错误统一转为可展示文本。 */

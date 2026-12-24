@@ -27,6 +27,7 @@ import {
   configureDesignHostFromBootstrap,
   designBindWorkspace,
   designPreviewClaim,
+  isDesignWorkspaceConflict,
   isTrustedPreviewUrl,
   parseDesignPreviewOpenEvent,
   rememberClaimedPreview,
@@ -1213,6 +1214,18 @@ export function App() {
       try {
         flushPendingLayout();
         const item = await rpc(RPC_METHODS.WorkspaceOpen, { path: target });
+        // 进入前先向桌面宿主申领目录单占：目录已被另一 L 窗口占用时宿主会激活对方窗口并返回冲突，
+        // 此时停留在选目录页，不加载布局也不切到 main，避免本窗重复打开同一目录。
+        try {
+          await designBindWorkspace(item.path);
+        } catch (bindErr) {
+          if (!isDesignWorkspaceConflict(bindErr)) {
+            throw bindErr;
+          }
+          notify('info', '已在其他窗口打开', '该目录已在另一个 L 窗口打开，已为你切到对应窗口');
+          setScreen('picker');
+          return '';
+        }
         const [layoutRes, statusRes, terminals] = await Promise.all([
           rpc(RPC_METHODS.LayoutGet, { path: item.path }),
           rpc(RPC_METHODS.StatusSnapshot).catch(() => null),
@@ -1234,7 +1247,6 @@ export function App() {
           clearClaimedPreviews();
           claimedPreviewQueueRef.current.clear();
         }
-        await designBindWorkspace(item.path);
         const next = terminals ? syncTerminalPanes(restored, terminals, 'restore') : restored;
         setLayout(next);
         // 工作区就绪后再按记录恢复独立窗口，避免窗口在布局与稿件上下文就绪前打开。
@@ -1257,7 +1269,7 @@ export function App() {
         return errorText(err);
       }
     },
-    [cancelCtrlW, flushPendingLayout],
+    [cancelCtrlW, flushPendingLayout, notify],
   );
 
   const switchSkin = useCallback(
@@ -3462,15 +3474,18 @@ export function App() {
           <WorkspacePicker
             items={workspaces}
             onOpen={async (target) => {
-              try {
-                const outcome = await switchWorkspaceViaHost(target);
-                if (outcome === 'switched' || outcome === 'focused') {
-                  return '';
+              // 已有工作区切目录走宿主重启/聚焦已有窗口；空白窗口首次选目录直接在当前窗口校验单占并进入，避免闪窗重启。
+              if (pathRef.current !== '') {
+                try {
+                  const outcome = await switchWorkspaceViaHost(target);
+                  if (outcome === 'switched' || outcome === 'focused') {
+                    return '';
+                  }
+                } catch (err) {
+                  const msg = errorText(err);
+                  notify('err', '打开目录失败', msg);
+                  return msg;
                 }
-              } catch (err) {
-                const msg = errorText(err);
-                notify('err', '打开目录失败', msg);
-                return msg;
               }
               const err = await enterWorkspace(target);
               if (err !== '') {
