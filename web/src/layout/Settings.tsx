@@ -26,6 +26,7 @@ import {
   X,
 } from '../components';
 import { InfoTip } from '../components/InfoTip';
+import { ExecutorsView } from '../views/executors/ExecutorsView';
 
 export const DefaultApproval = createContext<ApprovalPolicy>('ask');
 
@@ -33,6 +34,7 @@ export type SettingsCategory =
   | 'general'
   | 'appearance'
   | 'session'
+  | 'executors'
   | 'setup'
   | 'shortcuts'
   | 'about';
@@ -41,6 +43,7 @@ const SETTINGS_CATEGORIES: readonly { id: SettingsCategory; label: string }[] = 
   { id: 'general', label: '常规' },
   { id: 'appearance', label: '外观' },
   { id: 'session', label: '会话与 Agent' },
+  { id: 'executors', label: '下发器管理' },
   { id: 'setup', label: '项目初始化' },
   { id: 'shortcuts', label: '命令与快捷键' },
   { id: 'about', label: '关于' },
@@ -54,6 +57,8 @@ function categoryIcon(id: SettingsCategory) {
       return <Sun size={15} />;
     case 'session':
       return <MessageSquare size={15} />;
+    case 'executors':
+      return <Plug size={15} />;
     case 'setup':
       return <FolderOpen size={15} />;
     case 'shortcuts':
@@ -437,6 +442,12 @@ export function SettingsPage({
                     </Button>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {category === 'executors' && (
+              <div className="ma-settings__section">
+                <ExecutorsView />
               </div>
             )}
 

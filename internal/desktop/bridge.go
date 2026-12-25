@@ -79,6 +79,9 @@ var subscribeTopics = []string{
 	api.TopicDesignRuntimeDiagnostics,
 	api.TopicScheduleChanged,
 	api.TopicWeixinChanged,
+	// 下发器管理会话流式输出与日志事件。
+	api.TopicExecutorsSessionStream,
+	api.TopicExecutorsSessionEvent,
 	// 多窗口单占互斥：daemon 在目录冲突时向占用窗口推送 window.focus 请求置顶激活。
 	api.TopicWindowFocus,
 }

@@ -173,6 +173,8 @@ func (d *Daemon) Run() int {
 		endpoints,
 		// 会话服务依赖状态服务的数据源登记，故排在 status 之后。
 		sessions,
+		// 下发器管理服务复用会话服务的模型路由器，故排在 sessions 之后。
+		newExecutorService(dp, sessions),
 		// 定时任务服务依赖会话服务执行投递与恢复，停止时须先停定时任务再停会话。
 		schedules,
 		// 微信渠道服务依赖会话服务与状态服务，停止时须先停微信轮询再停会话。

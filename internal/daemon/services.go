@@ -194,6 +194,15 @@ func (s *configService) RegisterRPC(r *rpc.Router) {
 		s.d.bus.Publish(api.TopicConfigChanged, s.result())
 		return api.Empty{}, nil
 	})
+	rpc.Register(r, api.SystemFeaturesGet, func(context.Context, *rpc.Conn, api.Empty) (api.SystemFeaturesResult, error) {
+		return api.ReadSystemFeatures(s.d.cfg), nil
+	})
+	rpc.Register(r, api.SystemFeaturesSet, func(_ context.Context, _ *rpc.Conn, p api.SystemFeaturesSetParams) (api.Empty, error) {
+		if err := api.SaveSystemFeatures(s.d.cfg, p); err != nil {
+			return api.Empty{}, mapStoreError(err)
+		}
+		return api.Empty{}, nil
+	})
 }
 
 // StatusSource 是状态栏字段的数据源。
