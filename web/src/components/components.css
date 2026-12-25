@@ -581,6 +581,9 @@
 .ma-table tbody td {
   padding: 9px var(--space-3);
   border-bottom: var(--border-width) solid var(--border);
+  /* 单元格内容不换行，让长文本（档位名、执行坐标等）把表格撑宽，靠外层 ma-table-wrap 的横向滚动容纳，
+     而不是像之前那样把一段话拆成逐词换行、把表格拉得很高。 */
+  white-space: nowrap;
   color: var(--text);
   vertical-align: middle;
   transition: background-color var(--transition-fast);

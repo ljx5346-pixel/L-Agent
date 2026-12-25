@@ -127,6 +127,26 @@ func (s *terminalService) manager() (*term.Manager, error) {
 	return s.mgr, nil
 }
 
+// activeToolUsers 返回所有工作目录下、命令行命中该工具二进制名且仍在运行的终端实例描述，
+// 供账号切换前的占用检查使用；忽略已退出或已关闭的实例。manager 未就绪时返回空列表。
+func (s *terminalService) activeToolUsers(tool string) []string {
+	mgr, err := s.manager()
+	if err != nil {
+		return nil
+	}
+	tool = strings.TrimSpace(tool)
+	if tool == "" {
+		return nil
+	}
+	var busy []string
+	for _, info := range mgr.List("") {
+		if info.Status == term.StatusRunning && strings.Contains(strings.ToLower(info.Command), strings.ToLower(tool)) {
+			busy = append(busy, fmt.Sprintf("终端 %s（%s）", info.Title, info.WorkspacePath))
+		}
+	}
+	return busy
+}
+
 // onOutput 在读取到终端输出时发布 terminal.output。
 // 回调在单实例读协程上串行触发，因此只做一次事件发布，不做任何阻塞动作。
 func (s *terminalService) onOutput(termID, workspacePath string, data []byte, seq int64) {

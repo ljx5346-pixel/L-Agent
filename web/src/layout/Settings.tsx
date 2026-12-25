@@ -39,14 +39,52 @@ export type SettingsCategory =
   | 'shortcuts'
   | 'about';
 
-const SETTINGS_CATEGORIES: readonly { id: SettingsCategory; label: string }[] = [
-  { id: 'general', label: '常规' },
-  { id: 'appearance', label: '外观' },
-  { id: 'session', label: '会话与 Agent' },
-  { id: 'executors', label: '下发器管理' },
-  { id: 'setup', label: '项目初始化' },
-  { id: 'shortcuts', label: '命令与快捷键' },
-  { id: 'about', label: '关于' },
+const SETTINGS_CATEGORIES: readonly { id: SettingsCategory; label: string; desc: string }[] = [
+  { id: 'general', label: '常规', desc: '管理当前工作目录、渠道中心与工作区窗口布局' },
+  { id: 'appearance', label: '外观', desc: '切换界面主题配色与工作区导航显示' },
+  { id: 'session', label: '会话与 Agent', desc: '配置默认会话权限、Agent 档位与模型来源' },
+  { id: 'executors', label: '下发器管理', desc: '查看已接入的执行器模板、档位评分并通过会话维护' },
+  { id: 'setup', label: '项目初始化', desc: '检测工作目录的规范文档、Git、工具挂载与本机运行环境' },
+  { id: 'shortcuts', label: '命令与快捷键', desc: '打开命令面板或查看全部工作区与窗口快捷键' },
+  { id: 'about', label: '关于', desc: '查看本机 L (MyAgent) 守护进程版本与运行状态' },
+];
+
+const SKIN_OPTIONS: readonly {
+  id: Skin;
+  label: string;
+  desc: string;
+  previewBg: string;
+  previewSidebar: string;
+  previewAccent: string;
+  previewBorder: string;
+}[] = [
+  {
+    id: SKIN_PAPER,
+    label: '纸白',
+    desc: '经典浅色，高对比度清晰耐看',
+    previewBg: '#ffffff',
+    previewSidebar: '#f5f6fa',
+    previewAccent: '#635bff',
+    previewBorder: '#e2e5ef',
+  },
+  {
+    id: SKIN_CELADON,
+    label: '青瓷',
+    desc: '柔和青灰浅色，长时间阅读护眼',
+    previewBg: '#f6faf8',
+    previewSidebar: '#eaf3ef',
+    previewAccent: '#2c8a72',
+    previewBorder: '#d3e3dc',
+  },
+  {
+    id: SKIN_NIGHT,
+    label: '夜航',
+    desc: '低眩光深色，适合夜间专注开发',
+    previewBg: '#161922',
+    previewSidebar: '#10131a',
+    previewAccent: '#818cf8',
+    previewBorder: '#2a3040',
+  },
 ];
 
 function categoryIcon(id: SettingsCategory) {
@@ -263,6 +301,7 @@ export function SettingsPage({
 
   const tierNames = agentOptions?.tiers.map((tier) => tier.name).filter(Boolean) ?? [];
   const executorAdminTier = systemFeatures?.executorAdminTier ?? '';
+  const currentCategory = SETTINGS_CATEGORIES.find((c) => c.id === category);
 
   return (
     <div className="ma-scrim" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
@@ -292,76 +331,137 @@ export function SettingsPage({
             })}
           </nav>
 
-          <div className="ma-settings__content" role="tabpanel" aria-label={SETTINGS_CATEGORIES.find(c => c.id === category)?.label}>
+          <div
+            className={['ma-settings__content', category === 'executors' ? 'ma-settings__content--fill' : ''].filter(Boolean).join(' ')}
+            role="tabpanel"
+            aria-label={currentCategory?.label}
+          >
+            {category !== 'executors' && currentCategory && (
+              <header className="ma-settings__page-head">
+                <h4 className="ma-settings__page-title">{currentCategory.label}</h4>
+                <p className="ma-settings__page-desc">{currentCategory.desc}</p>
+              </header>
+            )}
+
             {category === 'general' && (
               <div className="ma-settings__section">
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>当前工作目录</strong>
-                    <span className="ma-settings__mono">{workspacePath || '尚未打开工作目录'}</span>
+                <div className="ma-settings__group">
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>当前工作目录</strong>
+                      <span className="ma-settings__mono">{workspacePath || '尚未打开工作目录'}</span>
+                    </div>
+                    <Button size="sm" variant="secondary" icon={<FolderOpen size={13} />} onClick={onSwitchWorkspace}>
+                      切换目录…
+                    </Button>
                   </div>
-                  <Button size="sm" variant="secondary" icon={<FolderOpen size={13} />} onClick={onSwitchWorkspace}>
-                    切换目录…
-                  </Button>
-                </div>
 
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>渠道与模型中心 <InfoTip text="管理供应商账号、余额、官方 API 与本机网关" /></strong>
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>渠道与模型中心</strong>
+                      <span>管理供应商账号、余额、官方 API 与本机网关</span>
+                    </div>
+                    <Button size="sm" variant="secondary" icon={<Plug size={13} />} onClick={() => onOpenProviders('providers')}>
+                      打开渠道弹窗
+                    </Button>
                   </div>
-                  <Button size="sm" variant="secondary" icon={<Plug size={13} />} onClick={() => onOpenProviders('providers')}>
-                    打开渠道弹窗
-                  </Button>
-                </div>
 
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>工作区窗口布局 <InfoTip text="将分屏与停靠窗口恢复为默认单会话布局" /></strong>
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>工作区窗口布局</strong>
+                      <span>将分屏与停靠窗口恢复为默认单会话布局</span>
+                    </div>
+                    <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onResetLayout}>
+                      恢复默认布局
+                    </Button>
                   </div>
-                  <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onResetLayout}>
-                    恢复默认布局
-                  </Button>
                 </div>
               </div>
             )}
 
             {category === 'appearance' && (
               <div className="ma-settings__section">
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
+                <div className="ma-settings__card">
+                  <div className="ma-settings__card-head">
                     <strong>界面主题</strong>
+                    <span className="ma-settings__note">切换后立即生效</span>
                   </div>
-                  <select
-                    aria-label="界面主题"
-                    autoFocus
-                    className="ma-settings__select"
-                    value={skin}
-                    onChange={event => onSkin(event.target.value as Skin)}
-                  >
-                    <option value={SKIN_PAPER}>浅色（纸白）</option>
-                    <option value={SKIN_CELADON}>浅色（青瓷）</option>
-                    <option value={SKIN_NIGHT}>深色（夜航）</option>
-                  </select>
+                  <div className="ma-settings__skin-grid" role="radiogroup" aria-label="界面主题">
+                    {SKIN_OPTIONS.map((opt) => {
+                      const selected = skin === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          className={['ma-settings__skin-card', selected ? 'ma-settings__skin-card--active' : ''].filter(Boolean).join(' ')}
+                          onClick={() => onSkin(opt.id)}
+                        >
+                          <span
+                            className="ma-settings__skin-preview"
+                            style={{ backgroundColor: opt.previewBg, borderColor: opt.previewBorder }}
+                            aria-hidden="true"
+                          >
+                            <span
+                              className="ma-settings__skin-sidebar"
+                              style={{ backgroundColor: opt.previewSidebar, borderRightColor: opt.previewBorder }}
+                            />
+                            <span className="ma-settings__skin-body">
+                              <span className="ma-settings__skin-bar" style={{ backgroundColor: opt.previewAccent }} />
+                              <span className="ma-settings__skin-line" style={{ backgroundColor: opt.previewBorder }} />
+                              <span className="ma-settings__skin-line ma-settings__skin-line--short" style={{ backgroundColor: opt.previewBorder }} />
+                            </span>
+                          </span>
+                          <span className="ma-settings__skin-meta">
+                            <strong>{opt.label}</strong>
+                            <span>{opt.desc}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>左侧导航栏</strong>
+                <div className="ma-settings__group">
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>左侧导航栏</strong>
+                      <span>展开或收起工作区左侧导航栏（快捷键 Ctrl+B）</span>
+                    </div>
+                    <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onToggleNav} title="Ctrl+B">
+                      {navCollapsed ? '展开导航' : '收起导航'}
+                    </Button>
                   </div>
-                  <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onToggleNav} title="Ctrl+B">
-                    {navCollapsed ? '展开导航' : '收起导航'}
-                  </Button>
                 </div>
               </div>
             )}
 
             {category === 'session' && (
               <div className="ma-settings__section">
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>默认会话权限 <InfoTip text="更改自动保存，从下一轮对话生效。按需审批会在执行写入等操作前询问。仅白名单会拒绝名单外的操作。Full Access 自动允许工具调用，仍执行强制禁令。单独指定权限的会话和执行器不受影响。" /></strong>
+                <div className="ma-settings__group">
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>默认会话权限 <InfoTip text="按需审批会在执行写入等操作前询问；仅白名单会拒绝名单外的操作；Full Access 自动允许工具调用，仍执行强制禁令。单独指定权限的会话和执行器不受影响。" /></strong>
+                      <span>更改自动保存，从下一轮对话生效</span>
+                    </div>
+                    <AccessSelect value={policy} onChange={value => { if (value) onPolicy(value); }} />
                   </div>
-                  <AccessSelect value={policy} onChange={value => { if (value) onPolicy(value); }} />
+
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>模型来源配置</strong>
+                      <span>配置聚合渠道、官方 API 密钥与可用模型</span>
+                    </div>
+                    <div className="ma-settings__actions">
+                      <Button size="sm" variant="secondary" onClick={() => onOpenProviders('providers')}>
+                        渠道中心
+                      </Button>
+                      <Button size="sm" variant="secondary" onClick={() => onOpenProviders('official')}>
+                        官方 API
+                      </Button>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="ma-settings__card">
@@ -388,9 +488,9 @@ export function SettingsPage({
                   ) : (
                     <dl className="ma-settings__kv">
                       <dt>默认档位</dt>
-                      <dd>{agentOptions.defaultTier || '未指定'}</dd>
+                      <dd className="ma-settings__mono">{agentOptions.defaultTier || '未指定'}</dd>
                       <dt>下发器管理档位</dt>
-                      <dd>
+                      <dd className="ma-settings__kv-inline">
                         <select
                           aria-label="下发器管理档位"
                           className="ma-settings__select"
@@ -406,11 +506,11 @@ export function SettingsPage({
                             <option key={name} value={name}>{name}</option>
                           ))}
                         </select>
-                        {featureTierSaving && <span className="ma-settings__note"> 保存中…</span>}
-                        {featureTierError !== '' && <span className="ma-settings__error"> {featureTierError}</span>}
+                        {featureTierSaving && <span className="ma-settings__note">保存中…</span>}
+                        {featureTierError !== '' && <span className="ma-settings__error">{featureTierError}</span>}
                       </dd>
                       <dt>已配置档位数</dt>
-                      <dd>{agentOptions.tiers.length}</dd>
+                      <dd className="ma-settings__mono">{agentOptions.tiers.length}</dd>
                       <dt>默认注入技能</dt>
                       <dd>
                         {agentOptions.defaultSkills.length === 0 ? (
@@ -428,46 +528,38 @@ export function SettingsPage({
                     </dl>
                   )}
                 </div>
-
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>模型来源配置</strong>
-                  </div>
-                  <div className="ma-settings__actions">
-                    <Button size="sm" variant="secondary" onClick={() => onOpenProviders('providers')}>
-                      渠道中心
-                    </Button>
-                    <Button size="sm" variant="secondary" onClick={() => onOpenProviders('official')}>
-                      官方 API
-                    </Button>
-                  </div>
-                </div>
               </div>
             )}
 
             {category === 'executors' && (
-              <div className="ma-settings__section">
+              <div className="ma-settings__section ma-settings__section--wide ma-settings__section--fill">
                 <ExecutorsView />
               </div>
             )}
 
             {category === 'setup' && (
               <div className="ma-settings__section">
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>项目初始化与开发环境 <InfoTip text="检查当前目录的规范文档、Git、工具挂载与本机运行环境（仅在点击后打开检测，不在进入设置时执行）" /></strong>
+                <div className="ma-settings__group">
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>项目初始化与开发环境</strong>
+                      <span>检查当前目录的规范文档、Git、工具挂载与本机运行环境（仅在点击后执行检测）</span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<FolderOpen size={13} />}
+                      disabled={workspacePath === ''}
+                      onClick={onOpenSetup}
+                    >
+                      打开项目初始化…
+                    </Button>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    icon={<FolderOpen size={13} />}
-                    disabled={workspacePath === ''}
-                    onClick={onOpenSetup}
-                  >
-                    打开项目初始化…
-                  </Button>
                 </div>
                 <div className="ma-settings__card">
+                  <div className="ma-settings__card-head">
+                    <strong>检测范围</strong>
+                  </div>
                   <dl className="ma-settings__kv">
                     <dt>目标工作目录</dt>
                     <dd className="ma-settings__mono">{workspacePath || '尚未打开工作目录，请先选择项目目录'}</dd>
@@ -478,22 +570,26 @@ export function SettingsPage({
 
             {category === 'shortcuts' && (
               <div className="ma-settings__section">
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>命令面板 <InfoTip text="快速检索并执行工作区、视图与窗口操作（Ctrl+P）" /></strong>
+                <div className="ma-settings__group">
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>命令面板</strong>
+                      <span>快速检索并执行工作区、视图与窗口操作（快捷键 Ctrl+P）</span>
+                    </div>
+                    <Button size="sm" variant="secondary" icon={<Command size={13} />} onClick={onOpenPalette}>
+                      打开命令面板…
+                    </Button>
                   </div>
-                  <Button size="sm" variant="secondary" icon={<Command size={13} />} onClick={onOpenPalette}>
-                    打开命令面板…
-                  </Button>
-                </div>
 
-                <div className="ma-settings__item">
-                  <div className="ma-settings__item-info">
-                    <strong>快捷键帮助 <InfoTip text="查看全部全局、窗口分屏与会话快捷键（?）" /></strong>
+                  <div className="ma-settings__item">
+                    <div className="ma-settings__item-info">
+                      <strong>快捷键帮助</strong>
+                      <span>查看全部全局、窗口分屏与会话快捷键（快捷键 ?）</span>
+                    </div>
+                    <Button size="sm" variant="secondary" icon={<Key size={13} />} onClick={onOpenHelp}>
+                      查看快捷键…
+                    </Button>
                   </div>
-                  <Button size="sm" variant="secondary" icon={<Key size={13} />} onClick={onOpenHelp}>
-                    查看快捷键…
-                  </Button>
                 </div>
               </div>
             )}
@@ -502,9 +598,12 @@ export function SettingsPage({
               <div className="ma-settings__section">
                 <div className="ma-settings__card">
                   <div className="ma-settings__card-head">
-                    <strong>L (MyAgent) 运行信息</strong>
+                    <span className="ma-settings__about-brand">
+                      <strong>L (MyAgent)</strong>
+                      {systemStatus?.version && <Tag variant="accent">{systemStatus.version}</Tag>}
+                    </span>
                     <Button size="sm" variant="secondary" icon={<RefreshCw size={12} />} loading={aboutLoading} onClick={() => void loadAbout()}>
-                      刷新
+                      刷新状态
                     </Button>
                   </div>
                   {aboutError !== '' && <p className="ma-settings__error">{aboutError}</p>}

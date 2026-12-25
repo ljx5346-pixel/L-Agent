@@ -21,7 +21,17 @@ import {
   type ApiEvent,
   type BootstrapInfo,
   type Empty,
+  type CLIAccountItem,
+  type CLIAccountsListParams,
+  type CLIAccountsListResult,
+  type CLIAccountsSaveParams,
+  type CLIAccountsSwitchParams,
+  type CLIAccountsDeleteParams,
   type ExecutorsListResult,
+  type ExecutorsTierDeleteParams,
+  type ExecutorsTierSaveParams,
+  type ExecutorsTierSetReadinessParams,
+  type ExecutorTierItem,
   type ExecutorsSessionCancelParams,
   type ExecutorsSessionGetParams,
   type ExecutorsSessionGetResult,
@@ -969,6 +979,62 @@ export function executorsList(
   options?: RpcCallOptions,
 ): Promise<ExecutorsListResult> {
   return rpc(RPC_METHODS.ExecutorsList, undefined, options);
+}
+
+/** 切换单个下发器档位的就绪状态（ready / disabled / stopped）。 */
+export function executorsTierSetReadiness(
+  params: ExecutorsTierSetReadinessParams,
+  options?: RpcCallOptions,
+): Promise<ExecutorTierItem> {
+  return rpc(RPC_METHODS.ExecutorsTierSetReadiness, params, options);
+}
+
+/** 新增或更新单个下发器档位的配置、评分与就绪状态。 */
+export function executorsTierSave(
+  params: ExecutorsTierSaveParams,
+  options?: RpcCallOptions,
+): Promise<ExecutorTierItem> {
+  return rpc(RPC_METHODS.ExecutorsTierSave, params, options);
+}
+
+/** 删除单个下发器档位。 */
+export function executorsTierDelete(
+  params: ExecutorsTierDeleteParams,
+  options?: RpcCallOptions,
+): Promise<Empty> {
+  return rpc(RPC_METHODS.ExecutorsTierDelete, params, options);
+}
+
+/** 按工具列出已保存的 CLI 登录账号快照；tool 为空时返回全部工具。 */
+export function cliAccountsList(
+  params: CLIAccountsListParams,
+  options?: RpcCallOptions,
+): Promise<CLIAccountsListResult> {
+  return rpc(RPC_METHODS.CLIAccountsList, params, options);
+}
+
+/** 把某工具当前生效的登录凭证另存为一个命名账号快照。 */
+export function cliAccountsSave(
+  params: CLIAccountsSaveParams,
+  options?: RpcCallOptions,
+): Promise<CLIAccountItem> {
+  return rpc(RPC_METHODS.CLIAccountsSave, params, options);
+}
+
+/** 切换某工具当前生效的登录账号；占用检查未通过时服务端会拒绝，不会强切。 */
+export function cliAccountsSwitch(
+  params: CLIAccountsSwitchParams,
+  options?: RpcCallOptions,
+): Promise<Record<string, never>> {
+  return rpc(RPC_METHODS.CLIAccountsSwitch, params, options);
+}
+
+/** 删除一个账号快照；当前生效的账号不可删除。 */
+export function cliAccountsDelete(
+  params: CLIAccountsDeleteParams,
+  options?: RpcCallOptions,
+): Promise<Record<string, never>> {
+  return rpc(RPC_METHODS.CLIAccountsDelete, params, options);
 }
 
 /** 拉取下发器管理会话快照；afterSeq 大于 0 时只取增量事件。 */

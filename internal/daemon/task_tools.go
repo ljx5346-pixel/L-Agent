@@ -234,6 +234,10 @@ func (s *scopedDispatchBackend) CancelDispatch(ctx context.Context, runID string
 	return s.inner.CancelDispatch(s.wrapCtx(ctx), runID)
 }
 
+func (s *scopedDispatchBackend) AnswerDispatch(ctx context.Context, runID, requestID, answer string) (tools.DispatchStatus, error) {
+	return s.inner.AnswerDispatch(s.wrapCtx(ctx), runID, requestID, answer)
+}
+
 // resolveScope 核对服务端绑定范围与工具上下文：
 // 1. 服务端已绑定工作区/会话时，若工具上下文与之不一致则拒绝；
 // 2. 发起会话必须在 state.db 中存在、为 interactive 模式且归属同一工作区，阻止执行器与子会话递归分发。
@@ -500,6 +504,28 @@ func (b *dispatchBackend) GetDispatch(ctx context.Context, runID string, include
 	return toToolDispatchStatusFromTask(toTaskRecord(rec, resultJSON, false)), nil
 }
 
+// AnswerDispatch 实现 tools.DispatchBackend：按 requestId 直接回答绑定范围内运行中
+// self 任务挂起的 ask_user 提问，复用 taskAnswer 命中的同一条 resolveQuestion 通道。
+func (b *dispatchBackend) AnswerDispatch(ctx context.Context, runID, requestID, answer string) (tools.DispatchStatus, error) {
+	wsPath, sessionID, err := b.resolveScope(ctx)
+	if err != nil {
+		return tools.DispatchStatus{}, err
+	}
+	if _, answerErr := b.svc.taskAnswer(ctx, api.TaskAnswerParams{
+		WorkspacePath: wsPath,
+		RunID:         strings.TrimSpace(runID),
+		RequestID:     strings.TrimSpace(requestID),
+		Answer:        answer,
+	}, sessionID); answerErr != nil {
+		return tools.DispatchStatus{}, answerErr
+	}
+	latest, getErr := b.svc.d.dispatches.Get(ctx, strings.TrimSpace(runID))
+	if getErr != nil {
+		return tools.DispatchStatus{}, mapDispatchGetError(getErr, runID)
+	}
+	return toToolDispatchStatusFromTask(toTaskRecord(latest, nil, false)), nil
+}
+
 // ListDispatches 实现 tools.DispatchBackend：列出当前发起会话在绑定工作区内的任务分页结果。
 func (b *dispatchBackend) ListDispatches(ctx context.Context, req tools.DispatchListRequest) (tools.DispatchListResult, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
@@ -695,5 +721,29 @@ func toToolDispatchStatusFromTask(rec api.TaskRecord) tools.DispatchStatus {
 	if len(rec.ResultJSON) > 0 {
 		st.ResultJSON = string(rec.ResultJSON)
 	}
+	st.Health = toToolDispatchHealth(rec.Health)
 	return st
+}
+
+// toToolDispatchHealth 把 TaskHealth（含挂起提问原文）转换为工具侧的轻量结构，
+// 避免 tools 包反向 import daemon/api。
+func toToolDispatchHealth(h *api.TaskHealth) *tools.DispatchHealth {
+	if h == nil {
+		return nil
+	}
+	out := &tools.DispatchHealth{
+		State:          h.State,
+		Phase:          h.Phase,
+		IdleSec:        h.IdleSec,
+		LastLogSnippet: h.LastLogSnippet,
+		Detail:         h.Detail,
+	}
+	if h.Question != nil {
+		out.Question = &tools.DispatchQuestion{
+			RequestID: h.Question.RequestID,
+			Question:  h.Question.Question,
+			Options:   h.Question.Options,
+		}
+	}
+	return out
 }

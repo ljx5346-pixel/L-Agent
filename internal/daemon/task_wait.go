@@ -458,13 +458,18 @@ func (s *dispatchService) probeSingleTask(ctx context.Context, rec api.TaskRecor
 			}
 		}
 		if pendingStatus == store.SessionStatusWaitingInput {
-			return api.TaskHealth{
+			health := api.TaskHealth{
 				State:          api.TaskHealthWaitingInput,
 				Phase:          "waiting_question",
 				IdleSec:        idleSec,
 				LastLogSnippet: snippet,
-				Detail:         "self 任务正在等待人工回答提问，需要用户处理后才能继续",
+				Detail:         "self 任务正在等待人工回答提问，可调用 task_answer 按 requestId 直接作答，或在桌面端处理后继续",
 			}
+			if _, questions := handle.run.pending(); len(questions) > 0 {
+				q := questions[0]
+				health.Question = &q
+			}
+			return health
 		}
 
 		phase := "running"

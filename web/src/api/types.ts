@@ -454,9 +454,17 @@ export const RPC_METHODS = {
   MainAgentOptions: 'main_agent.options',
 
   ExecutorsList: 'executors.list',
+  ExecutorsTierSetReadiness: 'executors.tier.set_readiness',
+  ExecutorsTierSave: 'executors.tier.save',
+  ExecutorsTierDelete: 'executors.tier.delete',
   ExecutorsSessionGet: 'executors.session.get',
   ExecutorsSessionSend: 'executors.session.send',
   ExecutorsSessionCancel: 'executors.session.cancel',
+
+  CLIAccountsList: 'cli_accounts.list',
+  CLIAccountsSave: 'cli_accounts.save',
+  CLIAccountsSwitch: 'cli_accounts.switch',
+  CLIAccountsDelete: 'cli_accounts.delete',
   ExecutorsSessionReset: 'executors.session.reset',
 
   DesignCreate: 'design.create',
@@ -2291,6 +2299,9 @@ export interface RpcMethodMap {
 
   'main_agent.options': { params: Empty; result: MainAgentOptionsResult };
   'executors.list': { params: Empty; result: ExecutorsListResult };
+  'executors.tier.set_readiness': { params: ExecutorsTierSetReadinessParams; result: ExecutorTierItem };
+  'executors.tier.save': { params: ExecutorsTierSaveParams; result: ExecutorTierItem };
+  'executors.tier.delete': { params: ExecutorsTierDeleteParams; result: Empty };
   'executors.session.get': { params: ExecutorsSessionGetParams; result: ExecutorsSessionGetResult };
   'executors.session.send': { params: ExecutorsSessionSendParams; result: ExecutorsSessionSendResult };
   'executors.session.cancel': { params: ExecutorsSessionCancelParams; result: Empty };
@@ -2951,7 +2962,68 @@ export interface ExecutorsListResult {
   hosts: ExecutorHostGroup[];
 }
 
-/** 同一宿主类别下的全部模板；hostKind 为空表示组内模板行缺失、宿主类别未知。 */
+export interface ExecutorsTierSetReadinessParams {
+  templateName: string;
+  tierName: string;
+  readiness: string;
+}
+
+export interface ExecutorsTierSaveParams {
+  templateName: string;
+  tierName: string;
+  coord: string;
+  price: number;
+  tokenQuota: number;
+  intelligenceIndex: number;
+  sweAtlasQna: number | null;
+  terminalBench: number | null;
+  frontierCode: number | null;
+  scoreSource: string;
+  scoreSourceNote?: string;
+  readiness: string;
+}
+
+export interface ExecutorsTierDeleteParams {
+  templateName: string;
+  tierName: string;
+}
+
+
+/** CLI 登录账号切换：claude、codex 两个工具的登录凭证快照，对应 internal/api/cli_accounts.go。 */
+export const CLI_ACCOUNT_TOOL_CLAUDE = 'claude' as const;
+export const CLI_ACCOUNT_TOOL_CODEX = 'codex' as const;
+
+export interface CLIAccountItem {
+  id: string;
+  tool: string;
+  label: string;
+  isActive: boolean;
+  createdAt: number;
+  lastSwitchedAt: number;
+}
+
+export interface CLIAccountsListParams {
+  tool: string;
+}
+
+export interface CLIAccountsListResult {
+  items: CLIAccountItem[];
+}
+
+export interface CLIAccountsSaveParams {
+  tool: string;
+  label: string;
+}
+
+export interface CLIAccountsSwitchParams {
+  tool: string;
+  targetId: string;
+}
+
+export interface CLIAccountsDeleteParams {
+  id: string;
+}
+
 export interface ExecutorHostGroup {
   hostKind: string;
   templates: ExecutorTemplateItem[];

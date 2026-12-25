@@ -2159,6 +2159,12 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 				return nil, err
 			}
 		}
+		answer := &taskAnswerTool{backend: backend}
+		if toolAllowedByList(allowed, answer.Name()) {
+			if err := reg.Register(answer); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// 仅对 DeepSeek 模型暴露动态思考强度调节工具，供执行器（如 dev-ob）按当前步骤按需升降档；

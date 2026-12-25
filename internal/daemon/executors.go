@@ -51,6 +51,26 @@ func (s *executorService) RegisterRPC(r *rpc.Router) {
 		}
 		return res, nil
 	})
+	rpc.Register(r, api.ExecutorsTierSetReadiness, func(ctx context.Context, _ *rpc.Conn, p api.ExecutorsTierSetReadinessParams) (api.ExecutorTierItem, error) {
+		res, err := api.SetExecutorTierReadiness(ctx, s.d.executors, p)
+		if err != nil {
+			return api.ExecutorTierItem{}, mapStoreError(err)
+		}
+		return res, nil
+	})
+	rpc.Register(r, api.ExecutorsTierSave, func(ctx context.Context, _ *rpc.Conn, p api.ExecutorsTierSaveParams) (api.ExecutorTierItem, error) {
+		res, err := api.SaveExecutorTier(ctx, s.d.executors, p)
+		if err != nil {
+			return api.ExecutorTierItem{}, mapStoreError(err)
+		}
+		return res, nil
+	})
+	rpc.Register(r, api.ExecutorsTierDelete, func(ctx context.Context, _ *rpc.Conn, p api.ExecutorsTierDeleteParams) (api.Empty, error) {
+		if err := api.DeleteExecutorTier(ctx, s.d.executors, p); err != nil {
+			return api.Empty{}, mapStoreError(err)
+		}
+		return api.Empty{}, nil
+	})
 	rpc.Register(r, api.ExecutorsSessionGet, func(ctx context.Context, _ *rpc.Conn, p api.ExecutorsSessionGetParams) (api.ExecutorsSessionGetResult, error) {
 		res, err := s.admin.Get(ctx, p)
 		if err != nil {

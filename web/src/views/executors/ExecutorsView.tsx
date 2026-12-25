@@ -1,14 +1,17 @@
 /**
- * 下发器管理设置页：上半部按宿主类别列出全部下发器模板、档位评分与就绪状态，
- * 下半部嵌入下发器管理会话面板，用自然语言驱动接入新下发器与更新评分。
- * 列表数据来自 executors.list，会话面板接 executors.session.* 与对应事件主题。
+ * 下发器管理设置页：
+ * - 「模型与档位」页签：按执行器简洁列出模型档位，支持一键启用/禁用、行内编辑参数与新增/删除档位。
+ * - 「管理会话」页签：通过自然语言批量接入下发器或维护榜单评分。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   executorsList,
   executorsSessionCancel,
   executorsSessionGet,
   executorsSessionSend,
+  executorsTierDelete,
+  executorsTierSave,
+  executorsTierSetReadiness,
   subscribeTopic,
 } from '../../api/client';
 import {
@@ -21,11 +24,9 @@ import {
   readString,
 } from '../../api/parse';
 import {
-  EXECUTOR_HOST_EXTERNAL_CLI,
-  EXECUTOR_HOST_SELF,
+  EXECUTOR_READINESS_DISABLED,
   EXECUTOR_READINESS_READY,
-  EXECUTOR_SCORE_SOURCE_FOLDED,
-  EXECUTOR_SCORE_SOURCE_MEASURED,
+  EXECUTOR_READINESS_STOPPED,
   SESSION_STATUS_RUNNING,
   SESSION_STREAM_REASONING,
   SESSION_STREAM_RESET,
@@ -39,15 +40,14 @@ import {
 import {
   Button,
   Cpu,
+  Design,
   Layers,
   Loader2,
-  Panel,
+  Plus,
   RefreshCw,
   Square,
-  Table,
   Tag,
-  type TableColumn,
-  type TagVariant,
+  Trash2,
 } from '../../components';
 import { ChatFlow } from '../session/chat';
 import {
@@ -57,26 +57,12 @@ import {
   rebuildFlowFromEvents,
   type ChatFlowState,
 } from '../session/model';
+import { CLIAccountsPanel } from './CLIAccountsPanel';
 
-/** 管理会话默认 ID 与 internal/api 的 DefaultExecutorAdminSessionID 一致，留空时由服务端回退。 */
+/** 目前只有 claude、codex 支持账号快照切换。 */
+const CLI_ACCOUNT_SWITCHABLE_TOOLS = new Set(['claude', 'codex']);
+
 const DEFAULT_ADMIN_SESSION_ID = 'executor-admin';
-
-const HOST_KIND_LABELS: Readonly<Record<string, string>> = {
-  [EXECUTOR_HOST_EXTERNAL_CLI]: '外部 CLI 执行器',
-  [EXECUTOR_HOST_SELF]: 'self 内部档位',
-};
-
-const SCORE_SOURCE_LABELS: Readonly<Record<string, string>> = {
-  [EXECUTOR_SCORE_SOURCE_MEASURED]: '榜单实测',
-  user_given: '用户给定',
-  [EXECUTOR_SCORE_SOURCE_FOLDED]: '折算推导',
-};
-
-const READINESS_LABELS: Readonly<Record<string, string>> = {
-  ready: '可用',
-  disabled: '禁用',
-  stopped: '停用',
-};
 
 const QUICK_PROMPTS = [
   '列出当前已接入的下发器，指出缺少评分的档位',
@@ -84,107 +70,21 @@ const QUICK_PROMPTS = [
   '更新某个档位的评分',
 ] as const;
 
-/** 本页复用通用组件与语义色变量，仅用少量内联样式补布局。 */
-const styles = {
-  root: { display: 'flex', flexDirection: 'column', gap: 'var(--space-4)', minHeight: 0, height: '100%' },
-  stack: { display: 'flex', flexDirection: 'column', gap: 'var(--space-3)', minHeight: 0 },
-  row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 'var(--space-2)' },
-  meta: { marginLeft: 'auto', color: 'var(--dim)', fontSize: 'var(--font-size-caption)' },
-  groupTitle: {
-    margin: 0,
-    color: 'var(--dim)',
-    fontSize: 'var(--font-size-caption)',
-    fontWeight: 500,
-  },
-  card: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 'var(--space-2)',
-    padding: 'var(--space-3)',
-    border: 'var(--border-width) solid var(--border)',
-    borderRadius: 'var(--radius-sm)',
-    background: 'var(--raised)',
-  },
-  kv: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-    gap: 'var(--space-1) var(--space-3)',
-    margin: 0,
-    fontSize: 'var(--font-size-caption)',
-    color: 'var(--dim)',
-  },
-  code: {
-    padding: '0 var(--space-1)',
-    borderRadius: 'var(--radius-xs)',
-    background: 'var(--inset)',
-    color: 'var(--dim)',
-    fontFamily: 'var(--font-mono)',
-    fontSize: 'var(--font-size-caption)',
-    overflowWrap: 'anywhere',
-  },
-  error: {
-    margin: 0,
-    padding: 'var(--space-2) var(--space-3)',
-    borderRadius: 'var(--radius-sm)',
-    background: 'var(--err-soft)',
-    color: 'var(--err)',
-    fontSize: 'var(--font-size-caption)',
-    overflowWrap: 'anywhere',
-  },
-  notice: { margin: 0, color: 'var(--dim)', fontSize: 'var(--font-size-caption)' },
-  running: { display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', color: 'var(--accent)' },
-  flow: {
-    flex: '1 1 auto',
-    minHeight: 0,
-    overflow: 'auto',
-    padding: '0 var(--space-2)',
-    borderRadius: 'var(--radius-sm)',
-    background: 'var(--inset)',
-  },
-  composer: { display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', flex: 'none' },
-  prompt: {
-    padding: 'var(--space-1) var(--space-2)',
-    border: 'var(--border-width) solid var(--border)',
-    borderRadius: 'var(--radius-pill)',
-    background: 'transparent',
-    color: 'var(--dim)',
-    font: 'inherit',
-    fontSize: 'var(--font-size-caption)',
-    cursor: 'pointer',
-  },
-  input: {
-    width: '100%',
-    padding: 'var(--space-2) var(--space-3)',
-    border: 'var(--border-width) solid var(--border-strong)',
-    borderRadius: 'var(--radius-sm)',
-    background: 'var(--inset)',
-    color: 'var(--text)',
-    font: 'inherit',
-    lineHeight: 'var(--line-height)',
-    resize: 'vertical',
-  },
-  actions: { display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' },
-} satisfies Record<string, CSSProperties>;
-
-function hostKindLabel(hostKind: string): string {
-  return hostKind === '' ? '模板行缺失' : (HOST_KIND_LABELS[hostKind] ?? hostKind);
+interface TierDraft {
+  templateName: string;
+  tierName: string;
+  isNew: boolean;
+  coord: string;
+  price: string;
+  tokenQuota: string;
+  intelligenceIndex: string;
+  sweAtlasQna: string;
+  terminalBench: string;
+  frontierCode: string;
+  scoreSource: string;
+  readiness: string;
 }
 
-function readinessVariant(readiness: string): TagVariant {
-  if (readiness === EXECUTOR_READINESS_READY) {
-    return 'ok';
-  }
-  return readiness === '' ? 'neutral' : 'warn';
-}
-
-function scoreSourceVariant(source: string): TagVariant {
-  if (source === EXECUTOR_SCORE_SOURCE_MEASURED) {
-    return 'ok';
-  }
-  return source === EXECUTOR_SCORE_SOURCE_FOLDED ? 'warn' : 'neutral';
-}
-
-/** 缺分记为 —，实测 0 分正常显示 0。 */
 function formatScore(value: number | null): string {
   if (value === null || !Number.isFinite(value)) {
     return '—';
@@ -192,18 +92,32 @@ function formatScore(value: number | null): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
-function formatUpdatedAt(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) {
-    return '—';
+function toInputStr(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) {
+    return '';
   }
-  try {
-    return new Date(ms).toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return '—';
-  }
+  return String(value);
 }
 
-/** 按 internal/api/executors_list.go 的字段名解析列表结果，缺失字段取零值。 */
+function parseOptionalFloat(raw: string): number | null {
+  const s = raw.trim();
+  if (s === '') {
+    return null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseIntOrZero(raw: string): number {
+  const n = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseFloatOrZero(raw: string): number {
+  const n = Number(raw.trim());
+  return Number.isFinite(n) ? n : 0;
+}
+
 function parseTierItem(raw: unknown): ExecutorTierItem | null {
   const rec = asRecord(raw);
   const tierName = readString(rec?.tierName);
@@ -256,7 +170,6 @@ function parseTemplateItem(raw: unknown): ExecutorTemplateItem | null {
   };
 }
 
-/** hosts 是三层聚合视图：宿主类别 → 模板 → 档位。 */
 function parseHostGroups(raw: unknown): ExecutorHostGroup[] {
   const rec = asRecord(raw);
   const groups: ExecutorHostGroup[] = [];
@@ -278,14 +191,19 @@ function parseHostGroups(raw: unknown): ExecutorHostGroup[] {
 }
 
 export interface ExecutorsViewProps {
-  /** 列表或会话出错时上报给宿主提示；不传时只在页内展示。 */
   onNotify?: (title: string, body: string) => void;
 }
 
 export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
+  const [activeTab, setActiveTab] = useState<'list' | 'session'>('list');
   const [hosts, setHosts] = useState<ExecutorHostGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState('');
+  const [togglingKey, setTogglingKey] = useState('');
+  const [draft, setDraft] = useState<TierDraft | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [deletingKey, setDeletingKey] = useState('');
+
   const [flow, setFlow] = useState<ChatFlowState>(() => createEmptyFlowState());
   const [sessionId, setSessionId] = useState(DEFAULT_ADMIN_SESSION_ID);
   const [tier, setTier] = useState('');
@@ -332,7 +250,6 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
     }
   }, [onNotify]);
 
-  /** 拉取管理会话快照并重建对话流；空会话保持空状态等待首条消息。 */
   const loadSession = useCallback(async () => {
     setSessionError('');
     try {
@@ -359,7 +276,6 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
       if (!mountedRef.current) {
         return;
       }
-      // 会话尚未创建时快照可能失败，此时保留空对话流，不阻塞发送首条消息。
       setSessionError(errorText(err));
     }
   }, []);
@@ -385,7 +301,6 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
         return;
       }
       const ev = parseSessionLogEvent(payload?.event);
-      // 快照与实时广播可能重叠，按事件序号去重。
       if (!ev || ev.seq <= lastSeqRef.current) {
         return;
       }
@@ -403,13 +318,177 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
     };
   }, []);
 
-  // 对话流新增内容后滚到底部，保证流式输出始终可见。
   useEffect(() => {
     const el = flowRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
   }, [flow.items]);
+
+  const handleToggleReadiness = useCallback(
+    async (templateName: string, row: ExecutorTierItem) => {
+      const key = `${templateName}::${row.tierName}`;
+      if (togglingKey !== '') {
+        return;
+      }
+      const nextReadiness =
+        row.readiness === EXECUTOR_READINESS_READY
+          ? EXECUTOR_READINESS_DISABLED
+          : EXECUTOR_READINESS_READY;
+      setTogglingKey(key);
+      setListError('');
+      try {
+        const updated = await executorsTierSetReadiness({
+          templateName,
+          tierName: row.tierName,
+          readiness: nextReadiness,
+        });
+        if (!mountedRef.current) {
+          return;
+        }
+        setHosts((prev) =>
+          prev.map((group) => ({
+            ...group,
+            templates: group.templates.map((tpl) =>
+              tpl.name !== templateName
+                ? tpl
+                : {
+                    ...tpl,
+                    tiers: tpl.tiers.map((item) =>
+                      item.tierName === row.tierName ? { ...item, ...updated } : item,
+                    ),
+                  },
+            ),
+          })),
+        );
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
+        }
+        const message = errorText(err);
+        setListError(message);
+        onNotify?.('切换模型状态失败', message);
+      } finally {
+        if (mountedRef.current) {
+          setTogglingKey('');
+        }
+      }
+    },
+    [onNotify, togglingKey],
+  );
+
+  const openEdit = useCallback((templateName: string, row: ExecutorTierItem) => {
+    setListError('');
+    setDraft({
+      templateName,
+      tierName: row.tierName,
+      isNew: false,
+      coord: row.coord,
+      price: String(row.price),
+      tokenQuota: String(row.tokenQuota),
+      intelligenceIndex: row.intelligenceIndex > 0 ? String(row.intelligenceIndex) : '',
+      sweAtlasQna: toInputStr(row.sweAtlasQna),
+      terminalBench: toInputStr(row.terminalBench),
+      frontierCode: toInputStr(row.frontierCode),
+      scoreSource: row.scoreSource || 'user_given',
+      readiness: row.readiness || EXECUTOR_READINESS_READY,
+    });
+  }, []);
+
+  const openNewTier = useCallback((templateName: string) => {
+    setListError('');
+    setDraft({
+      templateName,
+      tierName: '',
+      isNew: true,
+      coord: `${templateName} `,
+      price: '1',
+      tokenQuota: '60',
+      intelligenceIndex: '',
+      sweAtlasQna: '',
+      terminalBench: '',
+      frontierCode: '',
+      scoreSource: 'user_given',
+      readiness: EXECUTOR_READINESS_READY,
+    });
+  }, []);
+
+  const handleSaveDraft = useCallback(async () => {
+    if (!draft || savingDraft) {
+      return;
+    }
+    const tierName = draft.tierName.trim();
+    if (tierName === '') {
+      setListError('模型/档位名称不能为空');
+      return;
+    }
+    setSavingDraft(true);
+    setListError('');
+    try {
+      await executorsTierSave({
+        templateName: draft.templateName,
+        tierName,
+        coord: draft.coord.trim(),
+        price: parseIntOrZero(draft.price),
+        tokenQuota: parseIntOrZero(draft.tokenQuota),
+        intelligenceIndex: parseFloatOrZero(draft.intelligenceIndex),
+        sweAtlasQna: parseOptionalFloat(draft.sweAtlasQna),
+        terminalBench: parseOptionalFloat(draft.terminalBench),
+        frontierCode: parseOptionalFloat(draft.frontierCode),
+        scoreSource: draft.scoreSource || 'user_given',
+        readiness: draft.readiness || EXECUTOR_READINESS_READY,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      setDraft(null);
+      await loadList();
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      const message = errorText(err);
+      setListError(message);
+      onNotify?.('保存模型配置失败', message);
+    } finally {
+      if (mountedRef.current) {
+        setSavingDraft(false);
+      }
+    }
+  }, [draft, loadList, onNotify, savingDraft]);
+
+  const handleDeleteTier = useCallback(
+    async (templateName: string, tierName: string) => {
+      const key = `${templateName}::${tierName}`;
+      if (deletingKey !== '') {
+        return;
+      }
+      setDeletingKey(key);
+      setListError('');
+      try {
+        await executorsTierDelete({ templateName, tierName });
+        if (!mountedRef.current) {
+          return;
+        }
+        if (draft && draft.templateName === templateName && draft.tierName === tierName) {
+          setDraft(null);
+        }
+        await loadList();
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
+        }
+        const message = errorText(err);
+        setListError(message);
+        onNotify?.('删除模型档位失败', message);
+      } finally {
+        if (mountedRef.current) {
+          setDeletingKey('');
+        }
+      }
+    },
+    [deletingKey, draft, loadList, onNotify],
+  );
 
   const send = useCallback(
     async (content: string) => {
@@ -462,150 +541,341 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
     }
   }, []);
 
-  const tierColumns = useMemo<TableColumn<ExecutorTierItem>[]>(
-    () => [
-      { key: 'tier', title: '档位', render: (row) => <strong>{row.tierName}</strong> },
-      {
-        key: 'coord',
-        title: '执行坐标',
-        render: (row) => <code style={styles.code}>{row.coord || '—'}</code>,
-      },
-      { key: 'price', title: '单价', align: 'right', render: (row) => row.price },
-      { key: 'quota', title: '额度', align: 'right', render: (row) => row.tokenQuota },
-      { key: 'index', title: '智能指数', align: 'right', render: (row) => formatScore(row.intelligenceIndex) },
-      { key: 'swe', title: 'SWE-Atlas QnA', align: 'right', render: (row) => formatScore(row.sweAtlasQna) },
-      { key: 'tb', title: 'Terminal-Bench', align: 'right', render: (row) => formatScore(row.terminalBench) },
-      { key: 'fc', title: 'FrontierCode', align: 'right', render: (row) => formatScore(row.frontierCode) },
-      {
-        key: 'source',
-        title: '评分来源',
-        render: (row) => (
-          <Tag variant={scoreSourceVariant(row.scoreSource)}>
-            {SCORE_SOURCE_LABELS[row.scoreSource] ?? (row.scoreSource || '未知')}
-          </Tag>
-        ),
-      },
-      {
-        key: 'readiness',
-        title: '就绪状态',
-        render: (row) => (
-          <Tag variant={readinessVariant(row.readiness)}>
-            {READINESS_LABELS[row.readiness] ?? (row.readiness || '未知')}
-          </Tag>
-        ),
-      },
-      { key: 'updated', title: '更新时间', render: (row) => formatUpdatedAt(row.updatedAt) },
-    ],
-    [],
-  );
-
-  const templateCount = hosts.reduce((sum, group) => sum + group.templates.length, 0);
-  const tierCount = hosts.reduce(
-    (sum, group) => sum + group.templates.reduce((inner, tpl) => inner + tpl.tiers.length, 0),
+  const allTemplates = hosts.flatMap((group) => group.templates);
+  const totalTiers = allTemplates.reduce((sum, tpl) => sum + tpl.tiers.length, 0);
+  const readyTiers = allTemplates.reduce(
+    (sum, tpl) => sum + tpl.tiers.filter((item) => item.readiness === EXECUTOR_READINESS_READY).length,
     0,
+  );
+  const hasSessionMessages =
+    flow.items.length > 0 || flow.approvals.length > 0 || flow.questions.length > 0 || flow.turnActive;
+
+  const renderDraftForm = (activeDraft: TierDraft) => (
+    <div className="ma-executors__editor">
+      <div className="ma-executors__editor-grid">
+        {activeDraft.isNew && (
+          <label className="ma-executors__field ma-executors__field--wide">
+            <span>模型名称</span>
+            <input
+              type="text"
+              autoFocus
+              placeholder="例如 GPT-6.3 Astra high"
+              value={activeDraft.tierName}
+              onChange={(e) => setDraft({ ...activeDraft, tierName: e.target.value })}
+            />
+          </label>
+        )}
+        <label className="ma-executors__field ma-executors__field--full">
+          <span>执行坐标</span>
+          <input
+            type="text"
+            autoFocus={!activeDraft.isNew}
+            placeholder="例如 codex -m gpt-6.3-astra"
+            value={activeDraft.coord}
+            onChange={(e) => setDraft({ ...activeDraft, coord: e.target.value })}
+          />
+        </label>
+        <label className="ma-executors__field">
+          <span>状态</span>
+          <select
+            value={activeDraft.readiness}
+            onChange={(e) => setDraft({ ...activeDraft, readiness: e.target.value })}
+          >
+            <option value={EXECUTOR_READINESS_READY}>启用</option>
+            <option value={EXECUTOR_READINESS_DISABLED}>禁用</option>
+            <option value={EXECUTOR_READINESS_STOPPED}>停用</option>
+          </select>
+        </label>
+        <label className="ma-executors__field">
+          <span>单价</span>
+          <input
+            type="number"
+            value={activeDraft.price}
+            onChange={(e) => setDraft({ ...activeDraft, price: e.target.value })}
+          />
+        </label>
+        <label className="ma-executors__field">
+          <span>额度</span>
+          <input
+            type="number"
+            value={activeDraft.tokenQuota}
+            onChange={(e) => setDraft({ ...activeDraft, tokenQuota: e.target.value })}
+          />
+        </label>
+        <label className="ma-executors__field">
+          <span>智能</span>
+          <input
+            type="number"
+            step="0.1"
+            placeholder="—"
+            value={activeDraft.intelligenceIndex}
+            onChange={(e) => setDraft({ ...activeDraft, intelligenceIndex: e.target.value })}
+          />
+        </label>
+        <label className="ma-executors__field">
+          <span>SWE-Atlas</span>
+          <input
+            type="number"
+            step="0.1"
+            placeholder="—"
+            value={activeDraft.sweAtlasQna}
+            onChange={(e) => setDraft({ ...activeDraft, sweAtlasQna: e.target.value })}
+          />
+        </label>
+        <label className="ma-executors__field">
+          <span>Terminal</span>
+          <input
+            type="number"
+            step="0.1"
+            placeholder="—"
+            value={activeDraft.terminalBench}
+            onChange={(e) => setDraft({ ...activeDraft, terminalBench: e.target.value })}
+          />
+        </label>
+        <label className="ma-executors__field">
+          <span>Frontier</span>
+          <input
+            type="number"
+            step="0.1"
+            placeholder="—"
+            value={activeDraft.frontierCode}
+            onChange={(e) => setDraft({ ...activeDraft, frontierCode: e.target.value })}
+          />
+        </label>
+      </div>
+      <div className="ma-executors__editor-actions">
+        {!activeDraft.isNew && (
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<Trash2 size={12} />}
+            loading={deletingKey === `${activeDraft.templateName}::${activeDraft.tierName}`}
+            onClick={() => void handleDeleteTier(activeDraft.templateName, activeDraft.tierName)}
+          >
+            删除
+          </Button>
+        )}
+        <div className="ma-executors__editor-right">
+          <Button size="sm" variant="secondary" disabled={savingDraft} onClick={() => setDraft(null)}>
+            取消
+          </Button>
+          <Button size="sm" variant="primary" loading={savingDraft} onClick={() => void handleSaveDraft()}>
+            保存
+          </Button>
+        </div>
+      </div>
+    </div>
   );
 
   return (
-    <div style={styles.root}>
-      <Panel
-        title="已接入下发器"
-        icon={<Layers size={14} aria-hidden="true" />}
-        count={
-          <span style={styles.row}>
-            <span>{`${templateCount} 个模板 · ${tierCount} 个档位`}</span>
-            <Button
-              size="sm"
-              icon={<RefreshCw size={12} />}
-              loading={loading}
-              onClick={() => void loadList()}
-            >
-              刷新
-            </Button>
-          </span>
-        }
-      >
-        <div style={styles.stack}>
-          {listError !== '' && (
-            <p style={styles.error} role="alert">{listError}</p>
-          )}
-          {!loading && listError === '' && templateCount === 0 && (
-            <p style={styles.notice}>尚未接入任何下发器，可在下方对话中接入新的执行器或档位。</p>
-          )}
-          {hosts.map((group) => (
-            <div key={group.hostKind || 'unknown'} style={styles.stack}>
-              <h4 style={styles.groupTitle}>{hostKindLabel(group.hostKind)}</h4>
-              {group.templates.map((tpl) => (
-                <article key={tpl.name} style={styles.card}>
-                  <div style={styles.row}>
-                    <strong>{tpl.name}</strong>
-                    {tpl.templateMissing && <Tag variant="warn">缺少模板行</Tag>}
-                    {tpl.command !== '' && <code style={styles.code}>{tpl.command}</code>}
-                    {tpl.wsl && <Tag variant="accent">WSL</Tag>}
-                    {tpl.requireSchema && <Tag variant="neutral">需 Schema</Tag>}
-                  </div>
-                  <dl style={styles.kv}>
-                    <dt>提示词模式</dt>
-                    <dd>{tpl.promptMode || '—'}</dd>
-                    <dt>日志格式</dt>
-                    <dd>{tpl.logFormat || '—'}</dd>
-                    <dt>结果模式</dt>
-                    <dd>{tpl.resultMode || '—'}</dd>
-                    <dt>空闲超时</dt>
-                    <dd>{tpl.idleTimeoutSec > 0 ? `${tpl.idleTimeoutSec} 秒` : '—'}</dd>
-                    <dt>更新时间</dt>
-                    <dd>{formatUpdatedAt(tpl.updatedAt)}</dd>
-                  </dl>
-                  <Table
-                    columns={tierColumns}
-                    rows={tpl.tiers}
-                    rowKey={(row) => `${tpl.name}-${row.tierName}`}
-                    emptyText="该模板尚无档位评分"
-                  />
-                </article>
-              ))}
-            </div>
-          ))}
+    <div className="ma-executors">
+      <header className="ma-executors__header">
+        <div className="ma-executors__tabs" role="tablist" aria-label="下发器管理视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'list'}
+            className={['ma-executors__tab', activeTab === 'list' ? 'ma-executors__tab--active' : ''].filter(Boolean).join(' ')}
+            onClick={() => setActiveTab('list')}
+          >
+            <Layers size={13} aria-hidden="true" />
+            <span>模型与档位</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'session'}
+            className={['ma-executors__tab', activeTab === 'session' ? 'ma-executors__tab--active' : ''].filter(Boolean).join(' ')}
+            onClick={() => setActiveTab('session')}
+          >
+            <Cpu size={13} aria-hidden="true" />
+            <span>管理会话</span>
+            {running && <span className="ma-executors__dot" aria-label="运行中" />}
+          </button>
         </div>
-      </Panel>
 
-      <Panel
-        title="下发器管理会话"
-        icon={<Cpu size={14} aria-hidden="true" />}
-        count={
-          <span style={styles.row}>
-            {tier !== '' && <span>{`档位：${tier}`}</span>}
-            {running && (
-              <span style={styles.running} role="status">
-                <Loader2 size={12} aria-hidden="true" />
-                <span>运行中</span>
-              </span>
-            )}
-          </span>
-        }
-      >
-        <div style={styles.stack}>
-          {sessionError !== '' && (
-            <p style={styles.error} role="alert">{sessionError}</p>
+        <div className="ma-executors__toolbar">
+          {activeTab === 'list' ? (
+            <>
+              <span className="ma-executors__summary">{`${readyTiers} / ${totalTiers} 已启用`}</span>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<RefreshCw size={12} />}
+                loading={loading}
+                onClick={() => void loadList()}
+              >
+                刷新
+              </Button>
+            </>
+          ) : (
+            <>
+              {tier !== '' && <span className="ma-executors__summary">{`当前档位：${tier}`}</span>}
+              {running && (
+                <span className="ma-executors__running" role="status">
+                  <Loader2 size={12} aria-hidden="true" />
+                  <span>运行中</span>
+                </span>
+              )}
+            </>
           )}
-          <div style={styles.flow} ref={flowRef}>
-            <ChatFlow flow={flow} onQuickPrompt={(prompt) => void send(prompt)} />
-          </div>
-          <div style={styles.composer}>
-            <div style={styles.row}>
-              {QUICK_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  style={styles.prompt}
-                  disabled={sending || running}
-                  onClick={() => void send(prompt)}
-                >
-                  {prompt}
-                </button>
-              ))}
+        </div>
+      </header>
+
+      {activeTab === 'list' && (
+        <div className="ma-executors__scroll">
+          {listError !== '' && (
+            <p className="ma-executors__error" role="alert">{listError}</p>
+          )}
+          {!loading && listError === '' && allTemplates.length === 0 && (
+            <div className="ma-executors__empty">
+              <p className="ma-executors__notice">尚未接入下发器，可切换到“管理会话”接入新的执行器。</p>
             </div>
+          )}
+
+          {allTemplates.map((tpl) => {
+            const enabledCount = tpl.tiers.filter((t) => t.readiness === EXECUTOR_READINESS_READY).length;
+            const isAddingHere = draft?.isNew && draft.templateName === tpl.name;
+            return (
+              <article key={tpl.name} className="ma-executors__card">
+                <div className="ma-executors__card-head">
+                  <div className="ma-executors__card-title">
+                    <strong>{tpl.name}</strong>
+                    {tpl.wsl && <Tag variant="accent">WSL</Tag>}
+                    <span className="ma-executors__card-count">{`${enabledCount}/${tpl.tiers.length}`}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ma-executors__add-tier"
+                    onClick={() => openNewTier(tpl.name)}
+                  >
+                    <Plus size={12} />
+                    <span>添加模型</span>
+                  </button>
+                </div>
+
+                {isAddingHere && draft && renderDraftForm(draft)}
+
+                {tpl.tiers.length === 0 ? (
+                  <p className="ma-executors__empty-inline">暂无模型档位</p>
+                ) : (
+                  <div className="ma-executors__list">
+                    <div className="ma-executors__list-head" aria-hidden="true">
+                      <span>模型</span>
+                      <span className="ma-executors__num">单价</span>
+                      <span className="ma-executors__num">额度</span>
+                      <span className="ma-executors__num">智能</span>
+                      <span className="ma-executors__num">SWE</span>
+                      <span className="ma-executors__num">TB</span>
+                      <span className="ma-executors__num">FC</span>
+                      <span className="ma-executors__ops-head">操作</span>
+                    </div>
+                    {tpl.tiers.map((row) => {
+                      const rowKey = `${tpl.name}::${row.tierName}`;
+                      const enabled = row.readiness === EXECUTOR_READINESS_READY;
+                      const isEditing =
+                        draft !== null &&
+                        !draft.isNew &&
+                        draft.templateName === tpl.name &&
+                        draft.tierName === row.tierName;
+                      const busy = togglingKey === rowKey;
+                      return (
+                        <Fragment key={rowKey}>
+                          <div
+                            className={[
+                              'ma-executors__row',
+                              !enabled ? 'ma-executors__row--disabled' : '',
+                              isEditing ? 'ma-executors__row--editing' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                          >
+                            <div className="ma-executors__model-name" title={row.coord || undefined}>
+                              <span>{row.tierName}</span>
+                              {row.readiness === EXECUTOR_READINESS_STOPPED && (
+                                <span className="ma-executors__stopped-pill">停用</span>
+                              )}
+                            </div>
+                            <span className="ma-executors__num">{row.price}</span>
+                            <span className="ma-executors__num">{row.tokenQuota}</span>
+                            <span className="ma-executors__num">{formatScore(row.intelligenceIndex)}</span>
+                            <span className="ma-executors__num">{formatScore(row.sweAtlasQna)}</span>
+                            <span className="ma-executors__num">{formatScore(row.terminalBench)}</span>
+                            <span className="ma-executors__num">{formatScore(row.frontierCode)}</span>
+                            <div className="ma-executors__ops">
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={enabled}
+                                aria-label={`${enabled ? '禁用' : '启用'} ${row.tierName}`}
+                                title={enabled ? '点击禁用' : '点击启用'}
+                                disabled={busy}
+                                className={['ma-switch', enabled ? 'ma-switch--on' : ''].filter(Boolean).join(' ')}
+                                onClick={() => void handleToggleReadiness(tpl.name, row)}
+                              >
+                                <span className="ma-switch__thumb" />
+                              </button>
+                              <button
+                                type="button"
+                                className={['ma-executors__icon-btn', isEditing ? 'ma-executors__icon-btn--active' : ''].filter(Boolean).join(' ')}
+                                aria-label={`编辑 ${row.tierName}`}
+                                title="编辑模型参数"
+                                onClick={() => (isEditing ? setDraft(null) : openEdit(tpl.name, row))}
+                              >
+                                <Design size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          {isEditing && draft && renderDraftForm(draft)}
+                        </Fragment>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {CLI_ACCOUNT_SWITCHABLE_TOOLS.has(tpl.name) && (
+                  <CLIAccountsPanel tool={tpl.name} />
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {activeTab === 'session' && (
+        <div className="ma-executors__session">
+          {sessionError !== '' && (
+            <p className="ma-executors__error" role="alert">{sessionError}</p>
+          )}
+          <div className="ma-executors__flow" ref={flowRef}>
+            {hasSessionMessages ? (
+              <ChatFlow flow={flow} onQuickPrompt={(prompt) => void send(prompt)} />
+            ) : (
+              <div className="ma-executors__session-empty">
+                <div className="ma-executors__session-icon" aria-hidden="true">
+                  <Cpu size={20} />
+                </div>
+                <strong>下发器管理会话</strong>
+                <p>用自然语言接入新的外部 CLI 下发器、核查缺分档位或更新榜单评分。</p>
+                <div className="ma-executors__prompts">
+                  {QUICK_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      className="ma-executors__prompt"
+                      disabled={sending || running}
+                      onClick={() => void send(prompt)}
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="ma-executors__composer">
             <textarea
-              style={styles.input}
+              className="ma-executors__input"
               aria-label="管理指令输入框"
               placeholder="用自然语言描述接入或改分需求，Enter 发送，Shift+Enter 换行"
               rows={3}
@@ -619,7 +889,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                 }
               }}
             />
-            <div style={styles.actions}>
+            <div className="ma-executors__actions">
               <Button
                 variant="primary"
                 size="sm"
@@ -631,6 +901,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
               </Button>
               <Button
                 size="sm"
+                variant="secondary"
                 icon={<Square size={12} />}
                 disabled={!running}
                 onClick={() => void cancel()}
@@ -640,7 +911,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
             </div>
           </div>
         </div>
-      </Panel>
+      )}
     </div>
   );
 }

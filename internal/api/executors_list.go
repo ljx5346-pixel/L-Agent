@@ -10,7 +10,41 @@ import (
 )
 
 // ExecutorsList 列出已接入下发器的模型、评分与就绪状态；只读，不接受任何写操作。
-var ExecutorsList = Method[Empty, ExecutorsListResult]{"executors.list"}
+var (
+	ExecutorsList             = Method[Empty, ExecutorsListResult]{"executors.list"}
+	ExecutorsTierSetReadiness = Method[ExecutorsTierSetReadinessParams, ExecutorTierItem]{"executors.tier.set_readiness"}
+	ExecutorsTierSave         = Method[ExecutorsTierSaveParams, ExecutorTierItem]{"executors.tier.save"}
+	ExecutorsTierDelete       = Method[ExecutorsTierDeleteParams, Empty]{"executors.tier.delete"}
+)
+
+// ExecutorsTierSetReadinessParams 切换单个下发器档位的就绪状态（ready / disabled / stopped）。
+type ExecutorsTierSetReadinessParams struct {
+	TemplateName string `json:"templateName"`
+	TierName     string `json:"tierName"`
+	Readiness    string `json:"readiness"`
+}
+
+// ExecutorsTierSaveParams 新增或更新一个下发器档位的配置、评分与就绪状态。
+type ExecutorsTierSaveParams struct {
+	TemplateName      string   `json:"templateName"`
+	TierName          string   `json:"tierName"`
+	Coord             string   `json:"coord"`
+	Price             int      `json:"price"`
+	TokenQuota        int      `json:"tokenQuota"`
+	IntelligenceIndex float64  `json:"intelligenceIndex"`
+	SWEAtlasQnA       *float64 `json:"sweAtlasQna"`
+	TerminalBench     *float64 `json:"terminalBench"`
+	FrontierCode      *float64 `json:"frontierCode"`
+	ScoreSource       string   `json:"scoreSource"`
+	ScoreSourceNote   string   `json:"scoreSourceNote,omitempty"`
+	Readiness         string   `json:"readiness"`
+}
+
+// ExecutorsTierDeleteParams 删除指定模板下的单个档位评分行。
+type ExecutorsTierDeleteParams struct {
+	TemplateName string `json:"templateName"`
+	TierName     string `json:"tierName"`
+}
 
 // ExecutorsListResult 是 executors.list 的返回结果，按宿主类别、模板名、档位名三层聚合。
 type ExecutorsListResult struct {
@@ -154,4 +188,86 @@ func BuildExecutorsList(templates []store.ExecutorTemplate, scores []store.Execu
 		return strings.Compare(a.HostKind, b.HostKind)
 	})
 	return ExecutorsListResult{Hosts: groups}
+}
+
+func scoreToTierItem(score store.ExecutorScore) ExecutorTierItem {
+	return ExecutorTierItem{
+		TierName:          score.TierName,
+		Coord:             score.Coord,
+		Price:             score.Price,
+		TokenQuota:        score.TokenQuota,
+		IntelligenceIndex: score.IntelligenceIndex,
+		SWEAtlasQnA:       score.SWEAtlasQnA,
+		TerminalBench:     score.TerminalBench,
+		FrontierCode:      score.FrontierCode,
+		ScoreSource:       score.ScoreSource,
+		ScoreSourceNote:   score.ScoreSourceNote,
+		Readiness:         score.Readiness,
+		UpdatedAt:         score.UpdatedAt,
+	}
+}
+
+// SetExecutorTierReadiness 仅更新指定档位的就绪状态（ready / disabled / stopped），保留其余评分与坐标字段。
+func SetExecutorTierReadiness(ctx context.Context, repo store.ExecutorRepo, p ExecutorsTierSetReadinessParams) (ExecutorTierItem, error) {
+	tplName := strings.TrimSpace(p.TemplateName)
+	tierName := strings.TrimSpace(p.TierName)
+	readiness := strings.TrimSpace(p.Readiness)
+	if tplName == "" || tierName == "" {
+		return ExecutorTierItem{}, fmt.Errorf("%w: templateName 与 tierName 不能为空", store.ErrInvalidConfig)
+	}
+	cur, err := repo.GetScore(ctx, tplName, tierName)
+	if err != nil {
+		return ExecutorTierItem{}, err
+	}
+	cur.Readiness = readiness
+	saved, err := repo.SaveScore(ctx, cur)
+	if err != nil {
+		return ExecutorTierItem{}, err
+	}
+	return scoreToTierItem(saved), nil
+}
+
+// SaveExecutorTier 新增或更新指定模板下的档位配置与评分。
+func SaveExecutorTier(ctx context.Context, repo store.ExecutorRepo, p ExecutorsTierSaveParams) (ExecutorTierItem, error) {
+	tplName := strings.TrimSpace(p.TemplateName)
+	tierName := strings.TrimSpace(p.TierName)
+	if tplName == "" || tierName == "" {
+		return ExecutorTierItem{}, fmt.Errorf("%w: templateName 与 tierName 不能为空", store.ErrInvalidConfig)
+	}
+	source := strings.TrimSpace(p.ScoreSource)
+	if source == "" {
+		source = store.ScoreSourceUserGiven
+	}
+	readiness := strings.TrimSpace(p.Readiness)
+	if readiness == "" {
+		readiness = store.ScoreReadinessReady
+	}
+	saved, err := repo.SaveScore(ctx, store.ExecutorScore{
+		TemplateName:      tplName,
+		TierName:          tierName,
+		Coord:             strings.TrimSpace(p.Coord),
+		Price:             p.Price,
+		TokenQuota:        p.TokenQuota,
+		IntelligenceIndex: p.IntelligenceIndex,
+		SWEAtlasQnA:       p.SWEAtlasQnA,
+		TerminalBench:     p.TerminalBench,
+		FrontierCode:      p.FrontierCode,
+		ScoreSource:       source,
+		ScoreSourceNote:   strings.TrimSpace(p.ScoreSourceNote),
+		Readiness:         readiness,
+	})
+	if err != nil {
+		return ExecutorTierItem{}, err
+	}
+	return scoreToTierItem(saved), nil
+}
+
+// DeleteExecutorTier 删除指定模板下的单个档位。
+func DeleteExecutorTier(ctx context.Context, repo store.ExecutorRepo, p ExecutorsTierDeleteParams) error {
+	tplName := strings.TrimSpace(p.TemplateName)
+	tierName := strings.TrimSpace(p.TierName)
+	if tplName == "" || tierName == "" {
+		return fmt.Errorf("%w: templateName 与 tierName 不能为空", store.ErrInvalidConfig)
+	}
+	return repo.DeleteScore(ctx, tplName, tierName)
 }

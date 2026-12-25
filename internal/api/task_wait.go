@@ -64,6 +64,9 @@ type TaskHealth struct {
 	LastLogSnippet string `json:"lastLogSnippet,omitempty"`
 	// Detail 是人类可读的诊断说明。
 	Detail string `json:"detail,omitempty"`
+	// Question 在 Phase 为 waiting_question 时携带挂起提问的原文、选项与 requestId，
+	// 供主 Agent 直接判断并调用 task.answer 回答，无需打开桌面端提问卡片。
+	Question *QuestionRequest `json:"question,omitempty"`
 }
 
 // TaskWaitResult 是 task.wait 的返回结果，明确区分已完成和未完成集合。

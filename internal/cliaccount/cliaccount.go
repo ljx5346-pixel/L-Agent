@@ -1,0 +1,76 @@
+// Package cliaccount 负责 claude、codex 两个 CLI 工具登录凭证文件的整体快照与覆盖，
+// 供账号切换功能使用。两者的登录态都落在普通文件里（不是系统密钥环），可以安全地整体
+// 备份/覆盖；agy 的登录态走系统密钥环，不在本包范围内。
+package cliaccount
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// 工具标识，取值须与 store.CLIAccountTool* 一致。
+const (
+	Claude = "claude"
+	Codex  = "codex"
+)
+
+// ErrUnsupportedTool 表示工具标识不在本包支持范围内。
+var ErrUnsupportedTool = errors.New("cliaccount: 不支持的工具标识")
+
+// CredentialPath 返回该工具登录凭证在本机的落盘路径。
+// claude 把配置与登录态合并存在 <home>/.claude.json 一个文件里；
+// codex 只把鉴权信息存在 <home>/.codex/auth.json，其余配置不受影响。
+func CredentialPath(tool string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cliaccount: 读取用户目录失败: %w", err)
+	}
+	switch tool {
+	case Claude:
+		return filepath.Join(home, ".claude.json"), nil
+	case Codex:
+		return filepath.Join(home, ".codex", "auth.json"), nil
+	default:
+		return "", fmt.Errorf("%w: %s", ErrUnsupportedTool, tool)
+	}
+}
+
+// Backup 读取该工具当前生效的凭证文件原始内容；文件不存在时返回 (nil, nil)，
+// 表示当前本机未登录该工具，调用方据此判断不可保存为账号快照。
+func Backup(tool string) ([]byte, error) {
+	path, err := CredentialPath(tool)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cliaccount: 读取 %s 凭证文件失败: %w", tool, err)
+	}
+	return data, nil
+}
+
+// Restore 把 data 整体写回该工具的凭证文件：先写临时文件再原子改名，
+// 避免进程中途被打断时留下半截覆盖的凭证文件。
+func Restore(tool string, data []byte) error {
+	path, err := CredentialPath(tool)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("cliaccount: 创建 %s 凭证目录失败: %w", tool, err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("cliaccount: 写入 %s 临时凭证文件失败: %w", tool, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("cliaccount: 覆盖 %s 凭证文件失败: %w", tool, err)
+	}
+	return nil
+}

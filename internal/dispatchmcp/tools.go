@@ -86,6 +86,12 @@ type taskMessageInput struct {
 	Content string `json:"content" jsonschema:"补充给执行会话的纯文本指令"`
 }
 
+type taskAnswerInput struct {
+	RunID     string `json:"runId" jsonschema:"运行中 self 任务的 runId"`
+	RequestID string `json:"requestId" jsonschema:"待回答的提问请求标识，取自 task_wait/task_get 返回的 pending[].health.question.requestId"`
+	Answer    string `json:"answer" jsonschema:"回填给 ask_user 的回答正文；提问带 options 时建议原样填入其中一项"`
+}
+
 type logWatchInput struct {
 	Path     string `json:"path,omitempty" jsonschema:"待独立观察的日志文件路径（相对当前工作区或绝对路径），与 streamId 至少提供一个"`
 	StreamID string `json:"streamId,omitempty" jsonschema:"已有独立观察流 streamId，用于续读增量日志行，与 path 至少提供一个"`
@@ -262,6 +268,29 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 			WorkspacePath: workspace,
 			RunID:         runID,
 			Content:       in.Content,
+		})
+	})
+
+	addValidatedTool(s, &mcp.Tool{
+		Name:        "task_answer",
+		Description: "按 requestId 直接回答当前绑定工作区内运行中 self 任务挂起的 ask_user 提问；与 task_message 不同，task_message 只投递到下一轮 Turn 的输入队列，无法唤醒正阻塞在提问卡片上的任务，task_answer 才是 ask_user 真正等待的应答通道。requestId 从 task_wait/task_get 返回的 pending[].health.question 中获取。",
+	}, func(ctx context.Context, in taskAnswerInput) (any, error) {
+		runID := strings.TrimSpace(in.RunID)
+		if runID == "" {
+			return nil, rpc.InvalidParams("runId 不能为空")
+		}
+		requestID := strings.TrimSpace(in.RequestID)
+		if requestID == "" {
+			return nil, rpc.InvalidParams("requestId 不能为空")
+		}
+		if strings.TrimSpace(in.Answer) == "" {
+			return nil, rpc.InvalidParams("answer 不能为空")
+		}
+		return rpc.Call(ctx, c, api.TaskAnswer, api.TaskAnswerParams{
+			WorkspacePath: workspace,
+			RunID:         runID,
+			RequestID:     requestID,
+			Answer:        in.Answer,
 		})
 	})
 

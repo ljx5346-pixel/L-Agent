@@ -58,6 +58,8 @@ type deps struct {
 	schedule store.ScheduleRepo
 	// executors 是下发器模板与评分仓库，是执行器配置的唯一真相源。
 	executors store.ExecutorRepo
+	// cliAccounts 是 claude/codex 登录账号快照仓库，供账号切换服务使用。
+	cliAccounts store.CLIAccountRepo
 	startedAt time.Time
 	// shutdown 触发服务关闭，可重复调用，立即返回。
 	shutdown func()
@@ -137,6 +139,7 @@ func (d *Daemon) Run() int {
 		ledger:     db.Ledger(),
 		schedule:   db.Schedule(),
 		executors:  store.NewExecutorRepo(db),
+		cliAccounts: store.NewCLIAccountRepo(db),
 		startedAt:  time.Now(),
 		shutdown:   func() { go d.RequestShutdown() },
 	}
@@ -161,6 +164,8 @@ func (d *Daemon) Run() int {
 	sessions.SetDispatch(newDispatchBackend(dispatches))
 	terminals := newTerminalService(dp)
 	windowRegistry := newWindowService(dp)
+	// 账号切换服务复用终端服务做占用检查，须在其之后构造。
+	cliAccounts := newCLIAccountService(dp, terminals)
 	services := []Service{
 		newSystemService(dp),
 		newWorkspaceService(dp),
@@ -175,6 +180,8 @@ func (d *Daemon) Run() int {
 		sessions,
 		// 下发器管理服务复用会话服务的模型路由器，故排在 sessions 之后。
 		newExecutorService(dp, sessions),
+		// 账号切换服务依赖下发运行记录与终端服务，排在它们注册之后即可。
+		cliAccounts,
 		// 定时任务服务依赖会话服务执行投递与恢复，停止时须先停定时任务再停会话。
 		schedules,
 		// 微信渠道服务依赖会话服务与状态服务，停止时须先停微信轮询再停会话。

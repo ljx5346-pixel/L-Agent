@@ -17,6 +17,7 @@ const (
 	DispatchActionList    = "list"
 	DispatchActionWait    = "wait"
 	DispatchActionCancel  = "cancel"
+	DispatchActionAnswer  = "answer"
 )
 
 // DispatchSubmitRequest 是 dispatch 工具 submit 动作的入参；
@@ -76,6 +77,28 @@ type DispatchStatus struct {
 	Final bool
 	// ResultJSON 是结果文件原文，未产出结果时为空。
 	ResultJSON string
+	// Health 是 wait/status 内置活性探测给出的诊断信息，与 task_wait/task_get 的
+	// TaskHealth 对齐；未探测或任务非活跃时为 nil。
+	Health *DispatchHealth
+}
+
+// DispatchQuestion 描述一条挂起中的 ask_user 提问。
+type DispatchQuestion struct {
+	RequestID string
+	Question  string
+	Options   []string
+}
+
+// DispatchHealth 是一条活动任务的实时活性诊断，字段与 api.TaskHealth 对齐。
+type DispatchHealth struct {
+	State          string
+	Phase          string
+	IdleSec        int
+	LastLogSnippet string
+	Detail         string
+	// Question 在 Phase 为 waiting_question 时携带挂起提问原文、选项与 requestId，
+	// 可直接用 dispatch(action="answer") 或 task_answer 回答，无需打开桌面端提问卡片。
+	Question *DispatchQuestion
 }
 
 // DispatchExecutorInfo 描述一个可下发的执行器目录条目。
@@ -180,6 +203,9 @@ type DispatchBackend interface {
 	QueryDispatch(ctx context.Context, runID string, wait bool) (DispatchStatus, error)
 	// CancelDispatch 取消绑定范围内的一条活动下发并返回其当前摘要。
 	CancelDispatch(ctx context.Context, runID string) (DispatchStatus, error)
+	// AnswerDispatch 按 requestId 直接回答一条运行中 self 任务挂起的 ask_user 提问；
+	// 与 task_message 不同，这是 ask_user 真正等待的应答通道，能唤醒 waiting_question 状态的任务。
+	AnswerDispatch(ctx context.Context, runID, requestID, answer string) (DispatchStatus, error)
 }
 
 // dispatchTool 是统一任务下发的原生工具，仅对交互主会话开放，执行器和子会话不得递归分发。
@@ -191,7 +217,8 @@ func (t *dispatchTool) Description() string {
 	return "向统一执行器框架下发与回收任务（自动绑定当前工作区与发起会话）：" +
 		"catalog 查看可用执行器与模型目录；submit 提交普通或切片任务（默认 text 结果模式，支持 dev-pro / json_schema 与 request_id 幂等键）；" +
 		"get 按 run_id 查询详情；list 列出本会话任务；wait 按 all 或 any 挂起等待单条或多条任务（支持限时，不轮询模型、不占执行名额）；" +
-		"status 兼容单条查询/等待；cancel 取消活动任务。"
+		"status 兼容单条查询/等待；cancel 取消活动任务；answer 按 request_id 直接回答运行中 self 任务挂起的 ask_user 提问" +
+		"（request_id 从 get/status/wait 返回摘要的 health.question 中获取，与 task_message 不同，它才是 ask_user 真正等待的应答通道）。"
 }
 
 func (t *dispatchTool) Parameters() json.RawMessage {
@@ -200,7 +227,7 @@ func (t *dispatchTool) Parameters() json.RawMessage {
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["catalog", "submit", "get", "status", "list", "wait", "cancel"],
+      "enum": ["catalog", "submit", "get", "status", "list", "wait", "cancel", "answer"],
       "description": "要执行的动作"
     },
     "executor": { "type": "string", "description": "submit：执行器名，取 self、claude、agy、agy-wsl、codex、kimi 或自定义模板名，省略按 self 处理" },
@@ -215,13 +242,14 @@ func (t *dispatchTool) Parameters() json.RawMessage {
     "title": { "type": "string", "description": "submit：任务标题，省略按切片描述或提示词首行生成" },
     "list": { "type": "string", "description": "submit：可选切片清单编号（如 T013），须与 slice 同时提供或同时省略" },
     "slice": { "type": "string", "description": "submit：可选切片编号（如 S05），须与 list 同时提供或同时省略" },
-    "request_id": { "type": "string", "description": "submit 的幂等键，或 list 的请求键过滤条件" },
+    "request_id": { "type": "string", "description": "submit 的幂等键、list 的请求键过滤条件，或 answer 待回答的提问 requestId（取自 health.question.requestId）" },
     "result_mode": { "type": "string", "enum": ["text", "dev-pro", "json_schema"], "description": "submit：结果模式，默认 text；dev-pro 要求六字段 JSON，json_schema 配合 result_schema 使用" },
     "result_schema": { "type": "object", "description": "submit：result_mode 为 json_schema 时的自定义 JSON Schema" },
     "metadata": { "type": "object", "description": "submit：可选业务元数据对象" },
     "timeout": { "type": "integer", "description": "submit 为空闲超时秒数；wait/status 为等待限时秒数（0 表示不设额外等待限时）" },
     "scratchpad": { "type": "string", "description": "submit：日志与结果落盘目录，省略按工作区与运行标识自动隔离" },
     "run_id": { "type": "string", "description": "get、status、wait、cancel 指定的单条任务运行标识" },
+    "answer": { "type": "string", "description": "answer：回填给 ask_user 的回答正文；提问带 options 时建议原样填入其中一项" },
     "run_ids": { "type": "array", "items": { "type": "string" }, "description": "wait 指定的批量任务运行标识集合" },
     "mode": { "type": "string", "enum": ["all", "any"], "description": "wait 等待模式：all 等待全部完成（默认），any 等待任意一条完成后即返回已完成和未完成集合" },
     "wait": { "type": "boolean", "description": "status 兼容参数：为 true 时阻塞等待单条任务进入终态" },
@@ -263,6 +291,7 @@ type dispatchArgs struct {
 	Status        string          `json:"status"`
 	Offset        int             `json:"offset"`
 	Limit         int             `json:"limit"`
+	Answer        string          `json:"answer"`
 }
 
 func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -296,8 +325,10 @@ func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 		return runDispatchWait(callCtx, backend, args)
 	case DispatchActionCancel:
 		return runDispatchCancel(callCtx, backend, args)
+	case DispatchActionAnswer:
+		return runDispatchAnswer(callCtx, backend, args)
 	default:
-		return "", fmt.Errorf("action 只接受 catalog、submit、get、status、list、wait 或 cancel，实际为 %q", args.Action)
+		return "", fmt.Errorf("action 只接受 catalog、submit、get、status、list、wait、cancel 或 answer，实际为 %q", args.Action)
 	}
 }
 
@@ -453,6 +484,24 @@ func runDispatchCancel(ctx context.Context, backend DispatchBackend, args dispat
 	return formatDispatchStatus("已请求取消下发", st), nil
 }
 
+// runDispatchAnswer 按 request_id 直接回答一条运行中 self 任务挂起的 ask_user 提问。
+func runDispatchAnswer(ctx context.Context, backend DispatchBackend, args dispatchArgs) (string, error) {
+	if err := requireText("run_id", args.RunID); err != nil {
+		return "", err
+	}
+	if err := requireText("request_id", args.RequestID); err != nil {
+		return "", err
+	}
+	if err := requireText("answer", args.Answer); err != nil {
+		return "", err
+	}
+	st, err := backend.AnswerDispatch(ctx, strings.TrimSpace(args.RunID), strings.TrimSpace(args.RequestID), args.Answer)
+	if err != nil {
+		return "", fmt.Errorf("回答提问失败: %w", err)
+	}
+	return formatDispatchStatus("提问已回答", st), nil
+}
+
 // formatDispatchCatalog 格式化执行器、档位与模型目录。
 func formatDispatchCatalog(cat DispatchCatalog) string {
 	var b strings.Builder
@@ -556,6 +605,7 @@ func formatDispatchWait(res DispatchWaitResult) string {
 			if st.SessionID != "" {
 				fmt.Fprintf(&b, " 会话=%s", st.SessionID)
 			}
+			b.WriteString(formatDispatchHealth(st.Health))
 		}
 	}
 	return b.String()
@@ -603,6 +653,31 @@ func formatDispatchStatus(head string, st DispatchStatus) string {
 	}
 	if st.ResultJSON != "" {
 		fmt.Fprintf(&b, "\n结果原文：\n%s", st.ResultJSON)
+	}
+	b.WriteString(formatDispatchHealth(st.Health))
+	return b.String()
+}
+
+// formatDispatchHealth 把活性探测诊断（含挂起提问原文）追加到任务摘要文本里，
+// 空探测或任务非活跃时返回空串。
+func formatDispatchHealth(h *DispatchHealth) string {
+	if h == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n活性诊断：state=%s", h.State)
+	if h.Phase != "" {
+		fmt.Fprintf(&b, " phase=%s", h.Phase)
+	}
+	if h.Detail != "" {
+		fmt.Fprintf(&b, "\n%s", h.Detail)
+	}
+	if h.Question != nil {
+		fmt.Fprintf(&b, "\n挂起提问（request_id=%s）：%s", h.Question.RequestID, h.Question.Question)
+		if len(h.Question.Options) > 0 {
+			fmt.Fprintf(&b, "\n候选答案：%s", strings.Join(h.Question.Options, " / "))
+		}
+		b.WriteString("\n可调用 dispatch(action=\"answer\", run_id=..., request_id=..., answer=...) 或 task_answer 直接回答。")
 	}
 	return b.String()
 }
