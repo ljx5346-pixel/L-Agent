@@ -314,6 +314,81 @@ function PopoutTitleBar({ popoutMaximized, onControl, dragStartRef }: PopoutTitl
   );
 }
 
+/** 独立窗口里空操作联动占位：跨面板联动（打开其他会话、关联设计稿等）在独立窗口里不可用，安静忽略。 */
+function noop(): void {
+  /* 独立窗口没有主窗口那棵状态树，这类跨面板联动在这里无意义，安静忽略。 */
+}
+
+/**
+ * 独立窗口里非设计稿窗格的内容分发：按 host.kind 渲染对应的主视图组件，
+ * 复用与主窗口相同的 View 组件，只是去掉了需要主窗口状态树才能工作的跨面板联动
+ * （例如会话面板在独立窗口里不支持设计稿引用、不支持跳转到其他会话/定时任务页）。
+ * ready 为假时 View 仍然挂载（这些视图不依赖 popout.ready，各自向后端建立数据连接）。
+ */
+function renderNonDesignPopoutContent(host: PopoutHostInfo, _ready: boolean): ReactNode {
+  const props = host.paneProps;
+  switch (host.kind) {
+    case 'session':
+      return (
+        <SessionView
+          workspacePath={host.workspacePath}
+          registerHandle={noop}
+          overlayOpen={false}
+          reloadToken={0}
+          initialSessionId={props.sessionId || undefined}
+          onOpenProviders={noop}
+          onDraftChange={noop}
+          onOpenSession={noop}
+          onSessionChange={noop}
+          onNotify={noop}
+          onStatusChange={noop}
+          designReferences={[]}
+          onDesignReferencesChange={noop}
+          associatedDesigns={[]}
+          onReopenDesign={noop}
+        />
+      );
+    case 'terminal':
+      return (
+        <TerminalView
+          paneFocused
+          activeId={props.termId ?? ''}
+          onCreated={noop}
+          workspacePath={host.workspacePath}
+          registerHandle={noop}
+          reloadToken={0}
+          onNotify={noop}
+        />
+      );
+    case 'logs':
+      return (
+        <LogWatchView
+          workspacePath={host.workspacePath}
+          registerHandle={noop}
+          reloadToken={0}
+          onNotify={noop}
+          onBindStream={noop}
+          {...(props.logRunId ? { initialRunId: props.logRunId } : {})}
+        />
+      );
+    case 'slices':
+      return <SlicesView workspacePath={host.workspacePath} registerHandle={noop} reloadToken={0} onNotify={noop} onOpenLog={noop} />;
+    case 'automation':
+      return <ScheduleView onNewTask={noop} onOpenSession={noop} onDeleteReported={noop} />;
+    case 'weixin':
+      return <WeixinView />;
+    case 'gallery':
+      return <GalleryView skin={SKIN_NIGHT} onToggleSkin={noop} />;
+    default:
+      return (
+        <div className="ma-popout-error" role="alert">
+          <span className="ma-popout-error__title">无法在独立窗口中打开</span>
+          <span>当前窗口类型暂不支持独立窗口，请关闭后重试。</span>
+        </div>
+      );
+  }
+}
+
 function PopoutHostView({ host }: { host: PopoutHostInfo }) {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
@@ -458,13 +533,27 @@ function PopoutHostView({ host }: { host: PopoutHostInfo }) {
     />
   );
 
-  if (host.kind !== 'design' || host.designId === '') {
+  if (host.kind !== 'design') {
+    return (
+      <div className="ma-popout-root" data-popout-id={host.popoutId} data-ready={ready ? 'true' : 'false'}>
+        {titleBar}
+        <div className="ma-popout-body">{renderNonDesignPopoutContent(host, ready)}</div>
+        {error !== '' && (
+          <div className="ma-popout-error" role="alert">
+            <span className="ma-popout-error__title">独立窗口操作失败</span>
+            <span>{error}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+  if (host.designId === '') {
     return (
       <div className="ma-popout-root">
         {titleBar}
         <div className="ma-popout-error" role="alert">
           <span className="ma-popout-error__title">无法在独立窗口中打开</span>
-          <span>当前窗口类型暂不支持独立窗口，请关闭后重试。</span>
+          <span>未携带稿件标识，请关闭后重试。</span>
         </div>
       </div>
     );
@@ -2125,6 +2214,26 @@ export function App() {
    * 把窗格移至独立窗口（副屏）：先在布局里记下来源位置与活动稿标识，窗格本体留在原处，
    * 子窗内容就绪后才真正转移；宿主不可用或创建失败时撤销记录，保留原窗格可继续操作。
    */
+  /** 按窗格类型取出独立窗口里渲染对应内容所需的标识符；design 不走这条路径，有自己的 designId/revision 字段。 */
+  const buildPanePropsForPopout = useCallback((pane: PaneWindow): Record<string, string> => {
+    switch (pane.kind) {
+      case 'session': {
+        const sessionId = stringProp(pane.props?.sessionId);
+        return sessionId ? { sessionId } : {};
+      }
+      case 'terminal': {
+        const termId = stringProp(pane.props?.termId);
+        return termId ? { termId } : {};
+      }
+      case 'logs': {
+        const logRunId = stringProp(pane.props?.logRunId);
+        return logRunId ? { logRunId } : {};
+      }
+      default:
+        return {};
+    }
+  }, []);
+
   const moveToPopout = useCallback(
     (paneId: string) => {
       const workspace = pathRef.current;
@@ -2132,26 +2241,31 @@ export function App() {
       if (workspace === '' || !loc) {
         return;
       }
-      if (loc.pane.kind !== 'design') {
-        notify('warn', '暂不支持独立窗口', '首批仅设计稿窗格可移至独立窗口');
+      const supportedKinds = ['design', 'session', 'terminal', 'logs', 'slices', 'automation', 'weixin', 'gallery'];
+      if (!supportedKinds.includes(loc.pane.kind)) {
+        notify('warn', '暂不支持独立窗口', '当前窗格类型暂不能移至独立窗口');
         return;
       }
-      const designId = stringProp(loc.pane.props?.designId) ?? '';
-      if (designId === '') {
+      const designId = loc.pane.kind === 'design' ? stringProp(loc.pane.props?.designId) ?? '' : '';
+      if (loc.pane.kind === 'design' && designId === '') {
         notify('warn', '无法移至独立窗口', '该窗格尚未绑定设计稿');
         return;
       }
+      const paneProps = buildPanePropsForPopout(loc.pane);
       // 同稿同修订已有独立窗口时只聚焦副屏窗口，不增窗也不重复认领。
-      const existing = findPopoutByDesign(layoutRef.current, designId, numberPropOf(loc.pane.props?.designRevision));
+      const existing = loc.pane.kind === 'design'
+        ? findPopoutByDesign(layoutRef.current, designId, numberPropOf(loc.pane.props?.designRevision))
+        : findPopoutByPaneId(layoutRef.current, paneId);
       if (existing) {
         void popoutOpen({
           workspacePath: workspace,
           paneId: existing.paneId,
           popoutId: existing.popoutId,
-          kind: 'design',
+          kind: loc.pane.kind,
           designId,
           revision: numberPropOf(existing.pane.props?.designRevision),
           title: existing.title,
+          paneProps,
         }).catch((err: unknown) => {
           notify('err', '聚焦独立窗口失败', errorText(err));
         });
@@ -2166,10 +2280,11 @@ export function App() {
         workspacePath: workspace,
         paneId,
         popoutId: paneId,
-        kind: 'design',
+        kind: loc.pane.kind,
         designId,
         revision,
         title: loc.pane.title,
+        paneProps,
       }).then((res) => {
         if (popoutTasksRef.current.get(paneId) !== task || pathRef.current !== workspace) {
           return;
@@ -2199,7 +2314,7 @@ export function App() {
         notify('err', '移至独立窗口失败', `${errorText(err)}（原窗格保持不变）`);
       });
     },
-    [notify],
+    [notify, buildPanePropsForPopout],
   );
 
   /**

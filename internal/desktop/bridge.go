@@ -108,6 +108,8 @@ type bootstrapResponse struct {
 	Kind           string `json:"kind,omitempty"`
 	DesignID       string `json:"designId,omitempty"`
 	DesignRevision int    `json:"designRevision,omitempty"`
+	// PaneProps 透传独立窗口创建时携带的其余窗格类型专属标识符（sessionId、termId 等）。
+	PaneProps map[string]string `json:"paneProps,omitempty"`
 }
 
 type rpcHTTPRequest struct {
@@ -420,6 +422,7 @@ func (b *bridge) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			resp.Kind = info.Kind
 			resp.DesignID = info.DesignID
 			resp.DesignRevision = info.DesignRevision
+			resp.PaneProps = info.PaneProps
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")

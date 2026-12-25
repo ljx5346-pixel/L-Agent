@@ -84,6 +84,10 @@ type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
 const RESIZE_EDGES: readonly ResizeEdge[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 
+/** 支持移至独立窗口（副屏）的窗格类型；与后端 popout_windows.go 的 kind 校验、App.tsx 的 moveToPopout 保持一致。 */
+const POPOUT_SUPPORTED_KINDS_LIST: readonly PaneWindow['kind'][] = ['design', 'session', 'terminal', 'logs', 'slices', 'automation', 'weixin', 'gallery'];
+const POPOUT_SUPPORTED_KINDS: ReadonlySet<PaneWindow['kind']> = new Set(POPOUT_SUPPORTED_KINDS_LIST);
+
 const AREA_LABELS: Record<DockArea, string> = {
   center: '中央停靠区',
   right: '右停靠区',
@@ -647,7 +651,7 @@ export function DockWorkspace({
    */
   const renderPopoutButtons = (pane: PaneWindow, showRedock: boolean, hideMoveToPopout = false) => {
     const paneId = pane.id;
-    const popoutSupported = pane.kind === 'design' && !hideMoveToPopout;
+    const popoutSupported = POPOUT_SUPPORTED_KINDS.has(pane.kind) && !hideMoveToPopout;
     return (
     <PanePopoutButtons
       popoutAvailable={popoutSupported && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(paneId)}
@@ -794,7 +798,7 @@ export function DockWorkspace({
               {renderPopoutButtons(activeTab, true, true)}
               {(() => {
                 const useNativePopout =
-                  activeTab.kind === 'design' && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(activeTab.id);
+                  POPOUT_SUPPORTED_KINDS.has(activeTab.kind) && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(activeTab.id);
                 return (
                 <button
                   type="button"
@@ -997,7 +1001,7 @@ export function DockWorkspace({
           const isFocused = layout.focusedPaneId === pane.id;
           // 浮动窗口最大化只能铺满主窗口，去不了其他显示器；支持弹出时改为直接移至独立窗口，
           // 由用户在独立窗口里自由拖拽并原生最大化，从根本上绕开母窗体边界限制。
-          const canPopoutMaximize = pane.kind === 'design' && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(pane.id);
+          const canPopoutMaximize = POPOUT_SUPPORTED_KINDS.has(pane.kind) && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(pane.id);
           return (
             <ToolbarScope key={pane.id}>
               <section

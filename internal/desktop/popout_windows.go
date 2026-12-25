@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -83,6 +84,10 @@ type PopoutOpenRequest struct {
 	Kind          string             `json:"kind"`
 	DesignID      string             `json:"designId"`
 	Revision      int                `json:"revision"`
+	// PaneProps 透传窗格类型各自需要的标识符（如 sessionId、termId、logRunId），
+	// 独立窗口加载时原样带在 URL 上，由前端按 kind 解析使用。键值均为安全字符集的短字符串，
+	// 不信任也不解释其内容，只做转发；避免再为每种新窗格类型单独加专属字段。
+	PaneProps map[string]string `json:"paneProps,omitempty"`
 	Title         string             `json:"title"`
 	URL           string             `json:"url"`
 	Bounds        *PopoutBoundsInput `json:"bounds,omitempty"`
@@ -114,6 +119,8 @@ type PopoutWindowInfo struct {
 	Kind           string            `json:"kind"`
 	PaneID         string            `json:"paneId"`
 	DesignID       string            `json:"designId,omitempty"`
+	// PaneProps 是创建该独立窗口时携带的窗格类型专属标识符，bootstrap 响应据此透传给前端。
+	PaneProps      map[string]string `json:"paneProps,omitempty"`
 	DesignRevision int               `json:"designRevision,omitempty"`
 	WorkspacePath  string            `json:"workspacePath"`
 	Title          string            `json:"title"`
@@ -434,6 +441,8 @@ type popoutWindow struct {
 	paneID         string
 	designID       string
 	designRevision int
+	// paneProps 保存创建时携带的窗格类型专属标识符，供 bootstrap 响应回传给独立窗口前端。
+	paneProps      map[string]string
 	workspacePath  string
 	title          string
 	targetURL      string
@@ -569,12 +578,24 @@ func (pm *popoutManager) open(ctx context.Context, workspace string, req PopoutO
 	if kind == "" {
 		kind = "design"
 	}
-	if kind != "design" {
+	switch kind {
+	case "design", "session", "slices", "logs", "terminal", "automation", "weixin", "gallery":
+		// 支持的独立窗口承载类型，与前端 PaneKind 对齐。
+	default:
 		return PopoutOpenResult{}, http.StatusBadRequest, errors.New("暂不支持该窗格类型的独立窗口")
 	}
 	designID := strings.TrimSpace(req.DesignID)
 	if designID != "" && !isSafePopoutToken(designID) {
 		return PopoutOpenResult{}, http.StatusBadRequest, errors.New("designId 非法")
+	}
+	paneProps := make(map[string]string, len(req.PaneProps))
+	for key, value := range req.PaneProps {
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" || value == "" || !isSafePopoutToken(key) || !isSafePopoutToken(value) {
+			continue
+		}
+		paneProps[key] = value
 	}
 	if req.Revision < 0 {
 		return PopoutOpenResult{}, http.StatusBadRequest, errors.New("revision 不能为负数")
@@ -610,6 +631,7 @@ func (pm *popoutManager) open(ctx context.Context, workspace string, req PopoutO
 			kind:     kind,
 			designID: designID,
 			revision: req.Revision,
+			paneProps: paneProps,
 		})
 		if urlErr != nil {
 			waitCh = make(chan popoutOpenOutcome, 1)
@@ -646,6 +668,7 @@ func (pm *popoutManager) open(ctx context.Context, workspace string, req PopoutO
 			kind:           kind,
 			paneID:         paneID,
 			designID:       designID,
+			paneProps:      paneProps,
 			designRevision: req.Revision,
 			workspacePath:  workspace,
 			title:          title,
@@ -1267,6 +1290,7 @@ func (p *popoutWindow) snapshot() PopoutWindowInfo {
 	navReady := p.navReady
 	appReady := p.appReady
 	title := p.title
+	paneProps := p.paneProps
 	hwnd := p.hwnd
 	p.mu.Unlock()
 
@@ -1292,6 +1316,7 @@ func (p *popoutWindow) snapshot() PopoutWindowInfo {
 		PaneID:         p.paneID,
 		DesignID:       p.designID,
 		DesignRevision: p.designRevision,
+		PaneProps:      paneProps,
 		WorkspacePath:  p.workspacePath,
 		Title:          title,
 		NavReady:       navReady,
@@ -2043,6 +2068,7 @@ type popoutURLParams struct {
 	kind     string
 	designID string
 	revision int
+	paneProps map[string]string
 }
 
 func buildPopoutTargetURL(bridgeURL, token, devURL string, p popoutURLParams) (string, error) {
@@ -2065,6 +2091,13 @@ func buildPopoutTargetURL(bridgeURL, token, devURL string, p popoutURLParams) (s
 	}
 	if p.revision > 0 {
 		q.Set("revision", strconv.Itoa(p.revision))
+	}
+	if len(p.paneProps) > 0 {
+		encoded, err := json.Marshal(p.paneProps)
+		if err != nil {
+			return "", fmt.Errorf("编码窗格参数失败: %w", err)
+		}
+		q.Set("paneProps", string(encoded))
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil

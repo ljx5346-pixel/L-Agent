@@ -93,6 +93,8 @@ export interface PopoutHostInfo {
   kind: string;
   designId: string;
   designRevision: number;
+  /** 其余窗格类型的专属标识符（sessionId、termId、logRunId 等），由后端 bootstrap 响应透传。 */
+  paneProps: Record<string, string>;
   workspacePath: string;
   origin: string;
 }
@@ -105,6 +107,7 @@ const popoutHost: PopoutHostInfo = {
   kind: '',
   designId: '',
   designRevision: 0,
+  paneProps: {},
   workspacePath: '',
   origin: '',
 };
@@ -121,6 +124,21 @@ export function popoutHostInfo(): Readonly<PopoutHostInfo> {
 /** 当前窗口是否为宿主管理的独立窗口。 */
 export function isPopoutWindow(): boolean {
   return popoutHost.isPopout;
+}
+
+/** 把 bootstrap 返回的 paneProps 字段安全地解析为字符串字典，非法或非字符串值一律丢弃。 */
+function parsePaneProps(raw: unknown): Record<string, string> {
+  const rec = asRecord(raw);
+  if (!rec) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rec)) {
+    if (typeof value === 'string' && value !== '') {
+      out[key] = value;
+    }
+  }
+  return out;
 }
 
 /**
@@ -146,6 +164,7 @@ export function configurePopoutHostFromBootstrap(info: unknown): PopoutHostInfo 
   popoutHost.paneId = readString(rec?.paneId)?.trim() ?? '';
   popoutHost.kind = readString(rec?.kind)?.trim() ?? '';
   popoutHost.designId = readString(rec?.designId)?.trim() ?? '';
+  popoutHost.paneProps = parsePaneProps(rec?.paneProps);
   const revision = readNumber(rec?.designRevision);
   popoutHost.designRevision = revision !== undefined && Number.isFinite(revision) && revision > 0
     ? Math.floor(revision)
@@ -388,6 +407,8 @@ export async function popoutOpen(params: {
   revision?: number;
   title?: string;
   bounds?: PopoutBoundsInput;
+  /** 其余窗格类型需要的标识符（sessionId、termId、logRunId 等），原样透传给独立窗口的启动地址。 */
+  paneProps?: Record<string, string>;
 }): Promise<PopoutOpenResult> {
   const raw = await callPopoutBridge<unknown>('/api/window/popout/open', {
     workspacePath: params.workspacePath,
@@ -398,6 +419,7 @@ export async function popoutOpen(params: {
     revision: params.revision ?? 0,
     title: params.title ?? '',
     ...(params.bounds ? { bounds: params.bounds } : {}),
+    ...(params.paneProps && Object.keys(params.paneProps).length > 0 ? { paneProps: params.paneProps } : {}),
   });
   const rec = asRecord(raw);
   return {
