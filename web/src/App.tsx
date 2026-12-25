@@ -3250,7 +3250,31 @@ export function App() {
         // 宿主管理的独立子窗：只承载目标内容，不进入主界面。
         const host = configurePopoutHostFromBootstrap(info);
         if (host.isPopout) {
+          // 独立窗口不走主窗口的 fetchSnapshot/subscribeEvents，这里单独补一次皮肤同步，
+          // 否则子窗会一直停在硬编码的默认主题，不跟随主窗口当前选择的皮肤。
+          try {
+            const cfg = await rpc(RPC_METHODS.ConfigGet);
+            if (cancelled) {
+              return;
+            }
+            const initialSkin = parseSkin(cfg);
+            if (initialSkin) {
+              applySkin(initialSkin);
+            }
+          } catch {
+            // 取不到皮肤配置时保留默认主题，不阻塞独立窗口显示。
+          }
           setPopoutHost(host);
+          // 主窗口切换皮肤后独立窗口也要跟着变；只关心配置变更事件，不复用主窗口的完整事件分发。
+          unsubscribe = subscribeEvents((event) => {
+            if (event.topic !== TOPIC_CONFIG_CHANGED) {
+              return;
+            }
+            const nextSkin = parseSkin(event.data);
+            if (nextSkin) {
+              applySkin(nextSkin);
+            }
+          });
           return;
         }
         if (info.gallery) {
