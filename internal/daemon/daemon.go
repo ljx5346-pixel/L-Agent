@@ -55,7 +55,9 @@ type deps struct {
 	// ledger 是 Token 用量账本仓库，供渠道中心服务写入与汇总。
 	ledger store.LedgerRepo
 	// schedule 是定时任务与投递历史仓库，供定时任务服务使用。
-	schedule  store.ScheduleRepo
+	schedule store.ScheduleRepo
+	// executors 是下发器模板与评分仓库，是执行器配置的唯一真相源。
+	executors store.ExecutorRepo
 	startedAt time.Time
 	// shutdown 触发服务关闭，可重复调用，立即返回。
 	shutdown func()
@@ -134,6 +136,7 @@ func (d *Daemon) Run() int {
 		providers:  db.Providers(),
 		ledger:     db.Ledger(),
 		schedule:   db.Schedule(),
+		executors:  store.NewExecutorRepo(db),
 		startedAt:  time.Now(),
 		shutdown:   func() { go d.RequestShutdown() },
 	}

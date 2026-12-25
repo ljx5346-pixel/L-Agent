@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,7 +22,10 @@ var (
 // ExtractExternalResult 按内置模板提取并校验结构化结果，保留给只按执行器名调用的一方；
 // 需要按配置模板提取时用 ExtractTemplateResult。
 func ExtractExternalResult(kind ExternalKind, resultPath, output string) (*Result, error) {
-	tpl, ok := DefaultRegistry().Lookup(string(kind))
+	tpl, ok, err := lookupTemplate(context.Background(), nil, string(kind))
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedKind, kind)
 	}

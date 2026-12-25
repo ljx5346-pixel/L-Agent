@@ -27,11 +27,10 @@ type Config struct {
 	Approval ApprovalConfig        `yaml:"approval"`
 	Context  ContextConfig         `yaml:"context"`
 	MCP      MCPConfig             `yaml:"mcp"`
-	// Executors、Terminal、MainAgent 供统一外部执行器框架、内置终端与主Agent 选择使用；
-	// 旧 config.yaml 缺少这三段时沿用内置缺省值，不影响既有配置加载。
-	Executors map[string]ExecutorTemplateConfig `yaml:"executors"`
-	Terminal  TerminalConfig                    `yaml:"terminal"`
-	MainAgent MainAgentConfig                   `yaml:"main_agent"`
+	// Terminal、MainAgent 供内置终端与主Agent 选择使用；
+	// 旧 config.yaml 缺少这两段时沿用内置缺省值，不影响既有配置加载。
+	Terminal  TerminalConfig  `yaml:"terminal"`
+	MainAgent MainAgentConfig `yaml:"main_agent"`
 	// Dispatch 是任务下发服务的队列与默认行为配置；旧配置缺该段时沿用内置缺省值。
 	Dispatch DispatchConfig `yaml:"dispatch"`
 }
@@ -198,6 +197,8 @@ const (
 )
 
 // ExecutorTemplateConfig 是一套统一外部执行器模板，把原本硬编码在 executor 包里的命令形态搬到配置里。
+// 它是模板的运行时结构：模板本身存于 state.db 的 executor_templates 表（经 store.ExecutorRepo 读写），
+// 也用作调用方临时拼装模板的类型（executor.ExternalRequest.Template）。
 // Args 与 StdinArgs 中的占位符在执行时替换：{project} 项目根绝对路径、{prompt} 提示词正文、
 // {prompt_file} 提示词临时文件、{schema} 结果契约文件、{result} 结构化结果文件、{coord} 整段下发坐标。
 type ExecutorTemplateConfig struct {
@@ -309,58 +310,6 @@ mcp:
       type: stdio
       command: cmd
       args: ["/c", "%USERPROFILE%\\.claude\\chrome-devtools-mcp.cmd"]
-executors:
-  # 提示词投递：arg 走参数 | stdin 走标准输入 | stdin_agy_stream 走 agy 的 NDJSON | file 走临时文件
-  # 结果提取：file 读结果文件 | stdout_envelope 解 stdout 信封 | stdout_stream 取流末事件 | stdout_json 整体 JSON
-  claude:
-    command: claude
-    args: ["-p", "{prompt}", "--add-dir", "{project}", "--dangerously-skip-permissions", "{coord}", "--json-schema", "{schema}", "--output-format", "stream-json", "--verbose"]
-    stdin_args: ["-p", "--add-dir", "{project}", "--dangerously-skip-permissions", "{coord}", "--json-schema", "{schema}", "--output-format", "stream-json", "--verbose"]
-    prompt_mode: arg
-    log_format: claude
-    result_mode: stdout_stream
-    require_schema: true
-    idle_timeout_sec: 900
-  agy:
-    command: agy
-    args: ["-p", "{prompt}", "--add-dir", "{project}", "--dangerously-skip-permissions", "{coord}", "--json-schema", "{schema}", "--output-format", "stream-json"]
-    stdin_args: ["--input-format", "stream-json", "--add-dir", "{project}", "--dangerously-skip-permissions", "{coord}", "--json-schema", "{schema}", "--output-format", "stream-json"]
-    prompt_mode: arg
-    log_format: claude
-    result_mode: stdout_stream
-    require_schema: true
-    idle_timeout_sec: 900
-  agy-wsl:
-    # 经 wsl.exe 起 WSL 登录 shell 调用 WSL 侧 agy；wsl: true 时 {project}/{schema} 等路径自动转成 /mnt/... 形式。
-    command: wsl.exe
-    args: ["--", "bash", "-l", "-s", "--", "-p", "{prompt}", "--add-dir", "{project}", "--dangerously-skip-permissions", "{coord}", "--json-schema", "{schema}", "--output-format", "stream-json"]
-    stdin_args: ["--", "bash", "-l", "-s", "--", "--input-format", "stream-json", "--add-dir", "{project}", "--dangerously-skip-permissions", "{coord}", "--json-schema", "{schema}", "--output-format", "stream-json"]
-    prompt_mode: arg
-    wsl: true
-    wsl_proxy_script: ~/.wsl_proxy.sh
-    log_format: claude
-    result_mode: stdout_stream
-    require_schema: true
-    idle_timeout_sec: 900
-  codex:
-    command: codex
-    args: ["exec", "{coord}", "-C", "{project}", "--json", "-c", "model_reasoning_summary=\"detailed\"", "--dangerously-bypass-approvals-and-sandbox", "--output-schema", "{schema}", "-o", "{result}", "{prompt}"]
-    stdin_args: ["exec", "{coord}", "-C", "{project}", "--json", "-c", "model_reasoning_summary=\"detailed\"", "--dangerously-bypass-approvals-and-sandbox", "--output-schema", "{schema}", "-o", "{result}"]
-    prompt_mode: arg
-    log_format: codex
-    result_mode: file
-    require_schema: true
-    idle_timeout_sec: 900
-  kimi:
-    command: kimi
-    args: ["-p", "{prompt}", "--add-dir", "{project}", "{coord}", "--output-format", "stream-json"]
-    prompt_mode: arg
-    env:
-      KIMI_MODEL_THINKING_EFFORT: max
-    log_format: kimi
-    result_mode: stdout_stream
-    require_schema: false
-    idle_timeout_sec: 900
 terminal:
   default_shell: pwsh   # 新建终端的缺省程序
   default_args: []
@@ -456,7 +405,7 @@ func defaultConfig() Config {
 			"context7":        {Type: "http", URL: "https://mcp.context7.com/mcp"},
 			"chrome-devtools": {Type: "stdio", Command: "cmd", Args: []string{"/c", `%USERPROFILE%\.claude\chrome-devtools-mcp.cmd`}},
 		}},
-		Executors: defaultExecutorTemplates(),
+		// 执行器模板存于 state.db 的 executor_templates 表，默认配置不再内嵌 executors 段。
 		Terminal: TerminalConfig{
 			DefaultShell:    DefaultTerminalShell,
 			DefaultArgs:     []string{},
@@ -539,7 +488,8 @@ func defaultExecutorTemplates() map[string]ExecutorTemplateConfig {
 	}
 }
 
-// DefaultExecutors 返回内置执行器模板的副本，供尚未加载 config.yaml 的一方兜底。
+// DefaultExecutors 返回内置执行器模板的副本，供没有接入 ExecutorRepo 的调用方兜底
+// （如按执行器名提取结果的旧入口）；接入数据库后的模板真相源是 executor_templates 表。
 // 返回新副本且其中的切片与映射也是新分配的，调用方可自由修改。
 func DefaultExecutors() map[string]ExecutorTemplateConfig {
 	src := defaultExecutorTemplates()
@@ -671,15 +621,6 @@ func (c Config) validate() error {
 		}
 	}
 
-	for _, name := range slices.Sorted(maps.Keys(c.Executors)) {
-		if name == "" {
-			return fmt.Errorf("%w: executors 的模板名不能为空", ErrInvalidConfig)
-		}
-		if err := c.Executors[name].validate(name); err != nil {
-			return err
-		}
-	}
-
 	if err := c.Terminal.validate(); err != nil {
 		return err
 	}
@@ -690,44 +631,6 @@ func (c Config) validate() error {
 		return fmt.Errorf("%w: dispatch.default_timeout_sec 不能为负数，实际为 %d", ErrInvalidConfig, c.Dispatch.DefaultTimeoutSec)
 	}
 	return c.MainAgent.validate()
-}
-
-// validate 校验一套执行器模板的必填项与枚举取值。
-func (t ExecutorTemplateConfig) validate(name string) error {
-	if strings.TrimSpace(t.Command) == "" {
-		return fmt.Errorf("%w: executors.%s.command 不能为空", ErrInvalidConfig, name)
-	}
-	switch t.PromptMode {
-	case PromptModeArg, PromptModeStdin, PromptModeStdinAgyStream, PromptModeFile:
-	default:
-		return fmt.Errorf("%w: executors.%s.prompt_mode 只接受 arg、stdin、stdin_agy_stream 或 file，实际为 %q",
-			ErrInvalidConfig, name, t.PromptMode)
-	}
-	switch t.LogFormat {
-	case ExecutorLogFormatClaude, ExecutorLogFormatCodex, ExecutorLogFormatKimi, ExecutorLogFormatPlain:
-	default:
-		return fmt.Errorf("%w: executors.%s.log_format 只接受 claude、codex、kimi 或 plain，实际为 %q",
-			ErrInvalidConfig, name, t.LogFormat)
-	}
-	switch t.ResultMode {
-	case ResultModeFile, ResultModeStdoutEnvelope, ResultModeStdoutStream, ResultModeStdoutJSON:
-	default:
-		return fmt.Errorf("%w: executors.%s.result_mode 只接受 file、stdout_envelope、stdout_stream 或 stdout_json，实际为 %q",
-			ErrInvalidConfig, name, t.ResultMode)
-	}
-	// stdin 两种投递方式都靠 StdinArgs 拼命令行，缺了它子进程只能读到提示词而没有其余参数。
-	switch t.PromptMode {
-	case PromptModeStdin, PromptModeStdinAgyStream:
-		if len(t.StdinArgs) == 0 {
-			return fmt.Errorf("%w: executors.%s.prompt_mode 为 %s 时 stdin_args 不能为空",
-				ErrInvalidConfig, name, t.PromptMode)
-		}
-	}
-	if t.IdleTimeoutSec < 0 {
-		return fmt.Errorf("%w: executors.%s.idle_timeout_sec 不能为负数，实际为 %d",
-			ErrInvalidConfig, name, t.IdleTimeoutSec)
-	}
-	return nil
 }
 
 // validate 校验内置终端的缺省值与预设。
@@ -857,27 +760,12 @@ func LoadConfig(path string) (*ConfigFile, error) {
 			return nil, fmt.Errorf("%w: 解码 config.yaml: %v", ErrInvalidConfig, err)
 		}
 	}
-	// 已落盘的内置模板会覆盖默认值，仅去掉随模板下发的固定总时限，保留用户自定义时长。
-	for _, name := range []string{"agy", "agy-wsl"} {
-		if tpl, ok := cfg.Executors[name]; ok {
-			tpl.Args = trimLegacyPrintTimeout(tpl.Args)
-			tpl.StdinArgs = trimLegacyPrintTimeout(tpl.StdinArgs)
-			cfg.Executors[name] = tpl
-		}
-	}
 	cfg.Terminal.normalize()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	f.cfg = cfg
 	return f, nil
-}
-
-func trimLegacyPrintTimeout(args []string) []string {
-	if n := len(args); n >= 2 && args[n-2] == "--print-timeout" && args[n-1] == "15m" {
-		return args[: n-2 : n-2]
-	}
-	return args
 }
 
 // Get 返回当前配置的副本。
@@ -1034,24 +922,6 @@ func (f *ConfigFile) applyToNode(c Config) {
 		setScalar(n, "url", srv.URL)
 		setScalar(n, "command", srv.Command)
 		setStringList(n, "args", srv.Args)
-	}
-
-	// executors 段按模板名维护；M4 新增，旧文件中缺该段时按需补齐。
-	executors := mapChild(root, "executors")
-	for _, name := range slices.Sorted(maps.Keys(c.Executors)) {
-		t := c.Executors[name]
-		n := mapChild(executors, name)
-		setScalar(n, "command", t.Command)
-		setStringList(n, "args", t.Args)
-		setStringList(n, "stdin_args", t.StdinArgs)
-		setScalar(n, "prompt_mode", t.PromptMode)
-		setStringMap(n, "env", t.Env)
-		setBool(n, "wsl", t.WSL)
-		setScalar(n, "wsl_proxy_script", t.WSLProxyScript)
-		setScalar(n, "log_format", t.LogFormat)
-		setScalar(n, "result_mode", t.ResultMode)
-		setBool(n, "require_schema", t.RequireSchema)
-		setInt(n, "idle_timeout_sec", t.IdleTimeoutSec)
 	}
 
 	termNode := mapChild(root, "terminal")

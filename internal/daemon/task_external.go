@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -26,11 +27,15 @@ type externalPlan struct {
 // resolveExternalPlan 校验外部执行器模板并独立解析执行坐标：
 // 不要求本机 tiers 中存在同名档位，也不受默认档位缺失影响；
 // 优先使用请求中的 coord，其次回落到切片清单坐标或显式外部 modelId。
-func resolveExternalPlan(registry *executor.Registry, executorName, project, listID, sliceID string, req dispatchRequest) (externalPlan, error) {
-	tpl, ok := registry.Lookup(executorName)
+// 模板从 executor_templates 表按名称查，每次直查库、不做内存缓存。
+func resolveExternalPlan(ctx context.Context, templates store.ExecutorRepo, executorName, project, listID, sliceID string, req dispatchRequest) (externalPlan, error) {
+	tpl, ok, lookupErr := executor.LookupTemplate(ctx, templates, executorName)
+	if lookupErr != nil {
+		return externalPlan{}, rpc.InternalError(fmt.Sprintf("查询执行器模板 %q 失败：%v", executorName, lookupErr))
+	}
 	if !ok {
 		return externalPlan{}, rpc.NewError(api.ErrExecutorTemplateNotFound,
-			fmt.Sprintf("执行器模板 %q 未在 config.yaml 的 executors 段中定义", executorName))
+			fmt.Sprintf("执行器模板 %q 未在 executor_templates 表中定义", executorName))
 	}
 
 	coord := strings.TrimSpace(req.Coord)

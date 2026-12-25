@@ -98,9 +98,11 @@ func (s *dispatchService) taskCatalog(ctx context.Context) (api.TaskCatalogResul
 		defaultTimeout = api.DefaultDispatchTimeoutSec
 	}
 
-	reg := executor.NewRegistry(cfg.Executors)
-	names := reg.Names()
-	executors := make([]api.TaskExecutorCatalogItem, 0, len(names)+1)
+	templates, listErr := executor.ListTemplates(ctx, s.d.executors)
+	if listErr != nil {
+		return api.TaskCatalogResult{}, rpc.InternalError(fmt.Sprintf("查询执行器模板失败：%v", listErr))
+	}
+	executors := make([]api.TaskExecutorCatalogItem, 0, len(templates)+1)
 	executors = append(executors, api.TaskExecutorCatalogItem{
 		Name:           dispatchExecutorSelf,
 		Kind:           dispatchExecutorSelf,
@@ -110,11 +112,8 @@ func (s *dispatchService) taskCatalog(ctx context.Context) (api.TaskCatalogResul
 		WSL:            false,
 		IdleTimeoutSec: defaultTimeout,
 	})
-	for _, name := range names {
-		tpl, ok := reg.Lookup(name)
-		if !ok {
-			continue
-		}
+	for _, item := range templates {
+		name, tpl := item.Name, item.Template
 		idleSec := tpl.IdleTimeoutSec
 		if idleSec <= 0 {
 			idleSec = store.DefaultExecutorIdleTimeoutSec
@@ -317,6 +316,38 @@ func (t *taskMessageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 		return "", err
 	}
 	return fmt.Sprintf("补充指令已排队，尚未确认消费。runId=%s inputId=%s", result.RunID, result.InputID), nil
+}
+
+// taskAnswerTool 与 dispatch 共用已绑定的后端，执行器和子会话不注册此工具。
+// 与 task_message 的区别：task_message 只投递到下一轮 Turn 的输入队列，无法唤醒正
+// 阻塞在 ask_user 提问卡片上的任务；task_answer 才是 ask_user 真正等待的应答通道。
+type taskAnswerTool struct{ backend *dispatchBackend }
+
+func (*taskAnswerTool) Name() string { return "task_answer" }
+
+func (*taskAnswerTool) Description() string {
+	return "按 requestId 直接回答本会话下发的运行中 self 任务挂起的 ask_user 提问，requestId 取自 task_wait/task_get 返回的 pending[].health.question。"
+}
+
+func (*taskAnswerTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"run_id":{"type":"string"},"request_id":{"type":"string"},"answer":{"type":"string"}},"required":["run_id","request_id","answer"],"additionalProperties":false}`)
+}
+
+func (t *taskAnswerTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	p, err := api.DecodeTaskAnswerTool(raw)
+	if err != nil {
+		return "", err
+	}
+	ws, sid, err := t.backend.resolveScope(ctx)
+	if err != nil {
+		return "", err
+	}
+	p.WorkspacePath = ws
+	result, err := t.backend.svc.taskAnswer(ctx, p, sid)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("提问已回答。runId=%s requestId=%s", result.RunID, result.RequestID), nil
 }
 
 // CatalogDispatch 实现 tools.DispatchBackend：返回可用执行器与模型目录。

@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -41,50 +43,76 @@ func (t Template) idleTimeout() time.Duration {
 	return DefaultExternalIdleTimeout
 }
 
-// Registry 是外部执行器模板表，按模板名查找；同名词条以配置里的为准。
-// 实例构造后只读，可并发使用；为零值时按内置缺省模板查找。
-type Registry struct {
-	templates map[string]Template
+// NamedTemplate 是模板名与运行时模板的组合，供目录列举与查找使用。
+type NamedTemplate struct {
+	Name     string
+	Template Template
 }
 
-// NewRegistry 用配置中的模板表创建注册表（通常取 store.Config.Executors）；配置缺项由内置缺省模板兜底。
-// 内置模板每次创建时重新取一份副本，因此注册表之间互不影响。
-func NewRegistry(configured map[string]store.ExecutorTemplateConfig) *Registry {
-	builtin := store.DefaultExecutors()
-	templates := make(map[string]Template, len(builtin)+len(configured))
-	for name, tpl := range builtin {
-		templates[name] = Template(tpl)
-	}
-	for name, cfg := range configured {
-		if key := strings.TrimSpace(name); key != "" {
-			templates[key] = Template(cfg)
+// LookupTemplate 按模板名取模板：templates 非空时以 DB 为唯一真相源（不缓存，每次直查），
+// 为空时退回内置缺省模板。返回 false 表示该名称的模板不存在。
+func LookupTemplate(ctx context.Context, templates store.ExecutorRepo, name string) (Template, bool, error) {
+	return lookupTemplate(ctx, templates, name)
+}
+
+// ListTemplates 按模板名升序返回全部模板；templates 为空时取内置缺省模板。
+func ListTemplates(ctx context.Context, templates store.ExecutorRepo) ([]NamedTemplate, error) {
+	if templates == nil {
+		builtin := store.DefaultExecutors()
+		out := make([]NamedTemplate, 0, len(builtin))
+		for _, name := range slices.Sorted(maps.Keys(builtin)) {
+			out = append(out, NamedTemplate{Name: name, Template: Template(builtin[name])})
 		}
+		return out, nil
 	}
-	return &Registry{templates: templates}
+	rows, err := templates.ListTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NamedTemplate, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, NamedTemplate{Name: row.Name, Template: TemplateFromStore(row)})
+	}
+	slices.SortFunc(out, func(a, b NamedTemplate) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
 }
 
-// DefaultRegistry 返回只含内置缺省模板的注册表，供尚未加载配置的调用方使用。
-func DefaultRegistry() *Registry { return NewRegistry(nil) }
-
-// Lookup 按模板名取模板；注册表为空时按内置缺省模板查找。
-func (r *Registry) Lookup(name string) (Template, bool) {
-	if r == nil {
-		r = DefaultRegistry()
+// TemplateFromStore 把 executor_templates 表的一行转换为运行时模板形态。
+func TemplateFromStore(row store.ExecutorTemplate) Template {
+	return Template{
+		Command:        row.Command,
+		Args:           row.Args,
+		StdinArgs:      row.StdinArgs,
+		PromptMode:     row.PromptMode,
+		Env:            row.Env,
+		WSL:            row.WSL,
+		WSLProxyScript: row.WSLProxyScript,
+		LogFormat:      row.LogFormat,
+		ResultMode:     row.ResultMode,
+		RequireSchema:  row.RequireSchema,
+		IdleTimeoutSec: row.IdleTimeoutSec,
 	}
-	tpl, ok := r.templates[name]
-	return tpl, ok
 }
 
-// Names 返回全部模板名，按字典序排列。
-func (r *Registry) Names() []string {
-	if r == nil {
-		return nil
+// lookupTemplate 按模板名取模板：templates 非空时以 DB 为唯一真相源，
+// 为空时退回内置缺省模板，供尚未接库的调用方（如按名称提取结果的旧入口）使用。
+func lookupTemplate(ctx context.Context, templates store.ExecutorRepo, name string) (Template, bool, error) {
+	if templates == nil {
+		tpl, ok := store.DefaultExecutors()[name]
+		return Template(tpl), ok, nil
 	}
-	return slices.Sorted(maps.Keys(r.templates))
+	row, err := templates.GetTemplate(ctx, name)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return Template{}, false, nil
+		}
+		return Template{}, false, err
+	}
+	return TemplateFromStore(row), true, nil
 }
 
-// resolveTemplate 选出本次调用使用的模板名与模板：显式模板优先，其次按 Kind 在注册表查表。
-func resolveTemplate(req ExternalRequest, reg *Registry) (string, Template, error) {
+// resolveTemplate 选出本次调用使用的模板名与模板：显式模板优先，其次按 Kind 查 ExecutorRepo。
+func resolveTemplate(ctx context.Context, req ExternalRequest, templates store.ExecutorRepo) (string, Template, error) {
 	if req.Template != nil {
 		name := strings.TrimSpace(string(req.Kind))
 		if name == "" {
@@ -96,7 +124,10 @@ func resolveTemplate(req ExternalRequest, reg *Registry) (string, Template, erro
 	if name == "" {
 		return "", Template{}, fmt.Errorf("%w: 未指定 Kind 或 Template", ErrUnsupportedKind)
 	}
-	tpl, ok := reg.Lookup(name)
+	tpl, ok, err := lookupTemplate(ctx, templates, name)
+	if err != nil {
+		return "", Template{}, fmt.Errorf("executor: 查询执行器模板 %q 失败: %w", name, err)
+	}
 	if !ok {
 		return "", Template{}, fmt.Errorf("%w: %q", ErrUnsupportedKind, name)
 	}
@@ -396,12 +427,12 @@ func stripWSLShellPrefix(args []string) []string {
 
 // wslProgram 返回 WSL 内层执行的程序名：取去掉 -wsl 后缀的同名模板的 command（如 agy-wsl 取 agy），
 // 找不到同名模板时退化为去掉后缀的名字，模板名不带该后缀时按模板名本身执行。
-func wslProgram(name string, reg *Registry) string {
+func wslProgram(ctx context.Context, name string, templates store.ExecutorRepo) string {
 	base, ok := strings.CutSuffix(name, "-wsl")
 	if !ok || base == "" {
 		return name
 	}
-	if tpl, found := reg.Lookup(base); found && strings.TrimSpace(tpl.Command) != "" {
+	if tpl, found, err := lookupTemplate(ctx, templates, base); err == nil && found && strings.TrimSpace(tpl.Command) != "" {
 		return tpl.Command
 	}
 	return base

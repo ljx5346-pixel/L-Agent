@@ -21,11 +21,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ExternalKind 是外部执行器的模板名，取值与架构设计表 5-1 的执行器名及 config.yaml 的 executors 键一致。
+// ExternalKind 是外部执行器的模板名，取值与架构设计表 5-1 的执行器名及 executor_templates 表的 name 一致。
 // 它只在调用方按名字选模板时有意义；具体命令形态一律取自模板，本包不按名字分支。
 type ExternalKind string
 
-// 内置执行器模板的模板名取值；配置里新增的自定义模板直接用其键名即可。
+// 内置执行器模板的模板名取值；数据库里新增的自定义模板直接用其 name 即可。
 const (
 	ExternalClaude ExternalKind = "claude"
 	ExternalAgy    ExternalKind = "agy"
@@ -67,12 +67,13 @@ var (
 
 // ExternalRequest 是一次外部执行器调用的全部入参。
 type ExternalRequest struct {
-	// Kind 是模板名：从 Registry 取对应模板，取得命令形态、投递方式与结果提取规则。
+	// Kind 是模板名：按名字从 Templates 查模板，取得命令形态、投递方式与结果提取规则。
 	Kind ExternalKind
 	// Template 是直接给出的模板，非空时优先于 Kind；用于调用方自己拼出的临时模板。
 	Template *store.ExecutorTemplateConfig
-	// Registry 是模板表，为空时只用内置默认模板。
-	Registry *Registry
+	// Templates 是下发器模板仓库（executor_templates 表）；为空时退回内置缺省模板。
+	// 每次解析直接查库，不做内存缓存，因此模板改动立即生效。
+	Templates store.ExecutorRepo
 	// Coord 是整段下发坐标（如 `--model claude-opus-5-5`、`-p dev-pro-sol`），
 	// 按空白切分为参数后原样并入命令行，坐标值本身不拆开重拼。
 	Coord string
@@ -138,10 +139,10 @@ type externalCommand struct {
 
 // RunExternal 按模板启动外部执行器子进程（命令形态见 dev-pro 执行器下发协议第 4 节），
 // 在 Job Object 托管下实时读取输出并落盘，结束后提取并校验结构化结果。
-// 模板取自 req.Template，其次按 req.Kind 在 req.Registry 中查表，未提供注册表时用内置默认模板。
+// 模板取自 req.Template，其次按 req.Kind 从 req.Templates 查库，未提供仓库时用内置默认模板。
 // 返回的 error 只表示执行器未能启动（参数或环境错误）；启动之后的失败记在 ExternalOutcome.Err。
 func RunExternal(ctx context.Context, req ExternalRequest) (*ExternalOutcome, error) {
-	name, tpl, err := resolveTemplate(req, req.Registry)
+	name, tpl, err := resolveTemplate(ctx, req, req.Templates)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +158,7 @@ func RunExternal(ctx context.Context, req ExternalRequest) (*ExternalOutcome, er
 	}
 
 	exe, isBatch := resolveExecutable(resolvedTpl.Command)
-	spec, err := buildExternalCommand(name, resolvedTpl, req, isBatch)
+	spec, err := buildExternalCommand(ctx, name, resolvedTpl, req, isBatch)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +310,7 @@ func validateExternalRequest(req ExternalRequest, name string, tpl Template, use
 // 提示词按模板的 prompt_mode 投递：arg 走命令行参数，stdin 与 stdin_agy_stream 走标准输入，
 // file 写入临时文件并以路径参数传出；命令行超长或可执行文件是批处理垫片时，配置了 stdin_args
 // 的模板自动改走 stdin 通道；模板声明 WSL 时改由 wsl.exe 起登录 shell 执行。
-func buildExternalCommand(name string, tpl Template, req ExternalRequest, forceStdin bool) (*externalCommand, error) {
+func buildExternalCommand(ctx context.Context, name string, tpl Template, req ExternalRequest, forceStdin bool) (*externalCommand, error) {
 	coord, err := splitCoord(req.Coord)
 	if err != nil {
 		return nil, err
@@ -324,7 +325,7 @@ func buildExternalCommand(name string, tpl Template, req ExternalRequest, forceS
 		if err := slots.toWSL(); err != nil {
 			return nil, err
 		}
-		program = wslProgram(name, req.Registry)
+		program = wslProgram(ctx, name, req.Templates)
 	}
 	// 模板需要提示词文件时（WSL 固定需要，file 投递方式与引用 {prompt_file} 的模板同样需要）先写盘。
 	if tpl.WSL || tpl.PromptMode == store.PromptModeFile || referencesPlaceholder(tpl, phPromptFile) {

@@ -488,6 +488,9 @@ func (s *dispatchService) RegisterRPC(r *rpc.Router) {
 	rpc.Register(r, api.TaskMessage, func(ctx context.Context, _ *rpc.Conn, p api.TaskMessageParams) (api.TaskMessageResult, error) {
 		return s.taskMessage(ctx, p, "")
 	})
+	rpc.Register(r, api.TaskAnswer, func(ctx context.Context, _ *rpc.Conn, p api.TaskAnswerParams) (api.TaskAnswerResult, error) {
+		return s.taskAnswer(ctx, p, "")
+	})
 	rpc.Register(r, api.TaskCatalog, func(ctx context.Context, _ *rpc.Conn, _ api.Empty) (api.TaskCatalogResult, error) {
 		return s.taskCatalog(ctx)
 	})
@@ -553,7 +556,6 @@ type dispatchPlan struct {
 	origin       string
 	coord        string
 	metadata     string
-	registry     *executor.Registry
 	template     executor.Template
 	logFormat    logwatch.Format
 	timeout      time.Duration
@@ -624,7 +626,6 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 
 	cfg := s.d.cfg.Get()
 	executorName := req.executorName()
-	registry := executor.NewRegistry(cfg.Executors)
 
 	var (
 		tier        string
@@ -636,7 +637,7 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 	)
 	if req.isExternal() {
 		// 外部执行器独立解析执行坐标，不要求本机 tiers 存在同名档位。
-		extPlan, extErr := resolveExternalPlan(registry, executorName, project, listID, sliceID, req)
+		extPlan, extErr := resolveExternalPlan(ctx, s.d.executors, executorName, project, listID, sliceID, req)
 		if extErr != nil {
 			return dispatchPlan{}, extErr
 		}
@@ -722,7 +723,6 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 		origin:       req.normalizeOrigin(),
 		coord:        coord,
 		metadata:     metadata,
-		registry:     registry,
 		template:     tpl,
 		logFormat:    logFormatOf(tpl, req.isExternal()),
 		timeout:      timeout,
@@ -985,7 +985,6 @@ type dispatchStartParams struct {
 	executor    string
 	coord       string
 	metadata    string
-	registry    *executor.Registry
 	template    executor.Template
 	logPath     string
 	resultPath  string
@@ -1061,7 +1060,6 @@ func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispat
 		executor:        plan.executor,
 		coord:           plan.coord,
 		metadata:        plan.metadata,
-		registry:        plan.registry,
 		template:        plan.template,
 		logPath:         rec.LogPath,
 		resultPath:      rec.ResultPath,
@@ -1114,10 +1112,12 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 	if activated.TimeoutSec > 0 {
 		plan.timeout = time.Duration(activated.TimeoutSec) * time.Second
 	}
-	cfg := s.d.cfg.Get()
-	plan.registry = executor.NewRegistry(cfg.Executors)
 	if activated.Executor != dispatchExecutorSelf && activated.Executor != "" {
-		if found, foundOK := plan.registry.Lookup(activated.Executor); foundOK {
+		found, foundOK, lookupErr := executor.LookupTemplate(ctx, s.d.executors, activated.Executor)
+		if lookupErr != nil {
+			s.logger.Warn("查询执行器模板失败", "executor", activated.Executor, "err", lookupErr)
+		}
+		if foundOK {
 			plan.template = found
 			plan.logFormat = logFormatOf(found, true)
 			if tplTimeout := externalIdleTimeout(found); tplTimeout > 0 && !plan.timeoutSet {
@@ -1226,7 +1226,7 @@ func (s *dispatchService) startSelfRun(ctx context.Context, run *dispatchRun, p 
 	return rec, nil
 }
 
-// startExternalRun 用 config.yaml 的 executors 模板启动外部执行器子进程，
+// startExternalRun 用 executor_templates 表的模板启动外部执行器子进程，
 // 复用进程树、空闲计时与 logwatch.Follower 直推，并按任务结果契约决定是否注入 schema。
 func (s *dispatchService) startExternalRun(ctx context.Context, run *dispatchRun, p dispatchStartParams) (store.Dispatch, error) {
 	// 未显式指定超时且模板声明了 idle_timeout_sec 时按模板取值，与 RunExternal 的缺省一致。
@@ -1275,7 +1275,7 @@ func (s *dispatchService) startExternalRun(ctx context.Context, run *dispatchRun
 		defer cancel()
 		outcome, runErr := executor.RunExternal(runState, executor.ExternalRequest{
 			Kind:         executor.ExternalKind(p.executor),
-			Registry:     p.registry,
+			Templates:    s.d.executors,
 			Coord:        p.coord,
 			ProjectDir:   p.project,
 			Prompt:       preparedPrompt,
