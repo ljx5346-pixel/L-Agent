@@ -118,12 +118,13 @@
 .ma-picker__folder:disabled { cursor: default; }
 .ma-picker__folder:enabled > svg,
 .ma-picker__action { color: var(--accent); }
-.ma-picker__action { gap: 3px; }
+.ma-picker__action { visibility: hidden; }
+.ma-picker__folder:enabled:is(:hover, :focus-visible) .ma-picker__action { visibility: visible; }
 .ma-picker__name > * { display: block; overflow: hidden; text-overflow: ellipsis; }
 .ma-picker__name strong { color: var(--text); font-size: var(--font-size-body); font-weight: var(--font-weight-body); margin-bottom: 4px; }
 .ma-picker__folder:enabled:hover strong { color: var(--accent); }
-.ma-picker__name span,
-.ma-picker time { font-size: var(--font-size-caption); }
+.ma-picker__name span { font-size: var(--font-size-caption); }
+.ma-picker time { font-size: 11px; font-variant-numeric: tabular-nums; }
 
 .ma-picker__remove {
   display: grid;

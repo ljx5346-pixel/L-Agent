@@ -208,6 +208,7 @@ func (s *terminalService) RegisterRPC(r *rpc.Router) {
 	rpc.Register(r, api.TerminalRestart, func(_ context.Context, _ *rpc.Conn, p api.TerminalRestartParams) (api.TerminalMeta, error) {
 		return s.restart(p)
 	})
+	rpc.Register(r, api.TerminalPresetSave, s.saveTerminalPreset)
 	rpc.Register(r, api.TerminalPresets, func(_ context.Context, _ *rpc.Conn, _ api.Empty) (api.TerminalPresetsResult, error) {
 		return s.presets(), nil
 	})
@@ -333,21 +334,21 @@ func (s *terminalService) baseCreateOptions(p api.TerminalCreateParams) (term.Cr
 	}
 
 	if opts.PresetID != "" {
-		preset, ok := findTerminalPreset(cfg.Terminal.Presets, opts.PresetID)
+		preset, ok := findTerminalPreset(s.launchPresets(cfg.Terminal), opts.PresetID)
 		if !ok {
 			return term.CreateOptions{}, "", rpc.InvalidParams(
-				fmt.Sprintf("终端预设 %q 未在 config.yaml 的 terminal.presets 中定义", p.PresetID))
+				fmt.Sprintf("找不到终端入口 %q", p.PresetID))
 		}
 		opts.Env = maps.Clone(preset.Env)
 		if p.ResumeID != "" {
-			args, err := resumeArgs(opts.WorkspacePath, opts.PresetID, p.ResumeID)
+			args, err := resumeArgs(opts.WorkspacePath, presetHistory(preset), p.ResumeID)
 			if err != nil {
 				return term.CreateOptions{}, "", err
 			}
 			if preset.Kind != store.TerminalPresetKindTool {
 				return term.CreateOptions{}, "", rpc.InvalidParams("当前预设不是工具终端")
 			}
-			initialCommand = joinToolCommandLine(preset.Command, append(slices.Clone(preset.Args), args...))
+			initialCommand = shellToolCommand(cfg.Terminal.DefaultShell, preset.Command, append(slices.Clone(preset.Args), args...))
 		}
 		if opts.Title == "" {
 			opts.Title = preset.Name
@@ -359,7 +360,7 @@ func (s *terminalService) baseCreateOptions(p api.TerminalCreateParams) (term.Cr
 			return opts, initialCommand, nil
 		}
 		if initialCommand == "" {
-			initialCommand = joinToolCommandLine(preset.Command, preset.Args)
+			initialCommand = shellToolCommand(cfg.Terminal.DefaultShell, preset.Command, preset.Args)
 		}
 		opts.Command = cfg.Terminal.DefaultShell
 		opts.Args = slices.Clone(cfg.Terminal.DefaultArgs)
@@ -505,8 +506,13 @@ func (s *terminalService) presets() api.TerminalPresetsResult {
 		DefaultArgs:     slices.Clone(cfg.Terminal.DefaultArgs),
 		ScrollbackBytes: cfg.Terminal.ScrollbackBytes,
 	}
-	for _, preset := range cfg.Terminal.Presets {
+	for _, preset := range s.launchPresets(cfg.Terminal) {
+		visible := preset.Kind == store.TerminalPresetKindTool
+		if preset.Visible != nil {
+			visible = *preset.Visible
+		}
 		res.Presets = append(res.Presets, api.TerminalPreset{
+			Visible: visible, Icon: preset.Icon, History: preset.History,
 			ID:      preset.ID,
 			Name:    preset.Name,
 			Command: preset.Command,

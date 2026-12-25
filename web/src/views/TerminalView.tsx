@@ -33,6 +33,7 @@ import {
   X,
   type StatusKind,
 } from '../components';
+import { TerminalIcon } from '../layout/TerminalEntries';
 import { formatCommand } from '../utils/command';
 import { bindTerminalLinks, pasteData } from './terminalInput';
 import './TerminalView.css';
@@ -171,11 +172,11 @@ export function TerminalView({
 
   /** 载体（Shell）与工具（终端内运行的 CLI）按类别分层，界面不再平级混排。 */
   const shellPresets = useMemo(
-    () => presets.filter((item) => item.kind === TERMINAL_PRESET_KIND_SHELL),
+    () => presets.filter((item) => item.visible && item.kind === TERMINAL_PRESET_KIND_SHELL),
     [presets],
   );
   const toolPresets = useMemo(
-    () => presets.filter((item) => item.kind !== TERMINAL_PRESET_KIND_SHELL),
+    () => presets.filter((item) => item.visible && item.kind !== TERMINAL_PRESET_KIND_SHELL),
     [presets],
   );
 
@@ -394,6 +395,11 @@ export function TerminalView({
     if (activeId) ensureSession(activeId);
   }, [activeId, ensureSession, reload, reloadToken, snapToken]);
 
+  useEffect(() => {
+    window.addEventListener('terminal-presets-changed', reload);
+    return () => window.removeEventListener('terminal-presets-changed', reload);
+  }, [reload]);
+
   useEffect(() => disposeSession, [disposeSession]);
 
   useEffect(() => {
@@ -588,7 +594,11 @@ export function TerminalView({
         setNote('当前没有运行中的终端，无法在已有终端中运行工具');
         return;
       }
-      sendInput(termId, `${formatCommand(preset.command, preset.args)}\r`);
+      // 与新建终端一致，防止 PowerShell 在 WSL 收到脚本前展开 Bash 变量。
+      const line = /(?:^|[\\/])(pwsh|powershell)(?:\.exe)?$/i.test(meta.command)
+        ? '& ' + [preset.command, ...preset.args].map((arg) => "'" + arg.replaceAll("'", "''") + "'").join(' ')
+        : formatCommand(preset.command, preset.args);
+      sendInput(termId, `${line}\r`);
       sessionRef.current?.term.focus();
       setNote('');
     },
@@ -704,14 +714,14 @@ export function TerminalView({
       >
         {shellPresets.map(preset => (
           <button key={preset.id} className="ma-term__menu-item" disabled={creating} onClick={() => openPreset(preset.id)}>
-            <span>{preset.name}</span>
+            <span className="ma-settings__actions"><TerminalIcon icon={preset.icon} />{preset.name}</span>
             <span className="ma-term__menu-cmd">新窗口</span>
           </button>
         ))}
         {toolPresets.map(preset => (
           <div key={preset.id} className="ma-term__menu-row">
             <button className="ma-term__menu-item" disabled={creating} onClick={() => openPreset(preset.id)}>
-              <span>{preset.name}</span>
+              <span className="ma-settings__actions"><TerminalIcon icon={preset.icon} />{preset.name}</span>
               <span className="ma-term__menu-cmd">新窗口</span>
             </button>
             {activeMeta && isRunning(activeMeta.status) && (

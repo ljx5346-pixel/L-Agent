@@ -23,9 +23,11 @@ import {
   Settings,
   Sun,
   Tag,
+  Terminal,
   X,
 } from '../components';
 import { InfoTip } from '../components/InfoTip';
+import { TerminalEntries } from './TerminalEntries';
 import { ExecutorsView } from '../views/executors/ExecutorsView';
 
 export const DefaultApproval = createContext<ApprovalPolicy>('ask');
@@ -34,25 +36,26 @@ export type SettingsCategory =
   | 'general'
   | 'appearance'
   | 'session'
+  | 'terminals'
   | 'executors'
   | 'setup'
   | 'shortcuts'
   | 'about';
 
-const SETTINGS_CATEGORIES: readonly { id: SettingsCategory; label: string; desc: string }[] = [
-  { id: 'general', label: '常规', desc: '管理当前工作目录、渠道中心与工作区窗口布局' },
-  { id: 'appearance', label: '外观', desc: '切换界面主题配色与工作区导航显示' },
-  { id: 'session', label: '会话与 Agent', desc: '配置默认会话权限、Agent 档位与模型来源' },
-  { id: 'executors', label: '下发器管理', desc: '查看已接入的执行器模板、档位评分并通过会话维护' },
-  { id: 'setup', label: '项目初始化', desc: '检测工作目录的规范文档、Git、工具挂载与本机运行环境' },
-  { id: 'shortcuts', label: '命令与快捷键', desc: '打开命令面板或查看全部工作区与窗口快捷键' },
-  { id: 'about', label: '关于', desc: '查看本机 L (MyAgent) 守护进程版本与运行状态' },
+const SETTINGS_CATEGORIES: readonly { id: SettingsCategory; label: string }[] = [
+  { id: 'general', label: '常规' },
+  { id: 'appearance', label: '外观' },
+  { id: 'session', label: '会话与 Agent' },
+  { id: 'terminals', label: '终端入口' },
+  { id: 'executors', label: '下发器管理' },
+  { id: 'setup', label: '项目初始化' },
+  { id: 'shortcuts', label: '命令与快捷键' },
+  { id: 'about', label: '关于' },
 ];
 
 const SKIN_OPTIONS: readonly {
   id: Skin;
   label: string;
-  desc: string;
   previewBg: string;
   previewSidebar: string;
   previewAccent: string;
@@ -61,7 +64,6 @@ const SKIN_OPTIONS: readonly {
   {
     id: SKIN_PAPER,
     label: '纸白',
-    desc: '经典浅色，高对比度清晰耐看',
     previewBg: '#ffffff',
     previewSidebar: '#f5f6fa',
     previewAccent: '#635bff',
@@ -70,7 +72,6 @@ const SKIN_OPTIONS: readonly {
   {
     id: SKIN_CELADON,
     label: '青瓷',
-    desc: '柔和青灰浅色，长时间阅读护眼',
     previewBg: '#f6faf8',
     previewSidebar: '#eaf3ef',
     previewAccent: '#2c8a72',
@@ -79,7 +80,6 @@ const SKIN_OPTIONS: readonly {
   {
     id: SKIN_NIGHT,
     label: '夜航',
-    desc: '低眩光深色，适合夜间专注开发',
     previewBg: '#161922',
     previewSidebar: '#10131a',
     previewAccent: '#818cf8',
@@ -95,6 +95,8 @@ function categoryIcon(id: SettingsCategory) {
       return <Sun size={15} />;
     case 'session':
       return <MessageSquare size={15} />;
+    case 'terminals':
+      return <Terminal size={15} />;
     case 'executors':
       return <Plug size={15} />;
     case 'setup':
@@ -339,7 +341,6 @@ export function SettingsPage({
             {category !== 'executors' && currentCategory && (
               <header className="ma-settings__page-head">
                 <h4 className="ma-settings__page-title">{currentCategory.label}</h4>
-                <p className="ma-settings__page-desc">{currentCategory.desc}</p>
               </header>
             )}
 
@@ -362,7 +363,7 @@ export function SettingsPage({
                       <span>管理供应商账号、余额、官方 API 与本机网关</span>
                     </div>
                     <Button size="sm" variant="secondary" icon={<Plug size={13} />} onClick={() => onOpenProviders('providers')}>
-                      打开渠道弹窗
+                      渠道中心
                     </Button>
                   </div>
 
@@ -415,7 +416,6 @@ export function SettingsPage({
                           </span>
                           <span className="ma-settings__skin-meta">
                             <strong>{opt.label}</strong>
-                            <span>{opt.desc}</span>
                           </span>
                         </button>
                       );
@@ -427,11 +427,13 @@ export function SettingsPage({
                   <div className="ma-settings__item">
                     <div className="ma-settings__item-info">
                       <strong>左侧导航栏</strong>
-                      <span>展开或收起工作区左侧导航栏（快捷键 Ctrl+B）</span>
                     </div>
-                    <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onToggleNav} title="Ctrl+B">
-                      {navCollapsed ? '展开导航' : '收起导航'}
-                    </Button>
+                    <div className="ma-settings__actions">
+                      <kbd>Ctrl+B</kbd>
+                      <Button size="sm" variant="secondary" disabled={!workspacePath} onClick={onToggleNav}>
+                        {navCollapsed ? '展开导航' : '收起导航'}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -466,7 +468,7 @@ export function SettingsPage({
 
                 <div className="ma-settings__card">
                   <div className="ma-settings__card-head">
-                    <strong>已有 Agent 与档位配置</strong>
+                    <strong>Agent 与档位</strong>
                     {(agentError !== '' || featureTierError !== '') && (
                       <Button
                         size="sm"
@@ -486,50 +488,57 @@ export function SettingsPage({
                   ) : agentOptions === null ? (
                     <p className="ma-settings__note">正在读取配置…</p>
                   ) : (
-                    <dl className="ma-settings__kv">
-                      <dt>默认档位</dt>
-                      <dd className="ma-settings__mono">{agentOptions.defaultTier || '未指定'}</dd>
-                      <dt>下发器管理档位</dt>
-                      <dd className="ma-settings__kv-inline">
-                        <select
-                          aria-label="下发器管理档位"
-                          className="ma-settings__select"
-                          disabled={featureTierSaving || tierNames.length === 0 || systemFeatures === null}
-                          value={executorAdminTier}
-                          onChange={(event) => void handleExecutorAdminTierChange(event.target.value)}
-                        >
-                          {executorAdminTier === '' && <option value="">未指定</option>}
-                          {executorAdminTier !== '' && !tierNames.includes(executorAdminTier) && (
-                            <option value={executorAdminTier}>{executorAdminTier}</option>
-                          )}
-                          {tierNames.map((name) => (
-                            <option key={name} value={name}>{name}</option>
-                          ))}
-                        </select>
-                        {featureTierSaving && <span className="ma-settings__note">保存中…</span>}
-                        {featureTierError !== '' && <span className="ma-settings__error">{featureTierError}</span>}
-                      </dd>
-                      <dt>已配置档位数</dt>
-                      <dd className="ma-settings__mono">{agentOptions.tiers.length}</dd>
-                      <dt>默认注入技能</dt>
-                      <dd>
-                        {agentOptions.defaultSkills.length === 0 ? (
-                          '无'
-                        ) : (
-                          <span className="ma-settings__tags">
-                            {agentOptions.defaultSkills.map((s) => (
-                              <Tag key={s} variant="neutral">{s}</Tag>
+                    <>
+                      <dl className="ma-settings__kv">
+                        <dt>默认档位</dt>
+                        <dd className="ma-settings__mono">{agentOptions.defaultTier || '未指定'}</dd>
+                        <dt>下发器管理档位</dt>
+                        <dd className="ma-settings__kv-inline">
+                          <select
+                            aria-label="下发器管理档位"
+                            className="ma-settings__select"
+                            disabled={featureTierSaving || tierNames.length === 0 || systemFeatures === null}
+                            value={executorAdminTier}
+                            onChange={(event) => void handleExecutorAdminTierChange(event.target.value)}
+                          >
+                            {executorAdminTier === '' && <option value="">未指定</option>}
+                            {executorAdminTier !== '' && !tierNames.includes(executorAdminTier) && (
+                              <option value={executorAdminTier}>{executorAdminTier}</option>
+                            )}
+                            {tierNames.map((name) => (
+                              <option key={name} value={name}>{name}</option>
                             ))}
-                          </span>
-                        )}
-                      </dd>
-                      <dt>默认工具策略</dt>
-                      <dd>{agentOptions.defaultTools.length === 0 ? '全部内置工具' : `${agentOptions.defaultTools.length} 项指定工具`}</dd>
-                    </dl>
+                          </select>
+                          {featureTierSaving && <span className="ma-settings__note">保存中…</span>}
+                          {featureTierError !== '' && <span className="ma-settings__error">{featureTierError}</span>}
+                        </dd>
+                      </dl>
+                      <details className="ma-settings__details">
+                        <summary>高级配置</summary>
+                        <dl className="ma-settings__kv">
+                          <dt>默认技能</dt>
+                          <dd>
+                            {agentOptions.defaultSkills.length === 0 ? (
+                              '无'
+                            ) : (
+                              <span className="ma-settings__tags">
+                                {agentOptions.defaultSkills.map((s) => (
+                                  <Tag key={s} variant="neutral">{s}</Tag>
+                                ))}
+                              </span>
+                            )}
+                          </dd>
+                          <dt>默认工具策略</dt>
+                          <dd>{agentOptions.defaultTools.length === 0 ? '全部内置工具' : `${agentOptions.defaultTools.length} 项指定工具`}</dd>
+                        </dl>
+                      </details>
+                    </>
                   )}
                 </div>
               </div>
             )}
+
+            {category === 'terminals' && <TerminalEntries />}
 
             {category === 'executors' && (
               <div className="ma-settings__section ma-settings__section--wide ma-settings__section--fill">
@@ -542,8 +551,12 @@ export function SettingsPage({
                 <div className="ma-settings__group">
                   <div className="ma-settings__item">
                     <div className="ma-settings__item-info">
-                      <strong>项目初始化与开发环境</strong>
-                      <span>检查当前目录的规范文档、Git、工具挂载与本机运行环境（仅在点击后执行检测）</span>
+                      {workspacePath ? (
+                        <>
+                          <strong className="ma-settings__mono">{workspacePath}</strong>
+                          <span>检查规范文档、Git、工具挂载与本机运行环境</span>
+                        </>
+                      ) : <strong>请先打开项目目录</strong>}
                     </div>
                     <Button
                       size="sm"
@@ -552,45 +565,23 @@ export function SettingsPage({
                       disabled={workspacePath === ''}
                       onClick={onOpenSetup}
                     >
-                      打开项目初始化…
+                      开始检查
                     </Button>
                   </div>
-                </div>
-                <div className="ma-settings__card">
-                  <div className="ma-settings__card-head">
-                    <strong>检测范围</strong>
-                  </div>
-                  <dl className="ma-settings__kv">
-                    <dt>目标工作目录</dt>
-                    <dd className="ma-settings__mono">{workspacePath || '尚未打开工作目录，请先选择项目目录'}</dd>
-                  </dl>
                 </div>
               </div>
             )}
 
             {category === 'shortcuts' && (
-              <div className="ma-settings__section">
-                <div className="ma-settings__group">
-                  <div className="ma-settings__item">
-                    <div className="ma-settings__item-info">
-                      <strong>命令面板</strong>
-                      <span>快速检索并执行工作区、视图与窗口操作（快捷键 Ctrl+P）</span>
-                    </div>
-                    <Button size="sm" variant="secondary" icon={<Command size={13} />} onClick={onOpenPalette}>
-                      打开命令面板…
-                    </Button>
-                  </div>
-
-                  <div className="ma-settings__item">
-                    <div className="ma-settings__item-info">
-                      <strong>快捷键帮助</strong>
-                      <span>查看全部全局、窗口分屏与会话快捷键（快捷键 ?）</span>
-                    </div>
-                    <Button size="sm" variant="secondary" icon={<Key size={13} />} onClick={onOpenHelp}>
-                      查看快捷键…
-                    </Button>
-                  </div>
-                </div>
+              <div className="ma-settings__group">
+                <button type="button" className="ma-settings__item" onClick={onOpenPalette}>
+                  <span className="ma-settings__actions"><Command size={14} />命令面板</span>
+                  <kbd>Ctrl+P</kbd>
+                </button>
+                <button type="button" className="ma-settings__item" onClick={onOpenHelp}>
+                  <span className="ma-settings__actions"><Key size={14} />快捷键帮助</span>
+                  <kbd>?</kbd>
+                </button>
               </div>
             )}
 
@@ -608,16 +599,17 @@ export function SettingsPage({
                   </div>
                   {aboutError !== '' && <p className="ma-settings__error">{aboutError}</p>}
                   {systemStatus && (
-                    <dl className="ma-settings__kv">
-                      <dt>服务端版本</dt>
-                      <dd className="ma-settings__mono">{systemStatus.version || '未知'}</dd>
-                      <dt>守护进程 PID</dt>
-                      <dd className="ma-settings__mono">{systemStatus.pid > 0 ? String(systemStatus.pid) : '—'}</dd>
-                      <dt>启动时间</dt>
-                      <dd className="ma-settings__mono">{formatStartedAt(systemStatus.startedAt)}</dd>
-                      <dt>数据目录</dt>
-                      <dd className="ma-settings__mono">{systemStatus.home || '—'}</dd>
-                    </dl>
+                    <details className="ma-settings__details">
+                      <summary>运行详情</summary>
+                      <dl className="ma-settings__kv">
+                        <dt>守护进程 PID</dt>
+                        <dd className="ma-settings__mono">{systemStatus.pid > 0 ? String(systemStatus.pid) : '—'}</dd>
+                        <dt>启动时间</dt>
+                        <dd className="ma-settings__mono">{formatStartedAt(systemStatus.startedAt)}</dd>
+                        <dt>数据目录</dt>
+                        <dd className="ma-settings__mono">{systemStatus.home || '—'}</dd>
+                      </dl>
+                    </details>
                   )}
                 </div>
               </div>

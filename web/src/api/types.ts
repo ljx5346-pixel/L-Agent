@@ -449,6 +449,8 @@ export const RPC_METHODS = {
   TerminalClose: 'terminal.close',
   TerminalRestart: 'terminal.restart',
   TerminalPresets: 'terminal.presets',
+  TerminalPresetSave: 'terminal.preset.save',
+  TerminalPresetSuggest: 'terminal.preset.suggest',
   TerminalSnapshot: 'terminal.snapshot',
 
   MainAgentOptions: 'main_agent.options',
@@ -2287,7 +2289,7 @@ export interface RpcMethodMap {
   'terminal.list': { params: TerminalListParams; result: TerminalListResult };
   'terminal.history': {
     params: { workspacePath: string; source: string; before?: HistoryCursor; since?: number };
-    result: { items: HistoryItem[]; warnings: string[]; next?: HistoryCursor };
+    result: { items: HistoryItem[]; warnings: string[]; next?: HistoryCursor; sources?: HistorySource[] };
   };
   'terminal.create': { params: TerminalCreateParams; result: TerminalMeta };
   'terminal.write': { params: TerminalWriteParams; result: Empty };
@@ -2295,6 +2297,8 @@ export interface RpcMethodMap {
   'terminal.close': { params: TerminalCloseParams; result: Empty };
   'terminal.restart': { params: TerminalRestartParams; result: TerminalMeta };
   'terminal.presets': { params: Empty; result: TerminalPresetsResult };
+  'terminal.preset.save': { params: TerminalPreset; result: Empty };
+  'terminal.preset.suggest': { params: { instruction: string; draft: TerminalPreset }; result: TerminalPreset };
   'terminal.snapshot': { params: TerminalSnapshotParams; result: TerminalSnapshotResult };
 
   'main_agent.options': { params: Empty; result: MainAgentOptionsResult };
@@ -2346,17 +2350,15 @@ export interface TerminalMeta {
 }
 
 export interface ToolConversation {
-  presetId: 'claude' | 'codex' | 'agy';
+  presetId: string;
   id: string;
   title: string;
   /** 工具索引中的最后更新时间，Unix 毫秒。 */
   updatedAt: number;
 }
 
-export type HistoryItem = ToolConversation | (Omit<ToolConversation, 'presetId'> & {
-  presetId: 'session';
-  status: SessionStatus;
-});
+export type HistoryItem = ToolConversation & { status?: SessionStatus };
+export type HistorySource = Pick<TerminalPreset, 'id' | 'name' | 'icon'>;
 
 export type HistoryCursor = Pick<HistoryItem, 'updatedAt' | 'presetId' | 'id'>;
 
@@ -2418,6 +2420,9 @@ export type TerminalPresetKind =
 
 /** 终端快捷启动项，来自 config.yaml 的 terminal.presets。 */
 export interface TerminalPreset {
+  history?: string;
+  visible: boolean;
+  icon: string;
   id: string;
   name: string;
   command: string;

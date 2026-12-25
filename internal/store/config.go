@@ -253,6 +253,12 @@ type TerminalConfig struct {
 
 // TerminalPresetConfig 是终端的一个启动预设，对应界面上的一键启动入口。
 type TerminalPresetConfig struct {
+	// History 留空按程序名识别，none 表示关闭历史关联。
+	History string `yaml:"history,omitempty"`
+	// Visible 未指定时仅工具出现在快速入口，旧版的 Shell 预设仍供终端内部使用。
+	Visible *bool `yaml:"visible,omitempty"`
+	// Icon 保存内置图标名或本地图片的数据地址。
+	Icon    string            `yaml:"icon,omitempty"`
 	ID      string            `yaml:"id"`
 	Name    string            `yaml:"name"`
 	Command string            `yaml:"command"`
@@ -956,9 +962,18 @@ func (f *ConfigFile) applyToNode(c Config) {
 		setScalar(n, "id", p.ID)
 		setScalar(n, "name", p.Name)
 		setScalar(n, "command", p.Command)
+		// 通用列表写入器会忽略空值，入口编辑时清空参数必须覆盖磁盘上的旧值。
+		if i, ok := findChild(n, "args"); ok && len(p.Args) == 0 && len(n.Content[i].Content) > 0 {
+			n.Content[i].Content = nil
+		}
 		setStringList(n, "args", p.Args)
 		setStringMap(n, "env", p.Env)
 		setScalar(n, "kind", p.Kind)
+		setScalar(n, "icon", p.Icon)
+		setScalar(n, "history", p.History)
+		if p.Visible != nil {
+			setBool(n, "visible", *p.Visible)
+		}
 	}
 
 	agentNode := mapChild(root, "main_agent")

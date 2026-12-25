@@ -1,5 +1,5 @@
 /**
- * 单个 CLI 工具（claude/codex）的登录账号条：紧凑展示已保存账号快照、支持一键切换与另存当前登录。
+ * 单个 CLI 工具（claude/codex）的登录账号条：紧凑展示已保存账号快照、支持一键切换与保存当前账号。
  */
 import { useCallback, useEffect, useState } from 'react';
 import { cliAccountsList, cliAccountsSave, cliAccountsSwitch } from '../../api/client';
@@ -111,7 +111,7 @@ export function CLIAccountsPanel({ tool }: CLIAccountsPanelProps) {
             onClick={() => setAdding(true)}
           >
             <Plus size={12} />
-            <span>另存当前登录</span>
+            <span>保存当前账号</span>
           </button>
         )}
       </div>

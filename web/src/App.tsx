@@ -121,7 +121,7 @@ import {
   type ToastItem,
   type ToastLevel,
 } from './components';
-import { AppShell, isTerminalTool, TerminalPicker, type NavId } from './layout/AppShell';
+import { AppShell, TerminalPicker, type NavId } from './layout/AppShell';
 import { useRecentHistory } from './layout/useRecentHistory';
 import { CommandPalette, type CommandId } from './layout/CommandPalette';
 import { DockWorkspace, type DockWorkspaceHandle } from './layout/DockWorkspace';
@@ -2693,7 +2693,7 @@ export function App() {
     [notify],
   );
 
-  const handleSelectNav = useCallback(async (kind: NavId, conversation?: ToolConversation) => {
+  const handleSelectNav = useCallback(async (kind: NavId, conversation?: ToolConversation, presetId?: string) => {
     const workspacePath = pathRef.current;
     if (!workspacePath) return;
     if (kind === 'design') {
@@ -2708,11 +2708,11 @@ export function App() {
         }));
         if (!meta) throw new Error('服务端未返回有效的会话信息');
         if (mountedRef.current && pathRef.current === workspacePath) openSessionPane(meta.id);
-      } else if (kind === 'terminal' || isTerminalTool(kind)) {
+      } else if (kind === 'terminal') {
         if (conversation) setResuming(true);
         // 新窗口尚无可测量的网格，零值让宿主使用默认行列数，挂载后由终端上报实际尺寸。
         const meta = parseTerminalMeta(await rpc(RPC_METHODS.TerminalCreate, {
-          workspacePath, presetId: kind === 'terminal' ? '' : kind,
+          workspacePath, presetId: presetId ?? conversation?.presetId ?? '',
           command: '', args: [], title: conversation?.title ?? '', cols: 0, rows: 0,
           resumeId: conversation?.id,
         }));
@@ -3740,7 +3740,7 @@ export function App() {
           <AppShell
             selected={focusedPane?.kind ?? null}
             history={history}
-            onResumeTool={(item) => void handleSelectNav(item.presetId, item)}
+            onResumeTool={(item) => void handleSelectNav('terminal', item)}
             resuming={resuming}
             activeSessionId={focusedPane?.kind === 'session' ? stringProp(focusedPane.props?.sessionId) : undefined}
             onOpenSession={showSessionPane}
@@ -3818,10 +3818,14 @@ export function App() {
       />
       {overlay === 'terminal' && (
         <TerminalPicker
+          onManage={() => {
+            setSettingsCategory('terminals');
+            setOverlay('settings');
+          }}
           onClose={() => setOverlay(null)}
           onSelect={(choice) => {
             setOverlay(null);
-            void handleSelectNav(choice);
+            void handleSelectNav('terminal', undefined, choice);
           }}
         />
       )}

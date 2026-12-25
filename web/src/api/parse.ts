@@ -1322,6 +1322,9 @@ export function parseTerminalPreset(value: unknown): TerminalPreset | null {
     args: readStringList(rec?.args),
     env,
     kind: readTerminalPresetKind(rec?.kind, command),
+    visible: readBoolean(rec?.visible) ?? rec?.kind === 'tool',
+    icon: readString(rec?.icon) || id,
+    history: readString(rec?.history) ?? '',
   };
 }
 

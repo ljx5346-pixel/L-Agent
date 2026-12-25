@@ -1,7 +1,5 @@
 import type { ReactNode } from 'react';
-import agyLogo from '../assets/tools/agy.png';
-import claudeLogo from '../assets/tools/claude.svg';
-import chatGPTLogo from '../assets/tools/chatgpt.svg';
+import { TerminalIcon, useTerminalEntries } from './TerminalEntries';
 import type { useRecentHistory } from './useRecentHistory';
 import {
   Activity,
@@ -29,15 +27,7 @@ import type { StatusField, ToolConversation } from '../api/types';
 import type { PaneKind, WorkspaceLayoutMode } from './layoutState';
 import './layout.css';
 
-const TERMINAL_LABELS = { terminal: '普通终端', claude: 'Claude Code', agy: 'agy', codex: 'Codex' } as const;
-type TerminalChoice = keyof typeof TERMINAL_LABELS;
-type ToolId = Exclude<TerminalChoice, 'terminal'>;
-const TOOL_LOGOS: Record<ToolId, string> = { agy: agyLogo, claude: claudeLogo, codex: chatGPTLogo };
-export type NavId = PaneKind | ToolId;
-
-export function isTerminalTool(id: unknown): id is ToolId {
-  return typeof id === 'string' && id !== 'terminal' && Object.hasOwn(TERMINAL_LABELS, id);
-}
+export type NavId = PaneKind;
 
 export interface NavItem {
   id: NavId;
@@ -67,10 +57,6 @@ function renderNavIcon(id: NavId): ReactNode {
       return <Layers size={16} />;
     case 'design':
       return <Design size={16} />;
-    case 'claude':
-    case 'agy':
-    case 'codex':
-      return <img src={TOOL_LOGOS[id]} width={20} height={20} alt="" draggable={false} />;
     case 'terminal':
       return <Terminal size={16} />;
     case 'automation':
@@ -84,30 +70,38 @@ function renderNavIcon(id: NavId): ReactNode {
   }
 }
 
-export function TerminalPicker({ onSelect, onClose }: {
-  onSelect: (choice: TerminalChoice) => void;
+export function TerminalPicker({ onSelect, onClose, onManage }: {
+  onSelect: (id: string) => void;
   onClose: () => void;
+  onManage: () => void;
 }) {
+  const { items, loading, error } = useTerminalEntries();
+  const choices = items.filter((item) => item.visible);
   return (
     <div className="ma-scrim" onClick={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
-      <section className="ma-overlay ma-terminal-picker" role="dialog" aria-modal aria-label="选择终端打开方式">
+      <section className="ma-overlay ma-terminal-picker" role="dialog" aria-modal aria-label="打开终端">
         <header className="ma-overlay__header">
-          <h3 className="ma-overlay__title">选择终端打开方式</h3>
+          <h3 className="ma-overlay__title">打开终端</h3>
+          <button type="button" className="ma-overlay__close ma-terminal-picker__manage" aria-label="管理终端入口" title="管理终端入口" onClick={onManage}>
+            <Settings size={15} />
+          </button>
           <button type="button" className="ma-overlay__close" aria-label="关闭" onClick={onClose}>
             <X size={15} />
           </button>
         </header>
         <div className="ma-overlay__body">
-          {(Object.keys(TERMINAL_LABELS) as TerminalChoice[]).map((choice) => (
-            <button key={choice} type="button" className="ma-terminal-picker__item"
-              autoFocus={choice === 'terminal'} onClick={() => onSelect(choice)}>
-              {renderNavIcon(choice)}
-              <span>{TERMINAL_LABELS[choice]}</span>
+          {choices.map((choice, index) => (
+            <button key={choice.id} type="button" className="ma-terminal-picker__item" autoFocus={index === 0}
+              onClick={() => onSelect(choice.id)}>
+              <TerminalIcon icon={choice.icon} />
+              <span>{choice.name}</span>
               <ChevronRight size={14} />
             </button>
           ))}
+          {!loading && !error && !choices.length && <button type="button" className="ma-terminal-picker__item" onClick={onManage}>添加终端入口</button>}
+          {error && <span role="alert">{error}</span>}
         </div>
       </section>
     </div>
@@ -316,10 +310,7 @@ export function AppShell({
                   <strong>最近对话</strong>
                   <select aria-label="对话来源" value={source} onChange={(event) => setSource(event.target.value)}>
                     <option value="">全部</option>
-                    <option value="session">L</option>
-                    <option value="claude">Claude</option>
-                    <option value="codex">Codex</option>
-                    <option value="agy">agy</option>
+                    {history.sources.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
                   </select>
                   <button type="button" title="刷新最近对话" aria-label="刷新最近对话" disabled={history.busy} onClick={history.refresh}>
                     <RefreshCw size={13} />
@@ -338,12 +329,13 @@ export function AppShell({
                   )}
                   {conversations.map((item) => {
                     const tool = item.presetId === 'session' ? null : item.presetId;
-                    const label = tool ? TERMINAL_LABELS[tool] : 'L';
+                    const entry = history.sources.find((option) => option.id === item.presetId);
+                    const label = entry?.name ?? item.presetId;
                     const active = !tool && item.id === activeSessionId;
                     const title = item.title.trim() && item.title !== item.id
                       ? item.title : `会话 · ${new Date(item.updatedAt).toLocaleString()}`;
                     return (
-                      <button type="button" key={`${label}:${item.id}`}
+                      <button type="button" key={`${item.presetId}:${item.id}`}
                         disabled={!!tool && resuming}
                         className={`ma-shell__nav-item${active ? ' ma-shell__nav-item--selected' : ''}`}
                         aria-current={active ? 'page' : undefined}
@@ -352,7 +344,7 @@ export function AppShell({
                         <span className="ma-shell__nav-label">{title}</span>
                         <span className="ma-shell__recent-meta">
                           <span className="ma-shell__recent-source">
-                            {item.presetId === 'session' ? <AgentMark size={16} /> : renderNavIcon(item.presetId)}
+                            {item.presetId === 'session' ? <AgentMark size={16} /> : <TerminalIcon icon={entry?.icon ?? 'terminal'} />}
                             {label}
                           </span>
                           <span>{recentTime(item.updatedAt)}</span>

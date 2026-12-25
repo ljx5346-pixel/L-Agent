@@ -295,15 +295,17 @@ var (
 	MigrateRun     = Method[MigrateRunParams, MigrateRunResult]{"migrate.run"}
 
 	// M4：内置终端与主Agent 选项。
-	TerminalList     = Method[TerminalListParams, TerminalListResult]{"terminal.list"}
-	TerminalHistory  = Method[TerminalHistoryParams, TerminalHistoryResult]{"terminal.history"}
-	TerminalCreate   = Method[TerminalCreateParams, TerminalMeta]{"terminal.create"}
-	TerminalWrite    = Method[TerminalWriteParams, Empty]{"terminal.write"}
-	TerminalResize   = Method[TerminalResizeParams, Empty]{"terminal.resize"}
-	TerminalClose    = Method[TerminalCloseParams, Empty]{"terminal.close"}
-	TerminalRestart  = Method[TerminalRestartParams, TerminalMeta]{"terminal.restart"}
-	TerminalPresets  = Method[Empty, TerminalPresetsResult]{"terminal.presets"}
-	TerminalSnapshot = Method[TerminalSnapshotParams, TerminalSnapshotResult]{"terminal.snapshot"}
+	TerminalList          = Method[TerminalListParams, TerminalListResult]{"terminal.list"}
+	TerminalHistory       = Method[TerminalHistoryParams, TerminalHistoryResult]{"terminal.history"}
+	TerminalCreate        = Method[TerminalCreateParams, TerminalMeta]{"terminal.create"}
+	TerminalWrite         = Method[TerminalWriteParams, Empty]{"terminal.write"}
+	TerminalResize        = Method[TerminalResizeParams, Empty]{"terminal.resize"}
+	TerminalClose         = Method[TerminalCloseParams, Empty]{"terminal.close"}
+	TerminalRestart       = Method[TerminalRestartParams, TerminalMeta]{"terminal.restart"}
+	TerminalPresets       = Method[Empty, TerminalPresetsResult]{"terminal.presets"}
+	TerminalPresetSave    = Method[TerminalPreset, Empty]{"terminal.preset.save"}
+	TerminalPresetSuggest = Method[TerminalSuggestion, TerminalPreset]{"terminal.preset.suggest"}
+	TerminalSnapshot      = Method[TerminalSnapshotParams, TerminalSnapshotResult]{"terminal.snapshot"}
 
 	MainAgentOptions = Method[Empty, MainAgentOptionsResult]{"main_agent.options"}
 
@@ -2289,10 +2291,18 @@ type ToolConversation struct {
 	UpdatedAt int64 `json:"updatedAt"`
 }
 
+type TerminalHistorySource struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Icon string `json:"icon"`
+}
+
 type TerminalHistoryResult struct {
-	Next     *HistoryCursor     `json:"next,omitempty"`
-	Items    []ToolConversation `json:"items"`
-	Warnings []string           `json:"warnings"`
+	// 仅首页附带可筛选的启动入口，翻页复用首页的图标。
+	Sources  []TerminalHistorySource `json:"sources,omitempty"`
+	Next     *HistoryCursor          `json:"next,omitempty"`
+	Items    []ToolConversation      `json:"items"`
+	Warnings []string                `json:"warnings"`
 }
 
 // TerminalCreateParams 是 terminal.create 的参数。
@@ -2335,8 +2345,18 @@ type TerminalRestartParams struct {
 	TermID string `json:"termId"`
 }
 
-// TerminalPreset 是终端快捷启动项，来自 config.yaml 的 terminal.presets。
+// TerminalSuggestion 仅生成可编辑草稿，不保存或启动程序。
+type TerminalSuggestion struct {
+	Instruction string         `json:"instruction"`
+	Draft       TerminalPreset `json:"draft"`
+}
+
+// TerminalPreset 是终端快捷启动项。
 type TerminalPreset struct {
+	// History 为空时由服务按程序名选择历史来源。
+	History string            `json:"history,omitempty"`
+	Visible bool              `json:"visible"`
+	Icon    string            `json:"icon"`
 	ID      string            `json:"id"`
 	Name    string            `json:"name"`
 	Command string            `json:"command"`

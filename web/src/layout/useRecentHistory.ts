@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { rpc } from '../api/client';
 import { errorText } from '../api/parse';
-import { RPC_METHODS, type HistoryCursor, type HistoryItem, type SessionMeta } from '../api/types';
+import { RPC_METHODS, type HistoryCursor, type HistoryItem, type HistorySource, type SessionMeta } from '../api/types';
 import { hasSessionContent } from '../views/sessionList';
 
 interface HistoryActions {
@@ -32,12 +32,19 @@ function mergeHistory(current: HistoryItem[], incoming: HistoryItem[]): HistoryI
 
 export function useRecentHistory(workspacePath: string, reloadToken: number) {
   const [source, setSource] = useState('');
+  const [sources, setSources] = useState<HistorySource[]>([]);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const reset = () => setRevision((value) => value + 1);
+    window.addEventListener('terminal-presets-changed', reset);
+    return () => window.removeEventListener('terminal-presets-changed', reset);
+  }, []);
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [hasMore, setHasMore] = useState(false);
   const actions = useRef<HistoryActions | null>(null);
-  const key = JSON.stringify([workspacePath, source]);
+  const key = JSON.stringify([workspacePath, source, revision]);
   const [loadedKey, setLoadedKey] = useState('');
 
   useEffect(() => {
@@ -71,6 +78,10 @@ export function useRecentHistory(workspacePath: string, reloadToken: number) {
         do {
           const page = await rpc(RPC_METHODS.TerminalHistory, { workspacePath, source, before, since }, { signal });
           if (signal.aborted) return;
+          if (page.sources) {
+            setSources(page.sources);
+            if (source && !page.sources.some((item) => item.id === source)) setSource('');
+          }
           setError(page.warnings.join('\n'));
           if (page.items.length) {
             latest = Math.max(latest, page.items[0]!.updatedAt);
@@ -129,7 +140,7 @@ export function useRecentHistory(workspacePath: string, reloadToken: number) {
   }, [reloadToken]);
 
   return {
-    key, source, setSource, busy, error, hasMore, items: loadedKey === key ? items : [],
+    key, sources, source, setSource, busy, error, hasMore, items: loadedKey === key ? items : [],
     more: () => actions.current?.more(),
     refresh: () => actions.current?.refresh(),
     actions,

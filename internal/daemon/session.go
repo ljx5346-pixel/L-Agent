@@ -799,6 +799,7 @@ func (s *sessionService) notifyStatus() {
 func (s *sessionService) RegisterRPC(r *rpc.Router) {
 	rpc.Register(r, api.SessionSuggestions, s.suggestions)
 	rpc.Register(r, api.WorkspaceSetup, s.workspaceSetup)
+	rpc.Register(r, api.TerminalPresetSuggest, s.suggestTerminalPreset)
 	rpc.Register(r, api.SessionList, func(ctx context.Context, _ *rpc.Conn, p api.SessionListParams) (api.SessionListResult, error) {
 		if strings.TrimSpace(p.WorkspacePath) == "" {
 			return api.SessionListResult{}, rpc.InvalidParams("workspacePath 不能为空")

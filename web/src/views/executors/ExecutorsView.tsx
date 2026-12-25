@@ -39,6 +39,7 @@ import {
 } from '../../api/types';
 import {
   Button,
+  ChevronRight,
   Cpu,
   Design,
   Layers,
@@ -63,6 +64,19 @@ import { CLIAccountsPanel } from './CLIAccountsPanel';
 const CLI_ACCOUNT_SWITCHABLE_TOOLS = new Set(['claude', 'codex']);
 
 const DEFAULT_ADMIN_SESSION_ID = 'executor-admin';
+
+const PRICE_HINT = '相对单价，数值越低，成本越低';
+const QUOTA_HINT = '单个模型的相对额度上限，数值越高，可用量越大';
+const SCORE_COLUMNS = [
+  { key: 'intelligenceIndex', label: '智能', hint: '智能指数，综合能力评分' },
+  { key: 'sweAtlasQna', label: 'SWE', hint: 'SWE-Atlas QnA，软件工程问答评分' },
+  { key: 'terminalBench', label: 'TB', hint: 'Terminal-Bench，终端任务评分' },
+  { key: 'frontierCode', label: 'FC', hint: 'FrontierCode，编程能力评分' },
+] as const;
+
+function revealEditor(editor: HTMLDivElement | null) {
+  editor?.scrollIntoView({ block: 'nearest' });
+}
 
 const QUICK_PROMPTS = [
   '列出当前已接入的下发器，指出缺少评分的档位',
@@ -190,6 +204,11 @@ function parseHostGroups(raw: unknown): ExecutorHostGroup[] {
   return groups;
 }
 
+function readinessOrder(tier: ExecutorTierItem) {
+  if (tier.readiness === EXECUTOR_READINESS_READY) return 0;
+  return tier.readiness === EXECUTOR_READINESS_STOPPED ? 2 : 1;
+}
+
 export interface ExecutorsViewProps {
   onNotify?: (title: string, body: string) => void;
 }
@@ -200,6 +219,8 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState('');
   const [togglingKey, setTogglingKey] = useState('');
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [showScores, setShowScores] = useState(false);
   const [draft, setDraft] = useState<TierDraft | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [deletingKey, setDeletingKey] = useState('');
@@ -310,13 +331,14 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
         setRunning(true);
       } else if (ev.type === 'turn.end') {
         setRunning(false);
+        void loadList();
       }
     });
     return () => {
       offStream();
       offEvent();
     };
-  }, []);
+  }, [loadList]);
 
   useEffect(() => {
     const el = flowRef.current;
@@ -541,17 +563,23 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
     }
   }, []);
 
-  const allTemplates = hosts.flatMap((group) => group.templates);
+  // 新接入但还没录入档位的工具排在已启用与全部停用的组之间。
+  const allTemplates = hosts.flatMap((group) => group.templates).map((tpl) => {
+    const enabledCount = tpl.tiers.filter((tier) => tier.readiness === EXECUTOR_READINESS_READY).length;
+    return {
+      ...tpl,
+      enabledCount,
+      order: enabledCount ? 0 : tpl.tiers.length ? 2 : 1,
+      tiers: [...tpl.tiers].sort((a, b) => readinessOrder(a) - readinessOrder(b)),
+    };
+  }).sort((a, b) => a.order - b.order);
   const totalTiers = allTemplates.reduce((sum, tpl) => sum + tpl.tiers.length, 0);
-  const readyTiers = allTemplates.reduce(
-    (sum, tpl) => sum + tpl.tiers.filter((item) => item.readiness === EXECUTOR_READINESS_READY).length,
-    0,
-  );
+  const readyTiers = allTemplates.reduce((sum, tpl) => sum + tpl.enabledCount, 0);
   const hasSessionMessages =
     flow.items.length > 0 || flow.approvals.length > 0 || flow.questions.length > 0 || flow.turnActive;
 
-  const renderDraftForm = (activeDraft: TierDraft) => (
-    <div className="ma-executors__editor">
+  const renderDraftForm = (activeDraft: TierDraft, example?: string) => (
+    <div ref={revealEditor} className="ma-executors__editor">
       <div className="ma-executors__editor-grid">
         {activeDraft.isNew && (
           <label className="ma-executors__field ma-executors__field--wide">
@@ -566,28 +594,27 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
           </label>
         )}
         <label className="ma-executors__field ma-executors__field--full">
-          <span>执行坐标</span>
+          <span>启动命令{example && <small>例如 {example}</small>}</span>
           <input
             type="text"
             autoFocus={!activeDraft.isNew}
-            placeholder="例如 codex -m gpt-6.3-astra"
             value={activeDraft.coord}
             onChange={(e) => setDraft({ ...activeDraft, coord: e.target.value })}
           />
         </label>
         <label className="ma-executors__field">
-          <span>状态</span>
+          <span title="禁用和停用都不参与选型，停用会在列表中额外标记">状态</span>
           <select
             value={activeDraft.readiness}
             onChange={(e) => setDraft({ ...activeDraft, readiness: e.target.value })}
           >
             <option value={EXECUTOR_READINESS_READY}>启用</option>
-            <option value={EXECUTOR_READINESS_DISABLED}>禁用</option>
-            <option value={EXECUTOR_READINESS_STOPPED}>停用</option>
+            <option value={EXECUTOR_READINESS_DISABLED}>禁用（暂不可用）</option>
+            <option value={EXECUTOR_READINESS_STOPPED}>停用（列表标记）</option>
           </select>
         </label>
         <label className="ma-executors__field">
-          <span>单价</span>
+          <span title={PRICE_HINT}>单价</span>
           <input
             type="number"
             value={activeDraft.price}
@@ -595,53 +622,25 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
           />
         </label>
         <label className="ma-executors__field">
-          <span>额度</span>
+          <span title={QUOTA_HINT}>额度</span>
           <input
             type="number"
             value={activeDraft.tokenQuota}
             onChange={(e) => setDraft({ ...activeDraft, tokenQuota: e.target.value })}
           />
         </label>
-        <label className="ma-executors__field">
-          <span>智能</span>
-          <input
-            type="number"
-            step="0.1"
-            placeholder="—"
-            value={activeDraft.intelligenceIndex}
-            onChange={(e) => setDraft({ ...activeDraft, intelligenceIndex: e.target.value })}
-          />
-        </label>
-        <label className="ma-executors__field">
-          <span>SWE-Atlas</span>
-          <input
-            type="number"
-            step="0.1"
-            placeholder="—"
-            value={activeDraft.sweAtlasQna}
-            onChange={(e) => setDraft({ ...activeDraft, sweAtlasQna: e.target.value })}
-          />
-        </label>
-        <label className="ma-executors__field">
-          <span>Terminal</span>
-          <input
-            type="number"
-            step="0.1"
-            placeholder="—"
-            value={activeDraft.terminalBench}
-            onChange={(e) => setDraft({ ...activeDraft, terminalBench: e.target.value })}
-          />
-        </label>
-        <label className="ma-executors__field">
-          <span>Frontier</span>
-          <input
-            type="number"
-            step="0.1"
-            placeholder="—"
-            value={activeDraft.frontierCode}
-            onChange={(e) => setDraft({ ...activeDraft, frontierCode: e.target.value })}
-          />
-        </label>
+        {SCORE_COLUMNS.map(({ key, label, hint }) => (
+          <label key={key} className="ma-executors__field">
+            <span title={hint}>{label}</span>
+            <input
+              type="number"
+              step="0.1"
+              placeholder="—"
+              value={activeDraft[key]}
+              onChange={(e) => setDraft({ ...activeDraft, [key]: e.target.value })}
+            />
+          </label>
+        ))}
       </div>
       <div className="ma-executors__editor-actions">
         {!activeDraft.isNew && (
@@ -676,7 +675,10 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
             role="tab"
             aria-selected={activeTab === 'list'}
             className={['ma-executors__tab', activeTab === 'list' ? 'ma-executors__tab--active' : ''].filter(Boolean).join(' ')}
-            onClick={() => setActiveTab('list')}
+            onClick={() => {
+              if (activeTab !== 'list') void loadList();
+              setActiveTab('list');
+            }}
           >
             <Layers size={13} aria-hidden="true" />
             <span>模型与档位</span>
@@ -697,6 +699,17 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
         <div className="ma-executors__toolbar">
           {activeTab === 'list' ? (
             <>
+              <button
+                type="button"
+                className="ma-executors__add-tier"
+                aria-expanded={showScores}
+                onClick={() => {
+                  if (!showScores && !expanded.length) setExpanded(allTemplates.filter((tpl) => tpl.tiers.length).map((tpl) => tpl.name));
+                  setShowScores(!showScores);
+                }}
+              >
+                {showScores ? '收起评分' : '显示评分'}
+              </button>
               <span className="ma-executors__summary">{`${readyTiers} / ${totalTiers} 已启用`}</span>
               <Button
                 size="sm"
@@ -734,107 +747,115 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
           )}
 
           {allTemplates.map((tpl) => {
-            const enabledCount = tpl.tiers.filter((t) => t.readiness === EXECUTOR_READINESS_READY).length;
+            const open = expanded.includes(tpl.name);
             const isAddingHere = draft?.isNew && draft.templateName === tpl.name;
             return (
               <article key={tpl.name} className="ma-executors__card">
                 <div className="ma-executors__card-head">
-                  <div className="ma-executors__card-title">
-                    <strong>{tpl.name}</strong>
-                    {tpl.wsl && <Tag variant="accent">WSL</Tag>}
-                    <span className="ma-executors__card-count">{`${enabledCount}/${tpl.tiers.length}`}</span>
-                  </div>
                   <button
                     type="button"
-                    className="ma-executors__add-tier"
-                    onClick={() => openNewTier(tpl.name)}
+                    className="ma-executors__card-title"
+                    aria-expanded={open}
+                    onClick={() => setExpanded((names) => open ? names.filter((name) => name !== tpl.name) : [...names, tpl.name])}
                   >
-                    <Plus size={12} />
-                    <span>添加模型</span>
+                    <ChevronRight size={14} aria-hidden="true" />
+                    <strong>{tpl.name}</strong>
+                    {tpl.wsl && !/\bwsl\b/i.test(tpl.name) && <Tag variant="accent">WSL</Tag>}
+                    <span className="ma-executors__card-count">{tpl.tiers.length ? `${tpl.enabledCount}/${tpl.tiers.length} 已启用` : '暂无模型'}</span>
                   </button>
+                  {open && (
+                    <button type="button" className="ma-executors__add-tier" onClick={() => openNewTier(tpl.name)}>
+                      <Plus size={12} />
+                      <span>添加模型</span>
+                    </button>
+                  )}
                 </div>
+                {open && (
+                  <>
+                    {isAddingHere && draft && renderDraftForm(
+                      draft,
+                      tpl.tiers.find((tier) => tier.coord)?.coord || tpl.command,
+                    )}
 
-                {isAddingHere && draft && renderDraftForm(draft)}
-
-                {tpl.tiers.length === 0 ? (
-                  <p className="ma-executors__empty-inline">暂无模型档位</p>
-                ) : (
-                  <div className="ma-executors__list">
-                    <div className="ma-executors__list-head" aria-hidden="true">
-                      <span>模型</span>
-                      <span className="ma-executors__num">单价</span>
-                      <span className="ma-executors__num">额度</span>
-                      <span className="ma-executors__num">智能</span>
-                      <span className="ma-executors__num">SWE</span>
-                      <span className="ma-executors__num">TB</span>
-                      <span className="ma-executors__num">FC</span>
-                      <span className="ma-executors__ops-head">操作</span>
-                    </div>
-                    {tpl.tiers.map((row) => {
-                      const rowKey = `${tpl.name}::${row.tierName}`;
-                      const enabled = row.readiness === EXECUTOR_READINESS_READY;
-                      const isEditing =
-                        draft !== null &&
-                        !draft.isNew &&
-                        draft.templateName === tpl.name &&
-                        draft.tierName === row.tierName;
-                      const busy = togglingKey === rowKey;
-                      return (
-                        <Fragment key={rowKey}>
-                          <div
-                            className={[
-                              'ma-executors__row',
-                              !enabled ? 'ma-executors__row--disabled' : '',
-                              isEditing ? 'ma-executors__row--editing' : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' ')}
-                          >
-                            <div className="ma-executors__model-name" title={row.coord || undefined}>
-                              <span>{row.tierName}</span>
-                              {row.readiness === EXECUTOR_READINESS_STOPPED && (
-                                <span className="ma-executors__stopped-pill">停用</span>
-                              )}
-                            </div>
-                            <span className="ma-executors__num">{row.price}</span>
-                            <span className="ma-executors__num">{row.tokenQuota}</span>
-                            <span className="ma-executors__num">{formatScore(row.intelligenceIndex)}</span>
-                            <span className="ma-executors__num">{formatScore(row.sweAtlasQna)}</span>
-                            <span className="ma-executors__num">{formatScore(row.terminalBench)}</span>
-                            <span className="ma-executors__num">{formatScore(row.frontierCode)}</span>
-                            <div className="ma-executors__ops">
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={enabled}
-                                aria-label={`${enabled ? '禁用' : '启用'} ${row.tierName}`}
-                                title={enabled ? '点击禁用' : '点击启用'}
-                                disabled={busy}
-                                className={['ma-switch', enabled ? 'ma-switch--on' : ''].filter(Boolean).join(' ')}
-                                onClick={() => void handleToggleReadiness(tpl.name, row)}
+                    {tpl.tiers.length === 0 ? (
+                      <p className="ma-executors__empty-inline">暂无模型档位</p>
+                    ) : (
+                      <div className="ma-executors__list" data-scores={showScores}>
+                        <div className="ma-executors__list-head">
+                          <span>模型</span>
+                          <span className="ma-executors__num" title={PRICE_HINT}>单价</span>
+                          <span className="ma-executors__num" title={QUOTA_HINT}>额度</span>
+                          {showScores && SCORE_COLUMNS.map(({ key, label, hint }) => (
+                            <span key={key} className="ma-executors__num" title={hint}>{label}</span>
+                          ))}
+                          <span className="ma-executors__ops-head">操作</span>
+                        </div>
+                        {tpl.tiers.map((row) => {
+                          const rowKey = `${tpl.name}::${row.tierName}`;
+                          const enabled = row.readiness === EXECUTOR_READINESS_READY;
+                          const isEditing =
+                            draft !== null &&
+                            !draft.isNew &&
+                            draft.templateName === tpl.name &&
+                            draft.tierName === row.tierName;
+                          const busy = togglingKey === rowKey;
+                          return (
+                            <Fragment key={rowKey}>
+                              <div
+                                className={[
+                                  'ma-executors__row',
+                                  !enabled ? 'ma-executors__row--disabled' : '',
+                                  isEditing ? 'ma-executors__row--editing' : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' ')}
                               >
-                                <span className="ma-switch__thumb" />
-                              </button>
-                              <button
-                                type="button"
-                                className={['ma-executors__icon-btn', isEditing ? 'ma-executors__icon-btn--active' : ''].filter(Boolean).join(' ')}
-                                aria-label={`编辑 ${row.tierName}`}
-                                title="编辑模型参数"
-                                onClick={() => (isEditing ? setDraft(null) : openEdit(tpl.name, row))}
-                              >
-                                <Design size={13} />
-                              </button>
-                            </div>
-                          </div>
-                          {isEditing && draft && renderDraftForm(draft)}
-                        </Fragment>
-                      );
-                    })}
-                  </div>
-                )}
+                                <div className="ma-executors__model-name" title={row.coord || undefined}>
+                                  <span>{row.tierName}</span>
+                                  {row.readiness === EXECUTOR_READINESS_STOPPED && (
+                                    <span className="ma-executors__stopped-pill">停用</span>
+                                  )}
+                                </div>
+                                <span className="ma-executors__num">{row.price}</span>
+                                <span className="ma-executors__num">{row.tokenQuota}</span>
+                                {showScores && SCORE_COLUMNS.map(({ key }) => (
+                                  <span key={key} className="ma-executors__num">{formatScore(row[key])}</span>
+                                ))}
+                                <div className="ma-executors__ops">
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={enabled}
+                                    aria-label={`${enabled ? '禁用' : '启用'} ${row.tierName}`}
+                                    title={enabled ? '点击禁用' : '点击启用'}
+                                    disabled={busy}
+                                    className={['ma-switch', enabled ? 'ma-switch--on' : ''].filter(Boolean).join(' ')}
+                                    onClick={() => void handleToggleReadiness(tpl.name, row)}
+                                  >
+                                    <span className="ma-switch__thumb" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={['ma-executors__icon-btn', isEditing ? 'ma-executors__icon-btn--active' : ''].filter(Boolean).join(' ')}
+                                    aria-label={`编辑 ${row.tierName}`}
+                                    title="编辑模型参数"
+                                    onClick={() => (isEditing ? setDraft(null) : openEdit(tpl.name, row))}
+                                  >
+                                    <Design size={13} />
+                                  </button>
+                                </div>
+                              </div>
+                              {isEditing && draft && renderDraftForm(draft)}
+                            </Fragment>
+                          );
+                        })}
+                      </div>
+                    )}
 
-                {CLI_ACCOUNT_SWITCHABLE_TOOLS.has(tpl.name) && (
-                  <CLIAccountsPanel tool={tpl.name} />
+                    {CLI_ACCOUNT_SWITCHABLE_TOOLS.has(tpl.name) && (
+                      <CLIAccountsPanel tool={tpl.name} />
+                    )}
+                  </>
                 )}
               </article>
             );
@@ -855,8 +876,6 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                 <div className="ma-executors__session-icon" aria-hidden="true">
                   <Cpu size={20} />
                 </div>
-                <strong>下发器管理会话</strong>
-                <p>用自然语言接入新的外部 CLI 下发器、核查缺分档位或更新榜单评分。</p>
                 <div className="ma-executors__prompts">
                   {QUICK_PROMPTS.map((prompt) => (
                     <button

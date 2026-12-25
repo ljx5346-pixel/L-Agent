@@ -21,6 +21,7 @@ const (
 	ToolTrialRunTier        = "trial_run_tier"
 	ToolWriteExecutorConfig = "write_executor_config"
 	ToolUpdateScoreEntry    = "update_score_entry"
+	ToolListExecutors       = "list_executors"
 )
 
 // 与 internal/store/executor.go 对齐的枚举取值；本包不依赖 internal/store，在此镜像定义。
@@ -140,6 +141,8 @@ type TrialRunTierResult struct {
 // 本包仅依赖 internal/llm 与 internal/session，不能引用 internal/executor（反向依赖本包）或 internal/store，
 // 故由调用方（如 internal/api）注入对接实现。
 type ExecutorAdminDeps struct {
+	// ListExecutors 仅读取模板概览和评分，排除运行环境变量和任务参数。
+	ListExecutors func(context.Context) (string, error)
 	// ProbeHelp 探测外部 CLI 的 --version 与 --help 原文；为 nil 时直接调用本机可执行文件。
 	ProbeHelp func(ctx context.Context, toolName string) (ProbeHelpResult, error)
 	// TrialRunExecutor 使用候选模板走 executor.RunExternal 跑最小无副作用任务，原样返回 ExternalOutcome。
@@ -154,7 +157,7 @@ type ExecutorAdminDeps struct {
 	UpdateScoreEntry func(ctx context.Context, entry ExecutorScoreInput) (ExecutorScoreInput, error)
 }
 
-// ExecutorAdminToolNames 返回下发器管理工具集注册的全部 5 个工具名。
+// ExecutorAdminToolNames 返回下发器管理工具集注册的全部工具名。
 func ExecutorAdminToolNames() []string {
 	return []string{
 		ToolProbeHelp,
@@ -162,10 +165,13 @@ func ExecutorAdminToolNames() []string {
 		ToolTrialRunTier,
 		ToolWriteExecutorConfig,
 		ToolUpdateScoreEntry,
+		ToolListExecutors,
+		ToolWebSearch,
+		ToolWebFetch,
 	}
 }
 
-// ExecutorAdminTools 构造下发器管理会话专用的 5 个工具实例。
+// ExecutorAdminTools 构造下发器管理会话专用的工具实例。
 func ExecutorAdminTools(deps ExecutorAdminDeps) []Tool {
 	return []Tool{
 		&probeHelpTool{deps: deps},
@@ -173,10 +179,13 @@ func ExecutorAdminTools(deps ExecutorAdminDeps) []Tool {
 		&trialRunTierTool{deps: deps},
 		&writeExecutorConfigTool{deps: deps},
 		&updateScoreEntryTool{deps: deps},
+		listExecutorsTool{deps: deps},
+		webSearchTool{},
+		webFetchTool{},
 	}
 }
 
-// RegisterExecutorAdminTools 将下发器管理会话专用的 5 个工具注册到指定注册表。
+// RegisterExecutorAdminTools 将下发器管理会话专用的工具注册到指定注册表。
 func RegisterExecutorAdminTools(reg *Registry, deps ExecutorAdminDeps) error {
 	if reg == nil {
 		return errors.New("core: 工具注册表不能为空")
@@ -187,6 +196,22 @@ func RegisterExecutorAdminTools(reg *Registry, deps ExecutorAdminDeps) error {
 		}
 	}
 	return nil
+}
+
+type listExecutorsTool struct{ deps ExecutorAdminDeps }
+
+func (listExecutorsTool) Name() string { return ToolListExecutors }
+func (listExecutorsTool) Description() string {
+	return "读取当前接入的下发器、模型档位、命令、评分来源与启用状态。"
+}
+func (listExecutorsTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
+}
+func (t listExecutorsTool) Execute(ctx context.Context, _ json.RawMessage) (string, error) {
+	if t.deps.ListExecutors == nil {
+		return "", errors.New("下发器仓库未连接")
+	}
+	return t.deps.ListExecutors(ctx)
 }
 
 type probeHelpTool struct {

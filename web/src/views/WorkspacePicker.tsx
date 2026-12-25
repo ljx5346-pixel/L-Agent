@@ -110,9 +110,9 @@ export function WorkspacePicker({ items, onOpen, onError, overlayOpen }: Workspa
                 {item.exists ? (
                   <>
                     <time>{formatOpened(item.lastOpenedAt)}</time>
-                    <span className="ma-picker__action">
-                      {pending === item.path ? '正在打开…' : '打开'} <ChevronRight size={15} aria-hidden="true" />
-                    </span>
+                    {pending === item.path ? <span>正在打开…</span> : (
+                      <span className="ma-picker__action"><ChevronRight size={15} aria-hidden="true" /></span>
+                    )}
                   </>
                 ) : <span>目录不存在</span>}
               </button>

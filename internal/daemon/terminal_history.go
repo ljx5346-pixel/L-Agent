@@ -45,7 +45,22 @@ func (s *terminalService) terminalHistory(ctx context.Context, p api.TerminalHis
 	if err != nil {
 		return result, err
 	}
-	for _, tool := range []string{"session", "claude", "codex", "agy"} {
+	sources := []api.TerminalHistorySource{{ID: "session", Name: "L"}}
+	profiles := map[string]string{}
+	for _, preset := range s.launchPresets(s.d.cfg.Get().Terminal) {
+		profile := presetHistory(preset)
+		if profile == "" || preset.ID == "session" {
+			continue
+		}
+		profiles[preset.ID] = profile
+		sources = append(sources, api.TerminalHistorySource{ID: preset.ID, Name: preset.Name, Icon: preset.Icon})
+	}
+	if p.Before == nil && p.Since == 0 {
+		result.Sources = sources
+	}
+	seen := map[string]bool{}
+	for _, source := range sources {
+		tool := source.ID
 		if p.Source != "" && p.Source != tool {
 			continue
 		}
@@ -71,9 +86,17 @@ func (s *terminalService) terminalHistory(ctx context.Context, p api.TerminalHis
 			}
 			continue
 		}
-		items, err := toolHistory(ctx, workspace, tool, window)
+		profile := profiles[tool]
+		if seen[profile] {
+			continue
+		}
+		seen[profile] = true
+		items, err := toolHistory(ctx, workspace, profile, window)
+		for i := range items {
+			items[i].PresetID = tool
+		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			result.Warnings = append(result.Warnings, tool+"："+err.Error())
+			result.Warnings = append(result.Warnings, source.Name+"："+err.Error())
 		}
 		result.Items = append(result.Items, items...)
 	}
@@ -93,8 +116,8 @@ func (s *terminalService) terminalHistory(ctx context.Context, p api.TerminalHis
 }
 
 func resumeArgs(path, tool, id string) ([]string, error) {
-	// 命令会被写入交互式 Shell，只允许工具生成的 UUID，并在启动前复查目录归属。
-	if !conversationID.MatchString(id) || strings.TrimSpace(path) == "" {
+	// 命令会被写入交互式 Shell，只允许工具生成的 UUID 和 Kimi 的 session_ 前缀，并在启动前复查目录归属。
+	if !validHistoryID(tool, id) || strings.TrimSpace(path) == "" {
 		return nil, rpc.InvalidParams("无效的会话或工作目录")
 	}
 	workspace, err := store.NormalizePath(path)
@@ -110,8 +133,12 @@ func resumeArgs(path, tool, id string) ([]string, error) {
 			switch tool {
 			case "codex":
 				return []string{"resume", id}, nil
-			case "agy":
+			case "agy", "agy-wsl":
 				return []string{"--conversation", id}, nil
+			case "grok":
+				return []string{"--resume", id}, nil
+			case "kimi":
+				return []string{"--session", id}, nil
 			case "claude":
 				return []string{"--resume", id}, nil
 			}
@@ -146,6 +173,10 @@ func toolHistory(ctx context.Context, workspace, tool string, window historyWind
 	var file, query string
 	var args []any
 	switch tool {
+	case "agy-wsl":
+		return wslAgyHistory(ctx, workspace, window)
+	case "grok", "kimi":
+		return fileToolHistory(ctx, home, workspace, tool, window)
 	case "claude":
 		root := os.Getenv("CLAUDE_CONFIG_DIR")
 		if root == "" {

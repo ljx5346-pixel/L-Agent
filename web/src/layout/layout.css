@@ -949,11 +949,29 @@
   line-height: 1.35;
 }
 
-.ma-settings__page-desc {
-  margin: 4px 0 0;
+button.ma-settings__item {
+  border: 0;
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+}
+
+button.ma-settings__item:hover {
+  background: var(--hover);
+}
+
+.ma-settings__item kbd,
+.ma-settings__details summary {
   font-size: var(--font-size-caption);
   color: var(--dim);
-  line-height: 1.5;
+}
+
+.ma-settings__details summary {
+  cursor: pointer;
+}
+
+.ma-settings__details[open] summary {
+  margin-bottom: 12px;
 }
 
 .ma-settings__section {
@@ -1183,12 +1201,6 @@
   color: var(--text);
 }
 
-.ma-settings__skin-meta span {
-  font-size: 11px;
-  color: var(--dim);
-  line-height: 1.35;
-}
-
 /* ==================== 下发器管理设置页 ==================== */
 .ma-executors {
   display: flex;
@@ -1299,12 +1311,29 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 14px;
+  padding-right: 14px;
   background: var(--raised);
+}
+
+.ma-executors__card-head:not(:last-child) {
   border-bottom: var(--border-width) solid var(--border);
 }
 
+.ma-executors__card-title:hover {
+  background: var(--hover);
+}
+
+.ma-executors__card-title[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+
 .ma-executors__card-title {
+  flex: 1;
+  padding: 13px 14px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  color: var(--dim);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1357,7 +1386,12 @@
 }
 
 /* 模型与档位紧凑网格列表 */
+.ma-executors__list[data-scores="true"] {
+  --model-columns: minmax(0, 1fr) repeat(6, minmax(32px, 7%)) 80px;
+}
+
 .ma-executors__list {
+  --model-columns: minmax(0, 1fr) repeat(2, minmax(44px, 10%)) 80px;
   display: flex;
   flex-direction: column;
 }
@@ -1365,7 +1399,7 @@
 .ma-executors__list-head,
 .ma-executors__row {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) 44px 44px 48px 52px 52px 52px 80px;
+  grid-template-columns: var(--model-columns);
   align-items: center;
   gap: 8px;
   padding: 0 14px;
@@ -1541,6 +1575,12 @@
 
 .ma-executors__field--full {
   grid-column: 1 / -1;
+}
+
+.ma-executors__field small {
+  margin-left: 12px;
+  overflow-wrap: anywhere;
+  font-size: inherit;
 }
 
 .ma-executors__field > span {
@@ -1767,18 +1807,6 @@
   justify-content: center;
   background: var(--accent-soft);
   color: var(--accent);
-}
-
-.ma-executors__session-empty strong {
-  font-size: 14px;
-  color: var(--text);
-}
-
-.ma-executors__session-empty p {
-  margin: 0;
-  font-size: var(--font-size-caption);
-  color: var(--dim);
-  line-height: 1.5;
 }
 
 .ma-executors__prompts {
