@@ -31,7 +31,7 @@ func registerHistoryTools(s *mcp.Server, c *rpc.Client, workspace string) {
 		result, err := rpc.Call(ctx, c, api.DesignHistoryInfo, api.DesignInfoParams{WorkspacePath: workspace, ID: in.ID})
 		return toolResult(result, err)
 	})
-	mcp.AddTool(s, &mcp.Tool{Name: "design_snapshot", Description: "轮末保存稿件 id 的快照。expectedRevision 填当前修订，内容未变化时复用已有版本。"}, func(ctx context.Context, _ *mcp.CallToolRequest, in snapshotInput) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(s, &mcp.Tool{Name: "design_snapshot", Description: "轮末保存稿件 id 的快照。expectedRevision 填当前修订，内容未变化时复用已有版本。若本轮新增了界面/页面，先把新入口相对路径追加进稿件目录下 design.json 的 pages 数组再调用本工具，新页面会随新修订一起发布，用户可在预览区的页面下拉里看到。"}, func(ctx context.Context, _ *mcp.CallToolRequest, in snapshotInput) (*mcp.CallToolResult, any, error) {
 		result, err := rpc.Call(ctx, c, api.DesignSnapshot, api.DesignSnapshotParams{WorkspacePath: workspace, ID: in.ID, ExpectedRevision: in.ExpectedRevision})
 		return toolResult(result, err)
 	})
@@ -47,6 +47,10 @@ func registerHistoryTools(s *mcp.Server, c *rpc.Client, workspace string) {
 				DesignSnapshotParams: api.DesignSnapshotParams{WorkspacePath: workspace, ID: in.ID, ExpectedRevision: in.ExpectedRevision}, Revision: in.Revision,
 			}, Name: in.Name,
 		})
+		return toolResult(result, err)
+	})
+	mcp.AddTool(s, &mcp.Tool{Name: "design_unconfirm", Description: "取消稿件 id 当前的定稿确认，不影响已保存的历史快照，可随时重新 design_confirm 认定新修订。原本未确认时视为幂等成功。"}, func(ctx context.Context, _ *mcp.CallToolRequest, in infoInput) (*mcp.CallToolResult, any, error) {
+		result, err := rpc.Call(ctx, c, api.DesignUnconfirm, api.DesignInfoParams{WorkspacePath: workspace, ID: in.ID})
 		return toolResult(result, err)
 	})
 }

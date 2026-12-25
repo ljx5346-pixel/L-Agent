@@ -1,10 +1,11 @@
 import { TitleBar } from './layout/TitleBar';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { bootstrap, openNewWindow, openWorkspaceIn, type WorkspaceApp, rpc, setWindowTitle, subscribeEvents, switchWindowWorkspace } from './api/client';
 import {
   configurePopoutHostFromBootstrap,
   parseDisplayChangedEvent,
   parsePopoutEvent,
+  popoutControl,
   popoutBootstrap,
   popoutDock,
   popoutOpen,
@@ -20,6 +21,7 @@ import {
   TOPIC_POPOUT_READY,
   TOPIC_WINDOW_DISPLAY_CHANGED,
   type PopoutChannelMessage,
+  type PopoutAction,
   type PopoutHostInfo,
 } from './api/popout';
 import {
@@ -107,6 +109,9 @@ import {
 } from './api/types';
 import {
   MainAgentDialog,
+  Maximize2,
+  Minimize2,
+  Minus,
   Plug,
   StatusGlyph,
   ToastStack,
@@ -252,6 +257,63 @@ function numberPropOf(value: string | number | boolean | undefined): number {
  * 宿主管理的独立窗口（副屏）视图：只承载目标内容，不复制主界面外壳、导航与停靠区。
  * 内容就绪后回报宿主；用户点“重新停靠”时由宿主关闭子窗，窗格由主窗口放回来源位置。
  */
+interface PopoutTitleBarProps {
+  popoutMaximized: boolean;
+  onControl: (action: PopoutAction) => void;
+  dragStartRef: RefObject<{ x: number; y: number } | null>;
+}
+
+/**
+ * 独立窗口专属标题栏：WebView2 承载的无边框窗口没有系统标题栏，这里自绘一条可拖拽条，
+ * 承担移动窗口的职责（跨显示器也适用），并提供最小化/最大化（含跨屏）/关闭。
+ * 错误态与正常态共用同一条，保证任何独立窗口都能被拖走、最大化或关闭，不会卡死。
+ */
+function PopoutTitleBar({ popoutMaximized, onControl, dragStartRef }: PopoutTitleBarProps) {
+  return (
+    <div
+      className="ma-popout-titlebar"
+      onDoubleClick={() => onControl('toggle')}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || (event.target as HTMLElement | null)?.closest('button')) {
+          return;
+        }
+        event.currentTarget.setPointerCapture(event.pointerId);
+        dragStartRef.current = { x: event.clientX, y: event.clientY };
+      }}
+      onLostPointerCapture={() => {
+        dragStartRef.current = null;
+      }}
+      onPointerMove={(event) => {
+        const from = dragStartRef.current;
+        if (!from || !(event.buttons & 1) || Math.hypot(event.clientX - from.x, event.clientY - from.y) < 4) {
+          return;
+        }
+        dragStartRef.current = null;
+        event.currentTarget.releasePointerCapture(event.pointerId);
+        onControl('drag');
+      }}
+    >
+      <span className="ma-popout-titlebar__spacer" />
+      <div className="ma-popout-titlebar__controls">
+        <button type="button" aria-label="最小化" title="最小化" onClick={() => onControl('minimize')}>
+          <Minus size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          aria-label={popoutMaximized ? '还原' : '最大化'}
+          title={popoutMaximized ? '还原' : '最大化'}
+          onClick={() => onControl('toggle')}
+        >
+          {popoutMaximized ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+        </button>
+        <button type="button" aria-label="关闭" title="关闭" onClick={() => onControl('close')}>
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function PopoutHostView({ host }: { host: PopoutHostInfo }) {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
@@ -260,6 +322,8 @@ function PopoutHostView({ host }: { host: PopoutHostInfo }) {
   const [viewport, setViewport] = useState<{ viewport?: string; width?: number; zoom?: number }>({});
   const reportRef = useRef(false);
   const readyRef = useRef(false);
+  const [popoutMaximized, setPopoutMaximized] = useState(false);
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
 
   // 子窗启动时向主窗口索要关联会话、上次视口与当前修订，用于恢复视图与选区回传目标。
   useEffect(() => {
@@ -310,6 +374,29 @@ function PopoutHostView({ host }: { host: PopoutHostInfo }) {
         });
       });
   }, [host.popoutId, host.workspacePath]);
+
+  // 独立窗口没有系统标题栏，就绪后主动查一次当前最大化状态，供自绘控制按钮显示正确图标。
+  useEffect(() => {
+    if (!ready) {
+      return;
+    }
+    void popoutControl({ popoutId: host.popoutId, action: 'state', workspacePath: host.workspacePath })
+      .then((info) => setPopoutMaximized(info.bounds.maximized))
+      .catch(() => {
+        // 查询失败不影响窗口继续使用，控制按钮仍可点击重试。
+      });
+  }, [ready, host.popoutId, host.workspacePath]);
+
+  const handlePopoutControl = useCallback(
+    (action: PopoutAction) => {
+      void popoutControl({ popoutId: host.popoutId, action, workspacePath: host.workspacePath })
+        .then((info) => setPopoutMaximized(info.bounds.maximized))
+        .catch((err: unknown) => {
+          setError(errorText(err));
+        });
+    },
+    [host.popoutId, host.workspacePath],
+  );
 
   const handleRedock = useCallback(() => {
     void popoutDock({ workspacePath: host.workspacePath, popoutId: host.popoutId }).catch((err: unknown) => {
@@ -363,9 +450,18 @@ function PopoutHostView({ host }: { host: PopoutHostInfo }) {
     [host.paneId, host.popoutId, host.workspacePath],
   );
 
+  const titleBar = (
+    <PopoutTitleBar
+      popoutMaximized={popoutMaximized}
+      onControl={handlePopoutControl}
+      dragStartRef={dragStartRef}
+    />
+  );
+
   if (host.kind !== 'design' || host.designId === '') {
     return (
       <div className="ma-popout-root">
+        {titleBar}
         <div className="ma-popout-error" role="alert">
           <span className="ma-popout-error__title">无法在独立窗口中打开</span>
           <span>当前窗口类型暂不支持独立窗口，请关闭后重试。</span>
@@ -376,6 +472,7 @@ function PopoutHostView({ host }: { host: PopoutHostInfo }) {
 
   return (
     <div className="ma-popout-root" data-popout-id={host.popoutId} data-ready={ready ? 'true' : 'false'}>
+      {titleBar}
       <div className="ma-popout-body">
         <DesignView
           workspacePath={host.workspacePath}

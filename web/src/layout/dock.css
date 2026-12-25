@@ -644,6 +644,62 @@
   overflow: hidden;
 }
 
+/* 独立窗口没有系统标题栏：自绘一条可拖拽条，承担移动窗口与最小化/最大化/关闭。 */
+.ma-popout-titlebar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  height: 32px;
+  background: var(--chrome);
+  box-shadow: inset 0 -1px var(--border);
+  user-select: none;
+  touch-action: none;
+}
+
+.ma-popout-titlebar__spacer {
+  flex: 1;
+  height: 100%;
+}
+
+.ma-popout-titlebar__controls {
+  display: flex;
+  height: 100%;
+}
+
+.ma-popout-titlebar__controls button {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  height: 100%;
+  width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ma-popout-titlebar__controls button:hover {
+  background: var(--hover);
+}
+
+.ma-popout-titlebar__controls button:last-child:hover {
+  background: #c42b1c;
+  color: white;
+}
+
+.ma-popout-titlebar__controls button:focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: -3px;
+}
+
+.ma-popout-titlebar__controls svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+}
+
 .ma-popout-root > .ma-popout-body {
   flex: 1;
   min-width: 0;

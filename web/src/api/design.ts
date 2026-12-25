@@ -1123,6 +1123,29 @@ export async function designConfirmed(
   return parsed;
 }
 
-/** design.confirm / design.confirmed 的 RPC 名，与 internal/api/design_history.go 对齐。 */
+/** 取消稿件当前的定稿确认；不影响已保存的历史快照，原本未确认时也视为成功。 */
+export interface DesignUnconfirmResult {
+  schemeId: string;
+  wasConfirmed: boolean;
+}
+
+export async function designUnconfirm(
+  scope: DesignBridgeScope & { id: string },
+  options?: { signal?: AbortSignal },
+): Promise<DesignUnconfirmResult> {
+  const raw = await rpc<Record<string, unknown>, unknown>(
+    'design.unconfirm',
+    { workspacePath: scope.workspacePath, id: scope.id },
+    options,
+  );
+  const rec = asRecord(raw);
+  return {
+    schemeId: readString(rec?.schemeId) ?? scope.id,
+    wasConfirmed: readBoolean(rec?.wasConfirmed) ?? false,
+  };
+}
+
+/** design.confirm / design.confirmed / design.unconfirm 的 RPC 名，与 internal/api/design_history.go 对齐。 */
 export const RPC_DESIGN_CONFIRM = 'design.confirm' as const;
 export const RPC_DESIGN_CONFIRMED = 'design.confirmed' as const;
+export const RPC_DESIGN_UNCONFIRM = 'design.unconfirm' as const;

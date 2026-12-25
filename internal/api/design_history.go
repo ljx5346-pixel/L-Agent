@@ -8,6 +8,7 @@ var (
 	DesignFork         = Method[DesignForkParams, DesignDetail]{"design.fork"}
 	DesignConfirm      = Method[DesignConfirmParams, DesignConfirmedInfo]{"design.confirm"}
 	DesignConfirmedGet = Method[DesignInfoParams, DesignConfirmedDetail]{"design.confirmed"}
+	DesignUnconfirm    = Method[DesignInfoParams, DesignUnconfirmResult]{"design.unconfirm"}
 )
 
 type DesignSnapshotParams struct {
@@ -33,6 +34,12 @@ type DesignForkParams struct {
 type DesignConfirmParams struct {
 	DesignSnapshotParams
 	Revision int `json:"revision,omitempty"`
+}
+
+// DesignUnconfirmResult 是 design.unconfirm 的返回；方案原本未确认时 WasConfirmed 为 false，仍视为成功。
+type DesignUnconfirmResult struct {
+	SchemeID     string `json:"schemeId"`
+	WasConfirmed bool   `json:"wasConfirmed"`
 }
 
 // DesignConfirmedInfo 描述某方案（稿件）当前被用户确认的不可变修订。

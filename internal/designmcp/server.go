@@ -41,7 +41,7 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 		result, err := rpc.Call(ctx, c, api.DesignList, api.DesignListParams{WorkspacePath: workspace})
 		return toolResult(result, err)
 	})
-	mcp.AddTool(s, &mcp.Tool{Name: "design_create", Description: "在当前工作区创建稿件，返回稿件 ID、可编辑目录和修订。framework 可取 react、vue 或 html。"}, func(ctx context.Context, _ *mcp.CallToolRequest, in createInput) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(s, &mcp.Tool{Name: "design_create", Description: "在当前工作区创建稿件，返回稿件 ID、可编辑目录和修订。framework 可取 react、vue 或 html。需求涉及多个界面/页面（例如列表页+详情页、多步骤向导、多个 Tab 对应的独立路由）时，必须把每个界面各自的入口相对路径列进 pages（例如 [\"index.html\", \"detail.html\"] 或路由型应用的 [\"#/list\", \"#/detail\"]），不要把多界面硬塞进一个入口文件；用户在预览区可通过页面下拉逐个查看。单一界面的稿件可省略 pages。"}, func(ctx context.Context, _ *mcp.CallToolRequest, in createInput) (*mcp.CallToolResult, any, error) {
 		result, err := rpc.Call(ctx, c, api.DesignCreate, api.DesignCreateParams{WorkspacePath: workspace, Name: in.Name, Framework: in.Framework, Language: in.Language, AdaptMode: in.AdaptMode, TargetPackage: in.TargetPackage, PackageManager: in.PackageManager, Styling: in.Styling, Entry: in.Entry, Pages: in.Pages, Options: in.Options})
 		return toolResult(result, err)
 	})

@@ -642,10 +642,12 @@ export function DockWorkspace({
   /**
    * 浮动窗口标题栏已有“停靠窗口”按钮，这里只补“移至独立窗口”，避免出现两个停靠入口。
    * 窗口协议通用但首批只开放设计稿，其余窗格类型不显示独立窗口入口。
+   * hideMoveToPopout 为真时只保留“重新停靠”，不重复渲染“移至独立窗口”——
+   * 该职责已交由调用方自己的“浮动/独立窗口”切换按钮承担，避免同一功能出现两个入口。
    */
-  const renderPopoutButtons = (pane: PaneWindow, showRedock: boolean) => {
+  const renderPopoutButtons = (pane: PaneWindow, showRedock: boolean, hideMoveToPopout = false) => {
     const paneId = pane.id;
-    const popoutSupported = pane.kind === 'design';
+    const popoutSupported = pane.kind === 'design' && !hideMoveToPopout;
     return (
     <PanePopoutButtons
       popoutAvailable={popoutSupported && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(paneId)}
@@ -788,19 +790,32 @@ export function DockWorkspace({
 
             {activeTab.kind === 'session' && <ToolbarSlot />}
             <div className="ma-dock-tabbar__actions">
-              {renderPopoutButtons(activeTab, true)}
-              <button
-                type="button"
-                className="ma-dock-icon-btn"
-                aria-label="切换浮动窗口"
-                title="浮动窗口（Ctrl+W f）"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onChange((prev) => toggleFloatPane(prev, activeTab.id, getWorkspaceSize()));
-                }}
-              >
-                  <PictureInPicture2 size={14} aria-hidden="true" />
-              </button>
+              {/* “移至独立窗口”职责交由下方的浮动/独立窗口切换按钮承担，这里只保留“重新停靠”。 */}
+              {renderPopoutButtons(activeTab, true, true)}
+              {(() => {
+                const useNativePopout =
+                  activeTab.kind === 'design' && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(activeTab.id);
+                return (
+                <button
+                  type="button"
+                  className="ma-dock-icon-btn"
+                  aria-label={useNativePopout ? '移至独立窗口' : '切换浮动窗口'}
+                  title={useNativePopout ? '移至独立窗口（副屏，可自由拖动）' : '浮动窗口（Ctrl+W f）'}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    // 设计稿支持独立窗口时“浮动”直接升级为独立窗口：浮动面板本身出不了主窗口范围，
+                    // 不如直接给一个真正能跨屏自由拖动的原生窗口，不再提供纯浮动态。
+                    if (useNativePopout) {
+                      onMoveToPopout?.(activeTab.id);
+                      return;
+                    }
+                    onChange((prev) => toggleFloatPane(prev, activeTab.id, getWorkspaceSize()));
+                  }}
+                >
+                    <PictureInPicture2 size={14} aria-hidden="true" />
+                </button>
+                );
+              })()}
               {(isMaximized || dockedGroupCount > 1) && (
                 <button
                   type="button"
@@ -980,6 +995,9 @@ export function DockWorkspace({
         {layout.floating.map((item) => {
           const pane = item.window;
           const isFocused = layout.focusedPaneId === pane.id;
+          // 浮动窗口最大化只能铺满主窗口，去不了其他显示器；支持弹出时改为直接移至独立窗口，
+          // 由用户在独立窗口里自由拖拽并原生最大化，从根本上绕开母窗体边界限制。
+          const canPopoutMaximize = pane.kind === 'design' && popoutAvailable && onMoveToPopout !== undefined && !isPopoutPending(pane.id);
           return (
             <ToolbarScope key={pane.id}>
               <section
@@ -1014,6 +1032,10 @@ export function DockWorkspace({
                   onPointerDown={(event) => startFloatMove(item, event)}
                   onDoubleClick={(event) => {
                     if ((event.target as HTMLElement | null)?.closest('button')) {
+                      return;
+                    }
+                    if (!item.maximized && canPopoutMaximize) {
+                      onMoveToPopout?.(pane.id);
                       return;
                     }
                     onChange((prev) => toggleMaximizePane(prev, pane.id));
@@ -1051,10 +1073,22 @@ export function DockWorkspace({
                     <button
                       type="button"
                       className="ma-dock-icon-btn"
-                      aria-label={item.maximized ? '还原窗口' : '最大化窗口'}
-                      title={item.maximized ? '还原（Ctrl+W z）' : '最大化（Ctrl+W z）'}
+                      aria-label={
+                        item.maximized ? '还原窗口' : canPopoutMaximize ? '最大化（移至独立窗口）' : '最大化窗口'
+                      }
+                      title={
+                        item.maximized
+                          ? '还原（Ctrl+W z）'
+                          : canPopoutMaximize
+                            ? '当前为工作区内浮动，最大化范围受限于主窗口；点击改为移至独立窗口后再最大化，可跨显示器'
+                            : '最大化（Ctrl+W z）'
+                      }
                       onClick={(event) => {
                         event.stopPropagation();
+                        if (!item.maximized && canPopoutMaximize) {
+                          onMoveToPopout?.(pane.id);
+                          return;
+                        }
                         onChange((prev) => toggleMaximizePane(prev, pane.id));
                       }}
                     >

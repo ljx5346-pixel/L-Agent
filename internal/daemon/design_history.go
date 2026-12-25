@@ -82,6 +82,20 @@ func (s *designService) registerHistoryRPC(r *rpc.Router) {
 			HasArtifact:         v.ArtifactDir != "",
 		}, nil
 	})
+	rpc.Register(r, api.DesignUnconfirm, func(ctx context.Context, _ *rpc.Conn, p api.DesignInfoParams) (api.DesignUnconfirmResult, error) {
+		confirmations, err := s.history.Confirmations(ctx, p.WorkspacePath)
+		if err != nil {
+			return api.DesignUnconfirmResult{}, mapDesignError(err)
+		}
+		_, wasConfirmed := confirmations[p.ID]
+		if err := s.history.Unconfirm(ctx, p.WorkspacePath, p.ID); err != nil {
+			return api.DesignUnconfirmResult{}, mapDesignError(err)
+		}
+		return api.DesignUnconfirmResult{
+			SchemeID:     p.ID,
+			WasConfirmed: wasConfirmed,
+		}, nil
+	})
 }
 
 func toAPIConfirmed(confirmed history.Confirmed) *api.DesignConfirmedInfo {

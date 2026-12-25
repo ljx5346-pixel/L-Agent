@@ -167,6 +167,32 @@ func (s *Store) Confirmations(ctx context.Context, workspace string) (map[string
 	return out, nil
 }
 
+// Unconfirm 取消指定方案当前的确认记录；方案原本未确认时视为幂等成功。
+// 不影响已保存的历史快照本身，只移除“该修订已被用户认定为不可变定稿”这一标记，
+// 用户可随时针对同一方案重新调用 Confirm 认定新的修订。
+func (s *Store) Unconfirm(ctx context.Context, workspace, id string) error {
+	d, unlock, err := s.open(ctx, workspace, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	lock := s.confirmationLock(d.WorkspacePath)
+	lock.Lock()
+	defer lock.Unlock()
+
+	file, path, err := s.readConfirmations(d.WorkspacePath)
+	if err != nil {
+		return err
+	}
+	if _, ok := file.Schemes[d.Manifest.ID]; !ok {
+		return nil
+	}
+	delete(file.Schemes, d.Manifest.ID)
+	file.Version = confirmationVersion
+	return s.writeConfirmations(path, file)
+}
+
 func (s *Store) writeConfirmations(path string, file confirmationFile) error {
 	raw, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {

@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   designConfirm,
+  designUnconfirm,
   designErrorText,
   designFork,
   designHistory,
@@ -323,8 +324,13 @@ export function DesignView({
   const [confirmRevision, setConfirmRevision] = useState(0);
   const [confirming, setConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState('');
+  const [confirmedMenuOpen, setConfirmedMenuOpen] = useState(false);
+  const [unconfirming, setUnconfirming] = useState(false);
+  const [unconfirmError, setUnconfirmError] = useState('');
   const [restoreTarget, setRestoreTarget] = useState<DesignVersion | null>(null);
   const [restoring, setRestoring] = useState(false);
+
+  const [currentPage, setCurrentPage] = useState('');
 
   const mountedRef = useRef(true);
   const openSeqRef = useRef(0);
@@ -341,6 +347,8 @@ export function DesignView({
   const previewRef = useRef<PreviewInfo | null>(null);
   const selectingRef = useRef(false);
   const moreRef = useRef<HTMLDivElement>(null);
+  const confirmedMenuRef = useRef<HTMLDivElement>(null);
+  const currentPageRef = useRef('');
   designIdRef.current = designId;
   revisionRef.current = requestedRevision;
   workspaceRef.current = workspacePath;
@@ -348,6 +356,7 @@ export function DesignView({
   designsRef.current = designs;
   previewRef.current = preview;
   selectingRef.current = selecting;
+  currentPageRef.current = currentPage;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -521,7 +530,7 @@ export function DesignView({
       const claimed = takeClaimedPreview(openIdRef.current);
       if (claimed && claimed.leaseId !== '' && isTrustedPreviewUrl(claimed.url)) {
         const claimedRevision = claimed.historical ? claimed.revision : 0;
-        if (claimedRevision === targetRevision) {
+        if (claimedRevision === targetRevision && claimed.page === currentPageRef.current) {
           const previousLease = leaseRef.current;
           if (previousLease !== '' && previousLease !== claimed.leaseId) {
             void releaseLease(workspace, previousLease);
@@ -543,7 +552,7 @@ export function DesignView({
           void refreshStatus(workspace, id, targetRevision);
           return;
         }
-        // 认领结果对应的是另一个版本（例如认领后窗口已切换版本），释放其租约避免端口泄漏。
+        // 认领结果对应的是另一个版本或页面（例如认领后窗口已切换版本/页面），释放其租约避免端口泄漏。
         void releaseLease(workspace, claimed.leaseId);
       }
 
@@ -552,6 +561,7 @@ export function DesignView({
         id,
         ...(targetRevision > 0 ? { revision: targetRevision } : {}),
         sessionId,
+        page: currentPageRef.current,
         target: 'none',
       });
       if (
@@ -599,7 +609,7 @@ export function DesignView({
         setOpening(false);
       }
     }
-  }, [refreshStatus, releaseLease, sessionId]);
+  }, [refreshStatus, releaseLease, sessionId, currentPage]);
 
   // 首次打开、稿件/版本变更、认领标识变化或工作区变更时重新获取预览地址（不沿用旧端口）。
   useEffect(() => {
@@ -612,7 +622,7 @@ export function DesignView({
     setPreview(null);
     setIssue(null);
     void openPreview();
-  }, [designId, requestedRevision, workspacePath, openId, reloadToken, openPreview, releaseLease]);
+  }, [designId, requestedRevision, workspacePath, openId, reloadToken, openPreview, releaseLease, currentPage]);
 
   const handleEvent = useCallback(
     (topic: string, data: unknown) => {
@@ -676,6 +686,7 @@ export function DesignView({
         id,
         ...(targetRevision > 0 ? { revision: targetRevision } : {}),
         sessionId,
+        page: currentPageRef.current,
         target: 'browser',
       });
       if (!mountedRef.current) {
@@ -823,8 +834,21 @@ export function DesignView({
     setSelecting(false);
     setSelectionNotice('');
     setTargetPickerOpen(false);
+    setCurrentPage('');
     pageTokenRef.current = '';
   }, [designId, requestedRevision, workspacePath, openId, reloadToken]);
+
+  useEffect(() => {
+    setConfirmedMenuOpen(false);
+    setUnconfirmError('');
+  }, [designId, requestedRevision, workspacePath]);
+
+  // 同一稿件原地重新发布后页面清单可能变化（例如页面被移除）；当前选中页若已不在新清单中则回退默认页。
+  useEffect(() => {
+    if (currentPage !== '' && detail && !detail.pages.includes(currentPage)) {
+      setCurrentPage('');
+    }
+  }, [detail, currentPage]);
 
   // 渲染代次变化（改稿重编译或历史稿重载）时原选区不再指向实际元素，需重新选取。
   useEffect(() => {
@@ -1253,6 +1277,35 @@ export function DesignView({
     }
   }, [confirmRevision, confirming, detail, onConfirmedVersion, onHistoryChanged, onNotify, refreshHistory]);
 
+  // 取消当前方案的定稿确认；不影响已保存的历史快照，可随时重新确认新修订。
+  const handleUnconfirm = useCallback(async () => {
+    const workspace = workspaceRef.current;
+    const id = designIdRef.current.trim();
+    if (workspace === '' || id === '' || unconfirming) {
+      return;
+    }
+    setUnconfirming(true);
+    setUnconfirmError('');
+    try {
+      await designUnconfirm({ workspacePath: workspace, id });
+      if (!mountedRef.current || workspaceRef.current !== workspace || designIdRef.current !== id) {
+        return;
+      }
+      setConfirmedMenuOpen(false);
+      onNotify('已取消定稿', `「${currentDesignName}」的定稿确认已取消，历史快照仍保留`);
+      await refreshHistory(workspace, id);
+      onHistoryChanged();
+    } catch (err) {
+      if (mountedRef.current) {
+        setUnconfirmError(designErrorText(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUnconfirming(false);
+      }
+    }
+  }, [currentDesignName, onHistoryChanged, onNotify, refreshHistory, unconfirming]);
+
   // 把本窗口当前稿件、修订与渲染代次告知 App，供会话草稿判断元素引用是否仍然有效。
   useEffect(() => {
     onPreviewContextChange?.({
@@ -1330,6 +1383,25 @@ export function DesignView({
             ))}
           </select>
         </label>
+
+        {(detail?.pages.length ?? 0) > 0 && (
+          <label className="ma-design__field">
+            <span className="ma-design__field-label">页面</span>
+            <select
+              className="ma-design__select"
+              aria-label="切换页面"
+              value={currentPage}
+              onChange={(event) => setCurrentPage(event.target.value)}
+            >
+              <option value="">默认页（{detail?.entry}）</option>
+              {detail?.pages.map((page) => (
+                <option key={page} value={page}>
+                  {page}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
         <Button
           size="sm"
@@ -1544,14 +1616,55 @@ export function DesignView({
                 >
                   在会话中修改
                 </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={detail === null}
-                  onClick={handleRequestConfirm}
-                >
-                  确认版本
-                </Button>
+                {detail?.confirmed ? (
+                  <div className="ma-design__confirmed-wrap" ref={confirmedMenuRef}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-haspopup="true"
+                      aria-expanded={confirmedMenuOpen}
+                      onClick={() => setConfirmedMenuOpen((prev) => !prev)}
+                    >
+                      已确认 v{detail.confirmed.revision}
+                    </Button>
+                    {confirmedMenuOpen && (
+                      <div className="ma-design__more" role="group" aria-label="定稿操作">
+                        <button
+                          type="button"
+                          className="ma-design__more-item"
+                          onClick={() => {
+                            setConfirmedMenuOpen(false);
+                            handleRequestConfirm();
+                          }}
+                        >
+                          重新确认当前版本
+                        </button>
+                        <button
+                          type="button"
+                          className="ma-design__more-item"
+                          disabled={unconfirming}
+                          onClick={() => void handleUnconfirm()}
+                        >
+                          {unconfirming ? '正在取消…' : '取消定稿'}
+                        </button>
+                        {unconfirmError !== '' && (
+                          <div className="ma-design__notice ma-design__notice--row" role="alert">
+                            {unconfirmError}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={detail === null}
+                    onClick={handleRequestConfirm}
+                  >
+                    确认版本
+                  </Button>
+                )}
               </>
             )}
           </div>

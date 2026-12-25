@@ -86,6 +86,11 @@ type PopoutOpenRequest struct {
 	Title         string             `json:"title"`
 	URL           string             `json:"url"`
 	Bounds        *PopoutBoundsInput `json:"bounds,omitempty"`
+	// Immediate 为真时，open 在原生窗口创建并显示后立刻返回，不等待 WebView2 环境、控制器
+	// 创建与页面导航完成；返回的 Window.Ready 为 false，内容稍后通过 popout.opened/popout.ready
+	// 事件补齐。仅供“拖拽浮动面板越界即时转为独立窗口跟手移动”等需要零延迟窗口外壳的场景使用；
+	// 省略或为 false 时行为与之前完全一致（等待内容就绪才返回）。
+	Immediate bool `json:"immediate,omitempty"`
 }
 
 // PopoutControlRequest 是独立窗口控制、就绪或边界请求体。
@@ -422,6 +427,9 @@ type popoutWindow struct {
 	mgr            *popoutManager
 	popoutID       string
 	windowID       string
+	// immediate 为真时，原生窗口一创建显示即视为“已打开”，不等待 WebView2 就绪；
+	// 内容后续仍按原流程异步加载，完成后通过事件通知前端，不再二次触发 open 的等待方。
+	immediate      bool
 	kind           string
 	paneID         string
 	designID       string
@@ -643,6 +651,7 @@ func (pm *popoutManager) open(ctx context.Context, workspace string, req PopoutO
 			title:          title,
 			targetURL:      targetURL,
 			startMaximized: startMax,
+			immediate:      req.Immediate,
 			lastNormal:     safeRect,
 		}
 		waitCh = make(chan popoutOpenOutcome, 1)
@@ -779,6 +788,16 @@ func (pm *popoutManager) startCreateOnUIThread(p *popoutWindow, initialRect Wind
 	pm.byPopoutID[p.popoutID] = p
 	pm.byWindowID[p.windowID] = p
 	pm.mu.Unlock()
+
+	if p.immediate {
+		// 立即态：原生窗口壳注册完成后立刻显示并视为“已打开”，不等待 WebView2 环境/控制器/导航
+		// 完成，让调用方能在内容还没就绪前就对该 HWND 发起拖拽等窗口级操作（跨显示器移动不受影响，
+		// 这些操作只依赖 HWND 有效，不依赖页面内容）。内容就绪后仍通过 popout.opened/ready 补发事件；
+		// settleOpenWaiters 自带幂等保护，后续真正就绪时的二次调用会被安全地忽略，不会重复触发等待方。
+		procShowWindow.Call(hwnd, windows.SW_SHOW)
+		procUpdateWindow.Call(hwnd)
+		p.settleOpenWaiters(p.snapshot(), false, nil)
+	}
 
 	p.initCOMCallbacks()
 

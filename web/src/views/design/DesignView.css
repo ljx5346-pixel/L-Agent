@@ -56,6 +56,12 @@
   flex-shrink: 0;
 }
 
+.ma-design__confirmed-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
 .ma-design__more {
   position: absolute;
   top: calc(100% + 4px);
