@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { asRecord, readArray, readNumber, readString } from '../../../api/parse';
-import { CheckCircle2, ChevronDown, ChevronRight, Copy, Loader2, XCircle } from '../../../components';
+import { CheckCircle2, ChevronDown, ChevronRight, Copy, XCircle } from '../../../components';
 import { formatDurationLabel, type ToolCallStep } from '../model';
 import { CodeCard, DiffBlock, JsonTree } from '../primitives';
 import './ToolCallCard.css';
@@ -166,7 +166,7 @@ function stepTodos(step: ToolCallStep): TodoEntry[] {
   return [];
 }
 
-function summarizeStep(step: ToolCallStep): string {
+export function summarizeStep(step: ToolCallStep): string {
   const args = stepArgs(step);
   switch (step.kind) {
     case 'shell': {
@@ -263,14 +263,14 @@ function RawArgsFallback({ step }: { step: ToolCallStep }) {
   return <JsonTree value={step.argsRaw} />;
 }
 
-function ShellDetails({ step, exitStatus }: { step: ToolCallStep; exitStatus: ExitStatus }) {
+function ShellDetails({ step }: { step: ToolCallStep }) {
   const args = stepArgs(step);
   const command = args === null ? step.argsRaw : pickString(args, COMMAND_KEYS) || step.argsRaw;
   const workdir = args === null ? '' : pickString(args, ['workdir', 'cwd', 'directory']);
   return (
     <div className="ma-toolcall__sections">
       <section className="ma-toolcall__section">
-        <SectionLabel>入参 · 命令</SectionLabel>
+        <SectionLabel>命令</SectionLabel>
         <div className="ma-toolcall__command">
           {workdir !== '' && <span className="ma-toolcall__workdir">{workdir}</span>}
           <pre>{command}</pre>
@@ -278,14 +278,7 @@ function ShellDetails({ step, exitStatus }: { step: ToolCallStep; exitStatus: Ex
         </div>
       </section>
       <section className="ma-toolcall__section">
-        <SectionLabel>
-          出参 · 输出
-          {exitStatus.exitCode !== undefined || exitStatus.signal !== undefined ? (
-            <span className={`ma-toolcall__exit ma-toolcall__exit--${isExitFailure(exitStatus) ? 'err' : 'ok'}`}>
-              {exitBadgeLabel(exitStatus)}
-            </span>
-          ) : null}
-        </SectionLabel>
+        <SectionLabel>输出</SectionLabel>
         {step.resultContent.trim() === '' ? (
           <div className="ma-toolcall__empty">
             {step.status === 'running' ? '命令运行中…' : '（无输出）'}
@@ -343,29 +336,14 @@ function FileMutationDetails({ step }: { step: ToolCallStep }) {
 
   return (
     <div className="ma-toolcall__sections">
-      <section className="ma-toolcall__section">
-        <SectionLabel>入参 · {step.kind === 'write' ? '写入预览' : '修改内容'}</SectionLabel>
-        <FilePathBar path={path} />
-        <div className="ma-toolcall__diff">{diffView}</div>
-      </section>
-      <section className="ma-toolcall__section">
-        <SectionLabel>出参 · 工具结果</SectionLabel>
-        <div className={`ma-toolcall__result-line ma-toolcall__result-line--${step.isError ? 'err' : step.status === 'running' ? 'running' : 'ok'}`}>
-          {step.isError ? (
-            <XCircle size={13} />
-          ) : step.status === 'running' ? (
-            <Loader2 size={13} />
-          ) : (
-            <CheckCircle2 size={13} />
-          )}
-          <span>{step.status === 'running' ? '执行中…' : step.isError ? '执行失败' : '执行成功'}</span>
-        </div>
-        {step.resultContent.trim() !== '' && (
-          <pre className={`ma-toolcall__output${step.isError ? ' ma-toolcall__output--error' : ''}`}>
-            {step.resultContent}
-          </pre>
-        )}
-      </section>
+      {step.isError && (
+        <pre className="ma-toolcall__output ma-toolcall__output--error">
+          {step.resultContent.trim() === '' ? '执行失败' : step.resultContent}
+        </pre>
+      )}
+      <div className={`ma-toolcall__diff${step.isError ? ' ma-toolcall__diff--failed' : ''}`} title={path}>
+        {diffView}
+      </div>
     </div>
   );
 }
@@ -387,12 +365,12 @@ function ReadDetails({ step }: { step: ToolCallStep }) {
   return (
     <div className="ma-toolcall__sections">
       <section className="ma-toolcall__section">
-        <SectionLabel>入参 · 文件与范围</SectionLabel>
+        <SectionLabel>范围</SectionLabel>
         <FilePathBar path={path} extra={rangeParts.join(' · ')} />
         {path === '' && <RawArgsFallback step={step} />}
       </section>
       <section className="ma-toolcall__section">
-        <SectionLabel>出参 · 读取内容</SectionLabel>
+        <SectionLabel>内容</SectionLabel>
         {text.trim() === '' ? (
           <div className="ma-toolcall__empty">
             {step.status === 'running' ? '读取中…' : '（无内容）'}
@@ -508,7 +486,7 @@ function SearchDetails({ step }: { step: ToolCallStep }) {
   return (
     <div className="ma-toolcall__sections">
       <section className="ma-toolcall__section">
-        <SectionLabel>入参 · 查询条件</SectionLabel>
+        <SectionLabel>查询</SectionLabel>
         <div className="ma-toolcall__search-meta">
           <span className="ma-toolcall__chip">{mode}</span>
           {query !== '' && <span className="ma-toolcall__query">{query}</span>}
@@ -517,7 +495,7 @@ function SearchDetails({ step }: { step: ToolCallStep }) {
         {query === '' && path === '' && <RawArgsFallback step={step} />}
       </section>
       <section className="ma-toolcall__section">
-        <SectionLabel>出参 · 匹配结果（{matches.length}）</SectionLabel>
+        <SectionLabel>匹配结果（{matches.length}）</SectionLabel>
         {matches.length === 0 ? (
           <div className="ma-toolcall__empty">
             {step.status === 'running' ? '搜索中…' : '（无匹配结果）'}
@@ -553,7 +531,7 @@ function TodoDetails({ step }: { step: ToolCallStep }) {
   return (
     <div className="ma-toolcall__sections">
       <section className="ma-toolcall__section">
-        <SectionLabel>入参 · 任务列表</SectionLabel>
+        <SectionLabel>任务列表</SectionLabel>
         {entries.length === 0 ? (
           <RawArgsFallback step={step} />
         ) : (
@@ -575,7 +553,7 @@ function TodoDetails({ step }: { step: ToolCallStep }) {
         )}
       </section>
       <section className="ma-toolcall__section">
-        <SectionLabel>出参 · 工具结果</SectionLabel>
+        <SectionLabel>结果</SectionLabel>
         {step.resultContent.trim() === '' ? (
           <div className="ma-toolcall__empty">
             {step.status === 'running' ? '执行中…' : '（无输出）'}
@@ -609,7 +587,7 @@ function GenericDetails({ step }: { step: ToolCallStep }) {
   return (
     <div className="ma-toolcall__sections">
       <section className="ma-toolcall__section">
-        <SectionLabel>入参</SectionLabel>
+        <SectionLabel>参数</SectionLabel>
         {step.argsRaw.trim() === '' && step.parsedArgs === null ? (
           <div className="ma-toolcall__empty">（无入参）</div>
         ) : (
@@ -673,7 +651,8 @@ export function ToolCallCard({
   const elapsedMs = running && step.startedAt > 0
     ? Math.max(step.durationMs, now - step.startedAt)
     : step.durationMs;
-  const durationLabel = formatDurationLabel(elapsedMs);
+  // 不足 1 秒的耗时对阅读没有帮助。
+  const durationLabel = elapsedMs >= 1000 ? formatDurationLabel(elapsedMs) : '';
   const hasExit = exitStatus.exitCode !== undefined || exitStatus.signal !== undefined;
   const kindLabel = TOOL_KIND_LABELS[step.kind] ?? TOOL_KIND_LABELS.generic ?? 'Tool';
 
@@ -688,7 +667,7 @@ export function ToolCallCard({
   let details: ReactNode;
   switch (step.kind) {
     case 'shell':
-      details = <ShellDetails step={step} exitStatus={exitStatus} />;
+      details = <ShellDetails step={step} />;
       break;
     case 'edit':
     case 'write':

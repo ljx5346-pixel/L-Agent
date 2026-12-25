@@ -108,7 +108,7 @@ function cleanSliceStatusLabel(status: string): string {
     case 'running': return '已下发';
     case 'failed': return '失败';
     case 'paused': return '已暂停';
-    case 'waiting': return '等待中';
+    case 'waiting': return '待办';
     default: return '待办';
   }
 }
@@ -227,6 +227,11 @@ function formatElapsed(seconds: number): string {
   const rest = total % 60;
   const pad = (value: number) => String(value).padStart(2, '0');
   return hours > 0 ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${pad(minutes)}:${pad(rest)}`;
+}
+
+/** 把反引号包住的片段渲染成行内代码，只影响显示。 */
+function withCode(text: string) {
+  return text.split(/`([^`]+)`/).map((part, index) => (index % 2 === 1 ? <code key={index}>{part}</code> : part));
 }
 
 /** 清单描述列内含 <br> 换行标记，展示时压成单行文本。 */
@@ -554,10 +559,10 @@ export function SlicesView({
             <DelegationDetail key={row.detailPath} listPath={activeListId} detailPath={row.detailPath} />
           </dd>
         </>}
-        {row.remark && <><dt>备注</dt><dd>{row.remark}</dd></>}
+        {row.remark && <><dt>备注</dt><dd>{withCode(row.remark)}</dd></>}
         <dt>执行方式</dt><dd>{[row.model, row.coord, row.agent, row.granularity && `粒度 ${row.granularity}`].filter(Boolean).join(' · ') || '—'}</dd>
-        {row.dirStack && <><dt>技术栈</dt><dd>{row.dirStack}</dd></>}
-        <dt>文件范围</dt><dd>{row.fileScope || '—'}</dd>
+        {row.dirStack && <><dt>技术栈</dt><dd>{withCode(row.dirStack)}</dd></>}
+        <dt>文件范围</dt><dd>{withCode(row.fileScope || '—')}</dd>
         {run && !row.resumed && <><dt>运行结果</dt><dd>{run.resultStatus && <Tag variant={resultTagVariant(run.resultStatus)}>{run.resultStatus}</Tag>} 改动 {run.filesChanged} 个文件 · {run.resultPath || '暂无结果文件'}</dd></>}
       </dl>
     );
@@ -613,9 +618,6 @@ export function SlicesView({
             <option key={list.filePath} value={list.filePath}>{list.fileName}</option>
           ))}
         </select>
-        {!!stats.total && (
-          <progress className="ma-slices__progress" value={stats.done} max={stats.total} aria-label="切片完成进度" />
-        )}
       </header>
       {activeList?.archived && (
         <div className="ma-slices__banner" role="status">
@@ -676,14 +678,14 @@ export function SlicesView({
                   }}
                 >
                   <span className="ma-slices__id">
-                    {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                    {!wide && (expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />)}
                     {row.id}
                   </span>
                   <span className="ma-slices__task">
-                    <strong>{title || row.id}</strong>
-                    {description && <span title={description}>{description}</span>}
+                    <strong>{withCode(title || row.id)}</strong>
+                    {description && <span title={description}>{withCode(description)}</span>}
                   </span>
-                  <Tag variant={statusTagVariant(kind)} icon={<StatusGlyph status={kind} spinning={kind === 'running'} />}>
+                  <Tag variant={!run && kind === 'waiting' ? 'neutral' : statusTagVariant(kind)} icon={<StatusGlyph status={kind} spinning={kind === 'running'} />}>
                     {run ? (run.status === DISPATCH_STATUS_DONE ? '已完成' : run.status === DISPATCH_STATUS_FAILED ? '失败' : runStatusText(run)) : cleanSliceStatusLabel(row.status)}
                   </Tag>
                   <span className="ma-slices__model">{row.model || '—'}</span>
@@ -719,7 +721,7 @@ export function SlicesView({
         {wide && focused && (
           <aside key={focused.id} className="ma-slices__inspector" aria-label="切片详情">
             <h3 className="ma-slices__inspector-title">{focused.id} · 切片详情</h3>
-            <p>{plainText(focused.description)}</p>
+            <p>{withCode(plainText(focused.description))}</p>
             {effectiveBucket(focused) === 'failed' && focused.latestRun?.errorMessage && <div className="ma-slices__note">{focused.latestRun.errorMessage}</div>}
             {renderDetails(focused)}
           </aside>
