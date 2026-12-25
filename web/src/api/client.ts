@@ -21,6 +21,12 @@ import {
   type ApiEvent,
   type BootstrapInfo,
   type Empty,
+  type ExecutorsListResult,
+  type ExecutorsSessionCancelParams,
+  type ExecutorsSessionGetParams,
+  type ExecutorsSessionGetResult,
+  type ExecutorsSessionSendParams,
+  type ExecutorsSessionSendResult,
   type LedgerRange,
   type LedgerSummaryResult,
   type MigratePreviewResult,
@@ -954,4 +960,37 @@ export function sessionAttachmentUrl(sessionId: string, attachmentId: string): s
   return buildUrl(
     `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}?token=${encodeURIComponent(config.token)}`,
   );
+}
+
+/* ==================== 下发器管理强类型调用辅助 ==================== */
+
+/** 读取全部已接入下发器的模型、评分与就绪状态；只读接口。 */
+export function executorsList(
+  options?: RpcCallOptions,
+): Promise<ExecutorsListResult> {
+  return rpc(RPC_METHODS.ExecutorsList, undefined, options);
+}
+
+/** 拉取下发器管理会话快照；afterSeq 大于 0 时只取增量事件。 */
+export function executorsSessionGet(
+  params: ExecutorsSessionGetParams,
+  options?: RpcCallOptions,
+): Promise<ExecutorsSessionGetResult> {
+  return rpc(RPC_METHODS.ExecutorsSessionGet, params, options);
+}
+
+/** 向下发器管理会话发送一条自然语言指令，返回本轮命中的档位与模型。 */
+export function executorsSessionSend(
+  params: ExecutorsSessionSendParams,
+  options?: RpcCallOptions,
+): Promise<ExecutorsSessionSendResult> {
+  return rpc(RPC_METHODS.ExecutorsSessionSend, params, options);
+}
+
+/** 取消下发器管理会话当前运行中的轮次。 */
+export function executorsSessionCancel(
+  params: ExecutorsSessionCancelParams,
+  options?: RpcCallOptions,
+): Promise<Empty> {
+  return rpc(RPC_METHODS.ExecutorsSessionCancel, params, options);
 }

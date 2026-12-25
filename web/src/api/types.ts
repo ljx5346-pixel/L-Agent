@@ -122,6 +122,10 @@ export const TOPIC_BRIDGE_CONNECTED = 'bridge.connected' as const;
 export const TOPIC_BRIDGE_DISCONNECTED = 'bridge.disconnected' as const;
 export const TOPIC_BRIDGE_RECONNECTED = 'bridge.reconnected' as const;
 
+/** 下发器管理会话事件主题，对应 internal/api/executors_session.go。 */
+export const TOPIC_EXECUTORS_SESSION_STREAM = 'executors.session.stream' as const;
+export const TOPIC_EXECUTORS_SESSION_EVENT = 'executors.session.event' as const;
+
 export type ApiEventTopic =
   | typeof TOPIC_CONFIG_CHANGED
   | typeof TOPIC_WORKSPACE_CHANGED
@@ -448,6 +452,12 @@ export const RPC_METHODS = {
   TerminalSnapshot: 'terminal.snapshot',
 
   MainAgentOptions: 'main_agent.options',
+
+  ExecutorsList: 'executors.list',
+  ExecutorsSessionGet: 'executors.session.get',
+  ExecutorsSessionSend: 'executors.session.send',
+  ExecutorsSessionCancel: 'executors.session.cancel',
+  ExecutorsSessionReset: 'executors.session.reset',
 
   DesignCreate: 'design.create',
 } as const;
@@ -2280,6 +2290,11 @@ export interface RpcMethodMap {
   'terminal.snapshot': { params: TerminalSnapshotParams; result: TerminalSnapshotResult };
 
   'main_agent.options': { params: Empty; result: MainAgentOptionsResult };
+  'executors.list': { params: Empty; result: ExecutorsListResult };
+  'executors.session.get': { params: ExecutorsSessionGetParams; result: ExecutorsSessionGetResult };
+  'executors.session.send': { params: ExecutorsSessionSendParams; result: ExecutorsSessionSendResult };
+  'executors.session.cancel': { params: ExecutorsSessionCancelParams; result: Empty };
+  'executors.session.reset': { params: ExecutorsSessionResetParams; result: ExecutorsSessionGetResult };
 }
 
 /* ==================== M4 内置终端与主Agent 选择（internal/api/api.go） ==================== */
@@ -2903,4 +2918,127 @@ export interface EndpointsBalanceResult {
   is_available: boolean;
   balances: EndpointBalance[];
   error?: string;
+}
+
+/* ==================== 下发器管理（internal/api/executors_list.go、executors_session.go） ==================== */
+
+/** 宿主类别：外部 CLI 执行器与 self 内部档位。 */
+export const EXECUTOR_HOST_EXTERNAL_CLI = 'external_cli' as const;
+export const EXECUTOR_HOST_SELF = 'self' as const;
+
+/** 评分来源类型：榜单实测、用户给定与折算推导。 */
+export const EXECUTOR_SCORE_SOURCE_MEASURED = 'measured' as const;
+export const EXECUTOR_SCORE_SOURCE_USER_GIVEN = 'user_given' as const;
+export const EXECUTOR_SCORE_SOURCE_FOLDED = 'folded' as const;
+
+export type ExecutorScoreSource =
+  | typeof EXECUTOR_SCORE_SOURCE_MEASURED
+  | typeof EXECUTOR_SCORE_SOURCE_USER_GIVEN
+  | typeof EXECUTOR_SCORE_SOURCE_FOLDED;
+
+/** 就绪状态：只有 ready 可参与选型。 */
+export const EXECUTOR_READINESS_READY = 'ready' as const;
+export const EXECUTOR_READINESS_DISABLED = 'disabled' as const;
+export const EXECUTOR_READINESS_STOPPED = 'stopped' as const;
+
+export type ExecutorReadiness =
+  | typeof EXECUTOR_READINESS_READY
+  | typeof EXECUTOR_READINESS_DISABLED
+  | typeof EXECUTOR_READINESS_STOPPED;
+
+/** executors.list 的结果，按宿主类别 → 模板 → 档位三层聚合。 */
+export interface ExecutorsListResult {
+  hosts: ExecutorHostGroup[];
+}
+
+/** 同一宿主类别下的全部模板；hostKind 为空表示组内模板行缺失、宿主类别未知。 */
+export interface ExecutorHostGroup {
+  hostKind: string;
+  templates: ExecutorTemplateItem[];
+}
+
+/** 一个下发器模板及其下的全部档位评分；命令参数与环境变量不进入列表视图。 */
+export interface ExecutorTemplateItem {
+  name: string;
+  hostKind: string;
+  /** 为 true 表示 executor_templates 中没有同名行，只有评分可用。 */
+  templateMissing?: boolean;
+  command?: string;
+  promptMode?: string;
+  logFormat?: string;
+  resultMode?: string;
+  requireSchema: boolean;
+  wsl: boolean;
+  idleTimeoutSec: number;
+  /** Unix 毫秒；模板行缺失时为 0。 */
+  updatedAt: number;
+  tiers: ExecutorTierItem[];
+}
+
+/** 一个档位的执行坐标、评分与就绪状态；三项编码跑分为 null 表示缺分，与实测 0 分不同。 */
+export interface ExecutorTierItem {
+  tierName: string;
+  coord: string;
+  price: number;
+  tokenQuota: number;
+  intelligenceIndex: number;
+  sweAtlasQna: number | null;
+  terminalBench: number | null;
+  frontierCode: number | null;
+  scoreSource: string;
+  scoreSourceNote?: string;
+  readiness: string;
+  /** Unix 毫秒。 */
+  updatedAt: number;
+}
+
+export interface ExecutorsSessionGetParams {
+  /** 为空时由服务端使用默认管理会话 ID。 */
+  sessionId?: string;
+  /** 大于 0 时只返回序号严格大于该值的事件，供增量拉取。 */
+  afterSeq?: number;
+}
+
+/** executors.session.get 的结果，events 与 SessionLogEvent 同形。 */
+export interface ExecutorsSessionGetResult {
+  sessionId: string;
+  status: string;
+  tier: string;
+  model?: string;
+  toolNames: string[];
+  lastSeq: number;
+  events: SessionLogEvent[];
+}
+
+export interface ExecutorsSessionSendParams {
+  sessionId?: string;
+  content: string;
+}
+
+export interface ExecutorsSessionSendResult {
+  sessionId: string;
+  status: string;
+  tier: string;
+  model: string;
+}
+
+export interface ExecutorsSessionCancelParams {
+  sessionId?: string;
+}
+
+export interface ExecutorsSessionResetParams {
+  sessionId?: string;
+}
+
+/** executors.session.stream 的负载。 */
+export interface ExecutorsSessionStreamEvent {
+  sessionId: string;
+  kind: SessionStreamKind;
+  delta: string;
+}
+
+/** executors.session.event 的负载；event 为 session.Event 原样透传。 */
+export interface ExecutorsSessionEventPayload {
+  sessionId: string;
+  event: SessionLogEvent;
 }
