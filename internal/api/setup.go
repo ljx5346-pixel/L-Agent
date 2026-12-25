@@ -1,5 +1,14 @@
 package api
 
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/ljx5346-pixel/L-Agent/internal/store"
+)
+
 var WorkspaceSetup = Method[SetupRequest, SetupReport]{"workspace.setup"}
 
 const MCPName = "L"
@@ -36,4 +45,47 @@ type SetupReport struct {
 	Items       []SetupItem      `json:"items"`
 	Preferences SetupPreferences `json:"preferences"`
 	Log         []string         `json:"log"`
+}
+
+// SystemFeaturesGet 读取内置功能的默认档位配置；只读，不接受任何写操作。
+var SystemFeaturesGet = Method[Empty, SystemFeaturesResult]{"system_features.get"}
+
+// SystemFeaturesSet 写入内置功能的默认档位配置；写入前校验档位存在。
+var SystemFeaturesSet = Method[SystemFeaturesSetParams, Empty]{"system_features.set"}
+
+// SystemFeaturesResult 是 system_features.get 的返回结果。
+type SystemFeaturesResult struct {
+	// ExecutorAdminTier 是下发器管理会话使用的档位，对应 YAML system_features.executor_admin.tier。
+	ExecutorAdminTier string `json:"executorAdminTier"`
+	// Tiers 是当前可选档位名，按字典序排列，供前端下拉联动使用。
+	Tiers []string `json:"tiers"`
+}
+
+// SystemFeaturesSetParams 是 system_features.set 的参数。
+type SystemFeaturesSetParams struct {
+	// ExecutorAdminTier 是下发器管理会话要使用的档位名，须存在于 tiers。
+	ExecutorAdminTier string `json:"executorAdminTier"`
+}
+
+// ReadSystemFeatures 返回当前内置功能默认档位与可选档位列表。
+func ReadSystemFeatures(cfg *store.ConfigFile) SystemFeaturesResult {
+	c := cfg.Get()
+	names := slices.Sorted(maps.Keys(c.Tiers))
+	return SystemFeaturesResult{
+		ExecutorAdminTier: c.SystemFeatures.ExecutorAdmin.Tier,
+		Tiers:             names,
+	}
+}
+
+// SaveSystemFeatures 写入下发器管理会话的默认档位。
+// 写入前先做与 store 侧 validate() 相同的存在性校验，避免把不存在的档位名写进 config.yaml。
+func SaveSystemFeatures(cfg *store.ConfigFile, p SystemFeaturesSetParams) error {
+	tier := strings.TrimSpace(p.ExecutorAdminTier)
+	if _, ok := cfg.Get().Tiers[tier]; !ok {
+		return fmt.Errorf("%w: system_features.executor_admin.tier 未在 tiers 中定义，实际为 %q",
+			store.ErrInvalidConfig, p.ExecutorAdminTier)
+	}
+	return cfg.Update(func(c *store.Config) {
+		c.SystemFeatures.ExecutorAdmin.Tier = tier
+	})
 }

@@ -33,6 +33,19 @@ type Config struct {
 	MainAgent MainAgentConfig `yaml:"main_agent"`
 	// Dispatch 是任务下发服务的队列与默认行为配置；旧配置缺该段时沿用内置缺省值。
 	Dispatch DispatchConfig `yaml:"dispatch"`
+	// SystemFeatures 是内置功能各自使用的默认档位；旧配置缺该段时沿用内置缺省值。
+	SystemFeatures SystemFeaturesConfig `yaml:"system_features"`
+}
+
+// SystemFeaturesConfig 是内置功能的默认模型配置，按功能名分组。
+type SystemFeaturesConfig struct {
+	// ExecutorAdmin 是下发器管理会话使用的档位配置。
+	ExecutorAdmin SystemFeatureTierConfig `yaml:"executor_admin"`
+}
+
+// SystemFeatureTierConfig 是一个内置功能指定的默认档位，Tier 须存在于 Tiers。
+type SystemFeatureTierConfig struct {
+	Tier string `yaml:"tier"`
 }
 
 // DispatchConfig 是任务下发的队列与默认值设置。
@@ -363,6 +376,9 @@ main_agent:
       model: gpt-6-astra
       command: codex
       args: []
+system_features:
+  executor_admin:
+    tier: flash   # 下发器管理会话使用的档位，须在 tiers 中存在
 `
 
 func defaultConfig() Config {
@@ -427,7 +443,8 @@ func defaultConfig() Config {
 				{ID: "codex", Name: "Codex", Tool: "codex", Model: "gpt-6-astra", Command: "codex", Args: []string{}},
 			},
 		},
-		Dispatch: DispatchConfig{MaxConcurrent: 0, DefaultTimeoutSec: DefaultExecutorIdleTimeoutSec},
+		Dispatch:       DispatchConfig{MaxConcurrent: 0, DefaultTimeoutSec: DefaultExecutorIdleTimeoutSec},
+		SystemFeatures: SystemFeaturesConfig{ExecutorAdmin: SystemFeatureTierConfig{Tier: "flash"}},
 	}
 }
 
@@ -629,6 +646,11 @@ func (c Config) validate() error {
 	}
 	if c.Dispatch.DefaultTimeoutSec < 0 {
 		return fmt.Errorf("%w: dispatch.default_timeout_sec 不能为负数，实际为 %d", ErrInvalidConfig, c.Dispatch.DefaultTimeoutSec)
+	}
+	// 内置功能指定的默认档位必须存在于 tiers，写法与 llm.default_tier 的外键校验一致。
+	if _, ok := c.Tiers[c.SystemFeatures.ExecutorAdmin.Tier]; !ok {
+		return fmt.Errorf("%w: system_features.executor_admin.tier 未在 tiers 中定义，实际为 %q",
+			ErrInvalidConfig, c.SystemFeatures.ExecutorAdmin.Tier)
 	}
 	return c.MainAgent.validate()
 }
@@ -956,6 +978,9 @@ func (f *ConfigFile) applyToNode(c Config) {
 	dispatchNode := mapChild(root, "dispatch")
 	setInt(dispatchNode, "max_concurrent", c.Dispatch.MaxConcurrent)
 	setInt(dispatchNode, "default_timeout_sec", c.Dispatch.DefaultTimeoutSec)
+
+	featuresNode := mapChild(root, "system_features")
+	setScalar(mapChild(featuresNode, "executor_admin"), "tier", c.SystemFeatures.ExecutorAdmin.Tier)
 }
 
 // mapChild 返回 parent 下名为 key 的映射节点，不存在或类型不符时新建。
