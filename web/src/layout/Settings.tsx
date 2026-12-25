@@ -82,6 +82,23 @@ function parseStatusResult(raw: unknown): StatusResult | null {
   };
 }
 
+const RPC_SYSTEM_FEATURES_GET = 'system_features.get';
+const RPC_SYSTEM_FEATURES_SET = 'system_features.set';
+
+interface SystemFeaturesResult {
+  executorAdminTier: string;
+  tiers: string[];
+}
+
+function parseSystemFeatures(raw: unknown): SystemFeaturesResult {
+  const rec = asRecord(raw);
+  const rawTiers = Array.isArray(rec?.tiers) ? rec.tiers : [];
+  return {
+    executorAdminTier: readString(rec?.executorAdminTier) ?? '',
+    tiers: rawTiers.map((item) => (typeof item === 'string' ? item : '')).filter(Boolean),
+  };
+}
+
 function formatStartedAt(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) {
     return '—';
@@ -150,6 +167,9 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const [agentOptions, setAgentOptions] = useState<MainAgentOptionsResult | null>(null);
   const [agentError, setAgentError] = useState('');
+  const [systemFeatures, setSystemFeatures] = useState<SystemFeaturesResult | null>(null);
+  const [featureTierError, setFeatureTierError] = useState('');
+  const [featureTierSaving, setFeatureTierSaving] = useState(false);
   const [systemStatus, setSystemStatus] = useState<StatusResult | null>(null);
   const [aboutLoading, setAboutLoading] = useState(false);
   const [aboutError, setAboutError] = useState('');
@@ -163,6 +183,36 @@ export function SettingsPage({
       setAgentError(errorText(err));
     }
   }, []);
+
+  const loadSystemFeatures = useCallback(async () => {
+    setFeatureTierError('');
+    try {
+      const res = await rpc<Record<string, never>, SystemFeaturesResult>(RPC_SYSTEM_FEATURES_GET);
+      setSystemFeatures(parseSystemFeatures(res));
+    } catch (err) {
+      setFeatureTierError(errorText(err));
+    }
+  }, []);
+
+  const handleExecutorAdminTierChange = useCallback(async (nextTier: string) => {
+    if (nextTier === '' || nextTier === systemFeatures?.executorAdminTier) {
+      return;
+    }
+    setFeatureTierSaving(true);
+    setFeatureTierError('');
+    try {
+      await rpc<{ executorAdminTier: string }, Record<string, never>>(
+        RPC_SYSTEM_FEATURES_SET,
+        { executorAdminTier: nextTier },
+      );
+      const refreshed = await rpc<Record<string, never>, SystemFeaturesResult>(RPC_SYSTEM_FEATURES_GET);
+      setSystemFeatures(parseSystemFeatures(refreshed));
+    } catch (err) {
+      setFeatureTierError(errorText(err));
+    } finally {
+      setFeatureTierSaving(false);
+    }
+  }, [systemFeatures?.executorAdminTier]);
 
   const loadAbout = useCallback(async () => {
     setAboutLoading(true);
@@ -186,10 +236,28 @@ export function SettingsPage({
     if (category === 'session' && agentOptions === null && agentError === '') {
       void loadAgentOptions();
     }
+    if (category === 'session' && systemFeatures === null && featureTierError === '') {
+      void loadSystemFeatures();
+    }
     if (category === 'about' && systemStatus === null && !aboutLoading && aboutError === '') {
       void loadAbout();
     }
-  }, [category, agentOptions, agentError, systemStatus, aboutLoading, aboutError, loadAgentOptions, loadAbout]);
+  }, [
+    category,
+    agentOptions,
+    agentError,
+    systemFeatures,
+    featureTierError,
+    systemStatus,
+    aboutLoading,
+    aboutError,
+    loadAgentOptions,
+    loadSystemFeatures,
+    loadAbout,
+  ]);
+
+  const tierNames = agentOptions?.tiers.map((tier) => tier.name).filter(Boolean) ?? [];
+  const executorAdminTier = systemFeatures?.executorAdminTier ?? '';
 
   return (
     <div className="ma-scrim" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
@@ -294,8 +362,16 @@ export function SettingsPage({
                 <div className="ma-settings__card">
                   <div className="ma-settings__card-head">
                     <strong>已有 Agent 与档位配置</strong>
-                    {agentError !== '' && (
-                      <Button size="sm" variant="secondary" icon={<RefreshCw size={12} />} onClick={() => void loadAgentOptions()}>
+                    {(agentError !== '' || featureTierError !== '') && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<RefreshCw size={12} />}
+                        onClick={() => {
+                          if (agentError !== '') void loadAgentOptions();
+                          if (featureTierError !== '') void loadSystemFeatures();
+                        }}
+                      >
                         重试
                       </Button>
                     )}
@@ -308,6 +384,26 @@ export function SettingsPage({
                     <dl className="ma-settings__kv">
                       <dt>默认档位</dt>
                       <dd>{agentOptions.defaultTier || '未指定'}</dd>
+                      <dt>下发器管理档位</dt>
+                      <dd>
+                        <select
+                          aria-label="下发器管理档位"
+                          className="ma-settings__select"
+                          disabled={featureTierSaving || tierNames.length === 0 || systemFeatures === null}
+                          value={executorAdminTier}
+                          onChange={(event) => void handleExecutorAdminTierChange(event.target.value)}
+                        >
+                          {executorAdminTier === '' && <option value="">未指定</option>}
+                          {executorAdminTier !== '' && !tierNames.includes(executorAdminTier) && (
+                            <option value={executorAdminTier}>{executorAdminTier}</option>
+                          )}
+                          {tierNames.map((name) => (
+                            <option key={name} value={name}>{name}</option>
+                          ))}
+                        </select>
+                        {featureTierSaving && <span className="ma-settings__note"> 保存中…</span>}
+                        {featureTierError !== '' && <span className="ma-settings__error"> {featureTierError}</span>}
+                      </dd>
                       <dt>已配置档位数</dt>
                       <dd>{agentOptions.tiers.length}</dd>
                       <dt>默认注入技能</dt>
