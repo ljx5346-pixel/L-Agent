@@ -54,6 +54,7 @@ import {
   type StatusKind,
 } from '../components';
 import { LogEvent } from './LogEvent';
+import { InfoTip } from '../components/InfoTip';
 import './LogWatchView.css';
 
 /** 独立日志文件可选解析格式，与 task.logs.open.format 一致；托管运行由服务端按模板决定。 */
@@ -1009,7 +1010,7 @@ export function LogWatchView({
         {!connecting && (
           <section className="ma-logwatch__start" aria-label="观察日志文件">
             <div className="ma-logwatch__open-file">
-              <h3 className="ma-logwatch__section-title"><FileText size={20} aria-hidden="true" /> 打开日志文件</h3>
+              <h3 className="ma-logwatch__section-title"><FileText size={20} aria-hidden="true" /> 打开日志文件 <InfoTip text="文件尚未创建时会自动等待。跟随日志只读取内容，不影响写入进程。" /></h3>
               <div className="ma-logwatch__open">
                 <Input
                   icon={<FolderOpen size={14} />}
@@ -1054,9 +1055,6 @@ export function LogWatchView({
                   打开并跟随
                 </Button>
               </div>
-              <p className="ma-logwatch__hint">
-                文件尚未创建时会自动等待。跟随日志只读取内容，不影响写入进程。
-              </p>
             </div>
           </section>
         )}

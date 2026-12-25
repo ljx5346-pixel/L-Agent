@@ -109,6 +109,7 @@ import {
   buildDesignReferencePrompt,
   type DesignReference,
 } from './design/designReference';
+import { InfoTip } from '../components/InfoTip';
 import './SessionView.css';
 
 /** 会话窗口向 App 暴露的入口：全局键位、实时事件与全量重拉都经此转发。 */
@@ -1703,7 +1704,7 @@ export function SessionView({
               canSupplement={Boolean(supplementRunId)}
               sending={sending}
               disabled={!current}
-              placeholder={supplementRunId ? '补充文本指令，当前步骤结束后接收' : current ? '输入消息，/ 调用技能和指令，@ 引用文件' : '请先按 Ctrl+N 新建会话后再发送消息…'}
+              placeholder={supplementRunId ? '补充文本指令，当前步骤结束后接收' : current ? '输入消息，/ 调用技能和指令，@ 引用文件' : '按 Ctrl+N 新建会话'}
               attachments={attachments}
               onAddFiles={(files) => void addFiles(files)}
               onRemoveAttachment={removeAttachment}
@@ -1809,7 +1810,7 @@ export function SessionView({
                       )}
                     </div>
                     <div className="ma-session__reasoning-group" role="radiogroup" aria-label="推理强度">
-                      <span className="ma-session__reasoning-label">推理强度</span>
+                      <span className="ma-session__reasoning-label">推理强度 <InfoTip text="选模型时应用所选推理强度。" /></span>
                       <div className="ma-session__reasoning-seg">
                         {(['low', 'medium', 'high', 'max'] as const).map((value) => (
                           <button
@@ -1825,9 +1826,6 @@ export function SessionView({
                         ))}
                       </div>
                     </div>
-                  </div>
-                  <div className="ma-session__model-help">
-                    选模型时应用上方推理强度。
                   </div>
                   {modelFilterTabs.length > 1 && (
                     <div className="ma-session__model-tabs" role="tablist" aria-label="渠道分组">

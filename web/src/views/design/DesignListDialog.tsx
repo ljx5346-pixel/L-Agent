@@ -357,9 +357,6 @@ export function DesignListDialog({ open, workspacePath, onOpen, onClose }: Desig
               <div className="ma-design__state">
                 <FolderOpen size={18} />
                 <span className="ma-design__state-title">请先打开工作目录</span>
-                <span className="ma-design__state-message">
-                  本地设计稿按项目工作目录隔离保存，选择项目后即可查看或新建当前项目的设计稿。
-                </span>
               </div>
             )}
             {hasWorkspace && loading && items.length === 0 && (

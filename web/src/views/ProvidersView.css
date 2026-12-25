@@ -9,8 +9,6 @@
   --muted: color-mix(in srgb, var(--text) 56%, var(--panel));
   --line: color-mix(in srgb, var(--text) 14%, var(--panel));
   --wash: color-mix(in srgb, var(--text) 4%, var(--panel));
-  --accent: #1677ff;
-  --accent-edge: var(--accent);
   --font-size-sm: 12px;
   --font-size-md: 13px;
   --font-size-xs: 11px;
@@ -55,9 +53,9 @@
 }
 .ma-providers .ma-btn--secondary { background: transparent; border-color: var(--line); color: var(--text); }
 .ma-providers .ma-btn--secondary:hover:enabled { background: var(--wash); }
-.ma-providers .ma-btn--primary { background: var(--accent); color: white; }
-.ma-providers__quick .ma-btn:last-child { background: var(--accent); color: white; border-color: transparent; }
-.ma-providers__quick .ma-btn:last-child:hover { background: #1267dd; }
+.ma-providers .ma-btn--primary { background: var(--accent); color: var(--on-accent); }
+.ma-providers__quick .ma-btn:last-child { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.ma-providers__quick .ma-btn:last-child:hover { background: var(--accent-edge); }
 .ma-providers__scroll {
   flex: 1;
   min-height: 0;
@@ -2897,11 +2895,6 @@
 .ma-providers__heatmap-dot--l2 { background-color: var(--accent-soft, var(--hover)); opacity: 0.75; }
 .ma-providers__heatmap-dot--l3 { background-color: var(--accent); opacity: 0.55; }
 .ma-providers__heatmap-dot--l4 { background-color: var(--accent); opacity: 0.9; }
-
-.ma-providers__heatmap-legend-hint {
-  margin-left: 8px;
-  color: var(--dim);
-}
 
 .ma-providers__heatmap-detail {
   display: flex;

@@ -294,7 +294,7 @@
   font-weight: var(--font-weight-title);
 }
 
-.ma-logwatch__section-title svg {
+.ma-logwatch__section-title > svg {
   box-sizing: content-box;
   color: var(--accent);
   background: var(--accent-soft);

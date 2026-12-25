@@ -164,6 +164,7 @@ import { AggregatePanel, type CandidateToggleAction } from './providers/Aggregat
 import { TaskCenterTab } from './providers/TaskCenterTab';
 import { useWidePane } from './useWidePane';
 import { totalTokens } from './providers/ledgerUsage';
+import { InfoTip } from '../components/InfoTip';
 import './ProvidersView.css';
 
 type Tone = TagVariant;
@@ -3692,14 +3693,13 @@ export function ProvidersView({
           <div className="ma-providers__usage-shell">
             <div className="token-head">
               <strong>Token 用量</strong>
-              <span>本机流水 · 明细含下发任务 · 日累计已存盘</span>
+              <span><InfoTip text="本机流水，明细含下发任务，日累计已存盘。按渠道、供应商、账号和模型统计用量。悬停数字查看 Token 拆分与性能口径；逐笔明细保留最近 500 笔，按日历史也会保留。" /></span>
               <button type="button" onClick={() => {
                 setUsageRefresh(value => value + 1);
                 if (usageSubTab === 'summary') void loadUsage(usage.range);
               }}>刷新</button>
               <button type="button" onClick={onUsageDone}>完成</button>
             </div>
-            <p className="token-guide">按渠道、供应商、账号和模型统计用量。悬停数字查看 Token 拆分与性能口径；逐笔明细保留最近 500 笔（含下发任务），按日历史也会保留。</p>
             <div className="ma-providers__usage-subbar">
               <div className="ma-providers__segmented" role="tablist" aria-label="用量看板子视图">
                 {USAGE_SUB_TABS.map((item) => (

@@ -25,6 +25,7 @@ import {
   Tag,
   X,
 } from '../components';
+import { InfoTip } from '../components/InfoTip';
 
 export const DefaultApproval = createContext<ApprovalPolicy>('ask');
 
@@ -233,8 +234,7 @@ export function SettingsPage({
 
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
-                    <strong>渠道与模型中心</strong>
-                    <span>管理供应商账号、余额、官方 API 与本机网关</span>
+                    <strong>渠道与模型中心 <InfoTip text="管理供应商账号、余额、官方 API 与本机网关" /></strong>
                   </div>
                   <Button size="sm" variant="secondary" icon={<Plug size={13} />} onClick={() => onOpenProviders('providers')}>
                     打开渠道弹窗
@@ -243,8 +243,7 @@ export function SettingsPage({
 
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
-                    <strong>工作区窗口布局</strong>
-                    <span>将分屏与停靠窗口恢复为默认单会话布局</span>
+                    <strong>工作区窗口布局 <InfoTip text="将分屏与停靠窗口恢复为默认单会话布局" /></strong>
                   </div>
                   <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onResetLayout}>
                     恢复默认布局
@@ -258,7 +257,6 @@ export function SettingsPage({
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
                     <strong>界面主题</strong>
-                    <span>即时切换并持久化保存</span>
                   </div>
                   <select
                     aria-label="界面主题"
@@ -276,9 +274,8 @@ export function SettingsPage({
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
                     <strong>左侧导航栏</strong>
-                    <span>当前状态：{navCollapsed ? '已收起' : '已展开'}（Ctrl+B）</span>
                   </div>
-                  <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onToggleNav}>
+                  <Button size="sm" variant="secondary" disabled={workspacePath === ''} onClick={onToggleNav} title="Ctrl+B">
                     {navCollapsed ? '展开导航' : '收起导航'}
                   </Button>
                 </div>
@@ -289,15 +286,10 @@ export function SettingsPage({
               <div className="ma-settings__section">
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
-                    <strong>默认会话权限</strong>
-                    <span>更改自动保存，从下一轮对话生效</span>
+                    <strong>默认会话权限 <InfoTip text="更改自动保存，从下一轮对话生效。按需审批会在执行写入等操作前询问。仅白名单会拒绝名单外的操作。Full Access 自动允许工具调用，仍执行强制禁令。单独指定权限的会话和执行器不受影响。" /></strong>
                   </div>
                   <AccessSelect value={policy} onChange={value => { if (value) onPolicy(value); }} />
                 </div>
-
-                <p className="ma-settings__note">
-                  按需审批会在执行写入等操作前询问。仅白名单会拒绝名单外的操作。Full Access 自动允许工具调用，仍执行强制禁令。单独指定权限的会话和执行器不受影响。
-                </p>
 
                 <div className="ma-settings__card">
                   <div className="ma-settings__card-head">
@@ -339,7 +331,6 @@ export function SettingsPage({
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
                     <strong>模型来源配置</strong>
-                    <span>前往渠道弹窗配置供应商或官方 API 端点</span>
                   </div>
                   <div className="ma-settings__actions">
                     <Button size="sm" variant="secondary" onClick={() => onOpenProviders('providers')}>
@@ -357,8 +348,7 @@ export function SettingsPage({
               <div className="ma-settings__section">
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
-                    <strong>项目初始化与开发环境</strong>
-                    <span>检查当前目录的规范文档、Git、工具挂载与本机运行环境（仅在点击后打开检测，不在进入设置时执行）</span>
+                    <strong>项目初始化与开发环境 <InfoTip text="检查当前目录的规范文档、Git、工具挂载与本机运行环境（仅在点击后打开检测，不在进入设置时执行）" /></strong>
                   </div>
                   <Button
                     size="sm"
@@ -383,8 +373,7 @@ export function SettingsPage({
               <div className="ma-settings__section">
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
-                    <strong>命令面板</strong>
-                    <span>快速检索并执行工作区、视图与窗口操作（Ctrl+P）</span>
+                    <strong>命令面板 <InfoTip text="快速检索并执行工作区、视图与窗口操作（Ctrl+P）" /></strong>
                   </div>
                   <Button size="sm" variant="secondary" icon={<Command size={13} />} onClick={onOpenPalette}>
                     打开命令面板…
@@ -393,8 +382,7 @@ export function SettingsPage({
 
                 <div className="ma-settings__item">
                   <div className="ma-settings__item-info">
-                    <strong>快捷键帮助</strong>
-                    <span>查看全部全局、窗口分屏与会话快捷键（?）</span>
+                    <strong>快捷键帮助 <InfoTip text="查看全部全局、窗口分屏与会话快捷键（?）" /></strong>
                   </div>
                   <Button size="sm" variant="secondary" icon={<Key size={13} />} onClick={onOpenHelp}>
                     查看快捷键…

@@ -48,6 +48,7 @@ import {
   type TagVariant,
 } from '../components';
 import { useWidePane } from './useWidePane';
+import { InfoTip } from '../components/InfoTip';
 import './SlicesView.css';
 
 /** 切片窗口向 App 暴露的入口：App 把清单与下发相关事件转发到已打开的切片窗口。 */
@@ -698,9 +699,10 @@ export function SlicesView({
               {!loaded ? '正在读取切片清单…' : !lists.length ? (
                 <>
                   <Layers size={24} aria-hidden="true" />
-                  <strong>当前目录没有切片清单</strong>
-                  <code>Document/开发文档/切片清单-*.md</code>
-                  <code>Document/归档/*/切片清单-*.md</code>
+                  <strong>
+                    当前目录没有切片清单{' '}
+                    <InfoTip label="清单查找位置" text="查找 Document/开发文档/切片清单-*.md 与 Document/归档/*/切片清单-*.md" />
+                  </strong>
                 </>
               ) : !slices.length ? '清单中没有切片条目' : (
                 <>

@@ -1382,3 +1382,44 @@
   outline: var(--focus-width) solid var(--accent);
   outline-offset: var(--focus-offset);
 }
+
+/* ==================== 说明图标与提示气泡 ==================== */
+.ma-infotip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--dim);
+  vertical-align: middle;
+  cursor: help;
+  opacity: 0.7;
+}
+
+.ma-infotip:hover,
+.ma-infotip:focus-visible {
+  background: var(--hover);
+  color: var(--accent);
+  opacity: 1;
+}
+
+.ma-infotip__bubble {
+  position: fixed;
+  z-index: calc(var(--z-toast) + 2);
+  padding: 8px 10px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-body);
+  line-height: 1.6;
+  white-space: normal;
+  pointer-events: none;
+}

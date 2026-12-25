@@ -33,6 +33,7 @@ import {
   X,
   type TagVariant,
 } from '../../components';
+import { InfoTip } from '../../components/InfoTip';
 
 const PROTOCOL_OPENAI = 'openai';
 const PROTOCOL_ANTHROPIC = 'anthropic';
@@ -515,9 +516,7 @@ export function OfficialEndpointsTab({ onNotify }: OfficialEndpointsTabProps) {
         <Button size="sm" variant="secondary" icon={<Plus size={13} />} onClick={() => openCreate(null)}>
           新建自定义端点
         </Button>
-        <span className="ma-providers__aggregate-hint">
-          官方 API 与自定义端点的 Key 加密保存在本机；会话选择「官方 API」来源时直接调用，不经过聚合通道。
-        </span>
+        <InfoTip text="官方 API 与自定义端点的 Key 加密保存在本机；会话选择「官方 API」来源时直接调用，不经过聚合通道。" />
         <span className="ma-providers__spacer" />
         <Button size="sm" variant="secondary" icon={<RefreshCw size={13} />} loading={loading} onClick={() => void load()}>
           刷新列表

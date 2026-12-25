@@ -1021,3 +1021,18 @@
   flex-direction: column;
   overflow: hidden;
 }
+.ma-session__notice button {
+  margin-left: var(--space-1);
+  padding: 1px 10px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.ma-session__notice button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}

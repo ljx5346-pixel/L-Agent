@@ -34,6 +34,7 @@ import {
   Terminal,
   X,
 } from '../../components';
+import { InfoTip } from '../../components/InfoTip';
 
 /** 网关模型清单的卡片默认展开上限：超过该条数的供应商卡片默认折叠，避免弹窗撑成长条。 */
 const MODEL_CARD_AUTOCOLLAPSE_AT = 24;
@@ -594,10 +595,8 @@ export function GatewayModal({ open, status, providerName, onClose, onStatusChan
               >
                 {copiedToken ? '已复制' : '复制'}
               </Button>
+              <InfoTip text="设置页会被截图或投屏，默认只显示脱敏令牌；仅在需要粘贴给客户端时点「显示明文」。" />
             </div>
-            <p className="ma-providers__backup-hint">
-              设置页会被截图或投屏，默认只显示脱敏令牌；仅在需要粘贴给客户端时点「显示明文」。
-            </p>
           </section>
 
           <section className="ma-providers__gateway-viewer">
@@ -781,6 +780,7 @@ export function GatewayModal({ open, status, providerName, onClose, onStatusChan
                   >
                     刷新
                   </Button>
+                  <InfoTip text="这张表只含已开启的模型；「真实档位」是网关下发的 wire 值，「客户端该填」是 OpenAI 协议的规范档位名，未登记的档位名称会被拒绝。" />
                 </div>
                 {effortsError !== '' && (
                   <div className="ma-providers__notice ma-providers__notice--err">
@@ -788,9 +788,6 @@ export function GatewayModal({ open, status, providerName, onClose, onStatusChan
                     <span>读取思考档位对照表失败：{effortsError}</span>
                   </div>
                 )}
-                <p className="ma-providers__backup-hint">
-                  这张表只含已开启的模型；「真实档位」是网关下发的 wire 值，「客户端该填」是 OpenAI 协议的规范档位名，未登记的档位名称会被拒绝。
-                </p>
                 {efforts === null && effortsLoading ? (
                   <div className="ma-providers__placeholder">
                     <Loader2 size={13} />

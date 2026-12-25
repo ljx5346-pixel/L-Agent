@@ -1046,3 +1046,21 @@
   flex-direction: column;
   overflow: hidden;
 }
+
+/* 设置项：用分隔线代替逐项底色卡片 */
+.ma-settings__section > .ma-settings__item {
+  padding: 12px 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.ma-settings__section > .ma-settings__item + .ma-settings__item {
+  border-top: var(--border-width) solid var(--border);
+}
+
+.ma-settings__item-info strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

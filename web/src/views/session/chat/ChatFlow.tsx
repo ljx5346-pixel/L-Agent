@@ -158,9 +158,6 @@ function EmptyHero({ onQuickPrompt }: EmptyHeroProps) {
         <AgentMark size={40} />
       </div>
       <h2 className="ma-chat__hero-title">开始新的对话</h2>
-      <p className="ma-chat__hero-desc">
-        输入你的需求，Agent 会在执行过程中展示思考过程与每一步工具调用。
-      </p>
       <div className="ma-chat__hero-prompts">
         {QUICK_PROMPTS.map((prompt) => (
           <button

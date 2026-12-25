@@ -30,6 +30,7 @@ import {
   Trash2,
   type TableColumn,
 } from '../../components';
+import { InfoTip } from '../../components/InfoTip';
 
 export interface DailyHeatmapTabProps {
   providerName: (provider: string) => string;
@@ -635,9 +636,7 @@ export function DailyHeatmapTab({ providerName, reloadToken = 0, onNotify }: Dai
                 <span key={level} className={`ma-providers__legend-dot ma-providers__heatmap-dot--l${level}`} />
               ))}
               <span className="ma-providers__legend-item">多</span>
-              <span className="ma-providers__legend-item ma-providers__heatmap-legend-hint">
-                按日总 Token 分档；悬停查看请求数与性能分布，点击任意一天下钻明细
-              </span>
+              <InfoTip text="按日总 Token 分档；悬停查看请求数与性能分布，点击任意一天下钻明细" />
             </div>
           </>
         )}

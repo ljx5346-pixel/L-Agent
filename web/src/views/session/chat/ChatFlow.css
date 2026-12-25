@@ -55,7 +55,6 @@
 .ma-chat__hero { display: grid; justify-items: center; gap: var(--space-3); padding: var(--space-6) var(--space-4); text-align: center; }
 .ma-chat__hero-mark { display: inline-flex; }
 .ma-chat__hero-title { margin: 0; color: var(--text); font-size: var(--font-size-lg); font-weight: 600; }
-.ma-chat__hero-desc { margin: 0; color: var(--dim); font-size: var(--font-size-sm); }
 .ma-chat__hero-prompts { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); }
 .ma-chat__hero-prompt { padding: var(--space-1) var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius-pill); background: var(--panel); color: var(--dim); font: inherit; font-size: var(--font-size-sm); cursor: pointer; transition: background var(--transition-fast), color var(--transition-fast); }
 .ma-chat__hero-prompt:hover { background: var(--hover); color: var(--text); }

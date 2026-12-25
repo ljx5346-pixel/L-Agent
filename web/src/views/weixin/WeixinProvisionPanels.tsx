@@ -12,6 +12,7 @@ import {
 } from '../../api/weixin';
 import { WeixinDiagnostic, provisioningErrorTitle } from './WeixinDiagnostic';
 import { WeixinLogo } from './WeixinLogo';
+import { InfoTip } from '../../components/InfoTip';
 
 export function WeixinLoadingView() {
   return (
@@ -38,8 +39,8 @@ export function WeixinEmptyView({ onStart, busy }: WeixinEmptyViewProps) {
           </div>
           <h3>扫一次码，就能在微信里使用 MyAgent</h3>
           <p>
-            二维码由腾讯微信 iLink 服务签发。用手机微信扫描并确认后，账号凭据会直接写入 MyAgent 宿主，
-            界面不会接触登录令牌。
+            用手机微信扫描并确认即可。{' '}
+            <InfoTip text="二维码由腾讯微信 iLink 服务签发。确认后账号凭据直接写入 MyAgent 宿主，界面不会接触登录令牌。" />
           </p>
           <div className="ma-weixin-actions">
             <button
