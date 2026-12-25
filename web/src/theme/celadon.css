@@ -1,0 +1,113 @@
+/*
+ * 「青瓷（celadon）」浅色皮肤。
+ * 前半部分与 tokens.css 的语义色一一对应；后半部分是只在本皮肤下生效的少量版式调整。
+ */
+
+[data-theme='celadon'] {
+  color-scheme: light;
+
+  --bg: #f3f7f5;
+  --chrome: #e8f0ed;
+  --panel: #ffffff;
+  --header: #f0f5f3;
+  --raised: #e3f0ec;
+  --inset: #f6f9f8;
+  --pressed: #d6e6e1;
+  --border: #dae5e1;
+  --border-strong: #bdd0ca;
+  --text: #17302c;
+  --dim: #526a65;
+  --accent: #0b6e65;
+  --accent-edge: #08574f;
+  --on-accent: #ffffff;
+  --ok: #3d7317;
+  --ok-bg: #edf6e4;
+  --warn: #8f5500;
+  --on-warn: #ffffff;
+  --err: #b93229;
+  --err-edge: #9f2a22;
+  --on-err: #ffffff;
+  --err-bg: #fceeec;
+  --sel: #cde9e2;
+  --scrim: rgba(16, 40, 36, 0.32);
+
+  --hover: rgba(16, 60, 52, 0.05);
+  --accent-soft: rgba(11, 110, 101, 0.1);
+  --warn-soft: rgba(143, 85, 0, 0.1);
+  --err-soft: rgba(185, 50, 41, 0.1);
+  --ok-soft: rgba(61, 115, 23, 0.1);
+
+  --shadow-sm: 0 1px 3px rgba(16, 60, 52, 0.08);
+  --shadow-md: 0 6px 20px rgba(16, 60, 52, 0.08), 0 1px 3px rgba(16, 60, 52, 0.05);
+  --shadow-lg: 0 14px 32px rgba(16, 60, 52, 0.14), 0 4px 10px rgba(16, 60, 52, 0.07);
+
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 16px;
+}
+
+/* 导航、状态栏与停靠区共用浅青外框，白色窗口浮在其上 */
+[data-theme='celadon'] .ma-shell__nav {
+  border-right-color: transparent;
+}
+
+[data-theme='celadon'] .ma-shell__status {
+  background-color: var(--chrome);
+  border-top-color: transparent;
+}
+
+[data-theme='celadon'] .ma-dock-workspace {
+  padding-right: 8px;
+  background-color: var(--chrome);
+}
+
+[data-theme='celadon'] .ma-dock-group {
+  border-radius: 14px;
+}
+
+[data-theme='celadon'] .ma-dock-tabbar {
+  background-color: var(--panel);
+}
+
+/* 导航选中项改为白色浮起 */
+[data-theme='celadon'] .ma-shell__nav-item {
+  border: var(--border-width) solid transparent;
+}
+
+[data-theme='celadon'] .ma-shell__nav-group .ma-shell__nav-item--selected {
+  background-color: var(--panel);
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+}
+
+[data-theme='celadon'] .ma-shell__recent-list .ma-shell__nav-item--selected {
+  background-color: var(--raised);
+}
+
+/* 会话：分段标签、用户气泡与输入卡片 */
+[data-theme='celadon'] .ma-session__view-tabs {
+  border-color: transparent;
+  background-color: var(--header);
+}
+
+[data-theme='celadon'] .ma-session__view-tab--active {
+  background-color: var(--panel);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+
+[data-theme='celadon'] .ma-chat__user-bubble {
+  border-color: transparent;
+}
+
+[data-theme='celadon'] .ma-composer__card {
+  border-radius: 14px;
+  box-shadow: var(--shadow-md);
+}
+
+[data-theme='celadon'] .ma-composer__card:focus-within {
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    var(--shadow-md);
+}

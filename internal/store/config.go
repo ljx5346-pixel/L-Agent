@@ -73,7 +73,7 @@ const (
 )
 
 type UIConfig struct {
-	// Skin 取 night（夜航）或 paper（纸白）。
+	// Skin 取 night（夜航）、paper（纸白）或 celadon（青瓷）。
 	Skin string `yaml:"skin"`
 }
 
@@ -269,7 +269,7 @@ type ExternalMainAgentPreset struct {
 }
 
 const defaultConfigText = `ui:
-  skin: night   # night 夜航 | paper 纸白
+  skin: night   # night 夜航 | paper 纸白 | celadon 青瓷
 log:
   level: info   # debug | info | warn | error
 llm:
@@ -557,9 +557,9 @@ func DefaultExecutors() map[string]ExecutorTemplateConfig {
 // validate 校验全部已识别字段；档位与端点的交叉引用一并检查，避免运行期才暴露拼写错误。
 func (c Config) validate() error {
 	switch c.UI.Skin {
-	case "night", "paper":
+	case "night", "paper", "celadon":
 	default:
-		return fmt.Errorf("%w: ui.skin 只接受 night 或 paper，实际为 %q", ErrInvalidConfig, c.UI.Skin)
+		return fmt.Errorf("%w: ui.skin 只接受 night、paper 或 celadon，实际为 %q", ErrInvalidConfig, c.UI.Skin)
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":

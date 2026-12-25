@@ -68,7 +68,7 @@ import {
   RPC_METHODS,
   SESSION_MODE_INTERACTIVE,
   SKIN_NIGHT,
-  SKIN_PAPER,
+  cycleSkin,
   TOPIC_BRIDGE_DISCONNECTED,
   TOPIC_BRIDGE_RECONNECTED,
   TOPIC_CONFIG_CHANGED,
@@ -1680,7 +1680,7 @@ export function App() {
           });
           return;
         case 'switch-skin':
-          void switchSkin(skin === SKIN_NIGHT ? SKIN_PAPER : SKIN_NIGHT);
+          void switchSkin(cycleSkin(skin));
           return;
         case 'toggle-nav':
           toggleCollapse();
@@ -3449,7 +3449,7 @@ export function App() {
   );
 
   const toggleSkin = useCallback(() => {
-    void switchSkin(skin === SKIN_NIGHT ? SKIN_PAPER : SKIN_NIGHT);
+    void switchSkin(cycleSkin(skin));
   }, [skin, switchSkin]);
 
   const handleStatusClick = useCallback(
@@ -3682,7 +3682,7 @@ export function App() {
         <TitleBar />
         <GalleryView
           skin={skin}
-          onToggleSkin={() => void switchSkin(skin === SKIN_NIGHT ? SKIN_PAPER : SKIN_NIGHT)}
+          onToggleSkin={() => void switchSkin(cycleSkin(skin))}
         />
       </>
     );

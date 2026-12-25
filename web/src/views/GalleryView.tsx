@@ -1,7 +1,8 @@
 import { useCallback, useState, type ReactNode } from 'react';
 import {
   SKIN_NIGHT,
-  SKIN_PAPER,
+  SKIN_LABELS,
+  cycleSkin,
   type ApprovalDecision,
   type Skin,
 } from '../api/types';
@@ -252,8 +253,8 @@ export function GalleryView({ skin, onToggleSkin }: GalleryViewProps) {
   );
 
   const isNight = skin === SKIN_NIGHT;
-  const skinLabel = isNight ? '夜航（Night）' : '纸白（Paper）';
-  const nextSkinLabel = isNight ? '切换为纸白皮肤' : '切换为夜航皮肤';
+  const skinLabel = `${SKIN_LABELS[skin]}（${skin.charAt(0).toUpperCase()}${skin.slice(1)}）`;
+  const nextSkinLabel = `切换为${SKIN_LABELS[cycleSkin(skin)]}皮肤`;
 
   return (
     <div className="ma-gallery">
@@ -709,7 +710,7 @@ export function GalleryView({ skin, onToggleSkin }: GalleryViewProps) {
         <footer className="ma-gallery__footer">
           当前激活皮肤挂载于{' '}
           <code>
-            document.documentElement[data-theme=&quot;{skin === SKIN_PAPER ? 'paper' : 'night'}&quot;]
+            document.documentElement[data-theme=&quot;{skin}&quot;]
           </code>
           ，所有组件均零硬编码消费 <code>tokens.css</code>。
         </footer>

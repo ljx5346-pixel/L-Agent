@@ -69,10 +69,19 @@ export const CLIENT_TUI = 'tui' as const;
 export const CLIENT_CLI = 'cli' as const;
 export type ClientType = typeof CLIENT_TUI | typeof CLIENT_CLI;
 
-/** 皮肤取值：night 夜航，paper 纸白。 */
+/** 皮肤取值：night 夜航，paper 纸白，celadon 青瓷。 */
 export const SKIN_NIGHT = 'night' as const;
 export const SKIN_PAPER = 'paper' as const;
-export type Skin = typeof SKIN_NIGHT | typeof SKIN_PAPER;
+export const SKIN_CELADON = 'celadon' as const;
+export type Skin = typeof SKIN_NIGHT | typeof SKIN_PAPER | typeof SKIN_CELADON;
+
+/** 切换皮肤时的轮换顺序与展示名。 */
+export const SKIN_ORDER: readonly Skin[] = [SKIN_NIGHT, SKIN_PAPER, SKIN_CELADON];
+export const SKIN_LABELS: Record<Skin, string> = { night: '夜航', paper: '纸白', celadon: '青瓷' };
+
+export function cycleSkin(skin: Skin): Skin {
+  return SKIN_ORDER[(SKIN_ORDER.indexOf(skin) + 1) % SKIN_ORDER.length] ?? SKIN_NIGHT;
+}
 
 /** 服务端与宿主桥接事件主题。 */
 export const TOPIC_CONFIG_CHANGED = 'config.changed' as const;

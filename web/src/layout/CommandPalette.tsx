@@ -50,7 +50,7 @@ export interface PaletteCommand {
 export const PALETTE_COMMANDS: readonly PaletteCommand[] = [
   { id: 'pick-main-agent', name: '选择主Agent 开工', shortcut: '', group: '工作区与外观' },
   { id: 'switch-workspace', name: '切换工作目录', shortcut: 'Ctrl+O', group: '工作区与外观' },
-  { id: 'switch-skin', name: '切换皮肤（夜航 / 纸白）', shortcut: '', group: '工作区与外观' },
+  { id: 'switch-skin', name: '切换皮肤（夜航 / 纸白 / 青瓷）', shortcut: '', group: '工作区与外观' },
   { id: 'toggle-nav', name: '收起或展开导航', shortcut: 'Ctrl+B', group: '工作区与外观' },
   { id: 'restore-terminals', name: '恢复已有终端窗口', shortcut: '', group: '视图导航' },
   { id: 'open-session', name: '切换到会话窗口', shortcut: '', group: '视图导航' },

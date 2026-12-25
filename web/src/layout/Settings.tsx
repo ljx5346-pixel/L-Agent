@@ -5,6 +5,7 @@ import {
   RPC_METHODS,
   SKIN_NIGHT,
   SKIN_PAPER,
+  SKIN_CELADON,
   type ApprovalPolicy,
   type MainAgentOptionsResult,
   type Skin,
@@ -267,6 +268,7 @@ export function SettingsPage({
                     onChange={event => onSkin(event.target.value as Skin)}
                   >
                     <option value={SKIN_PAPER}>浅色（纸白）</option>
+                    <option value={SKIN_CELADON}>浅色（青瓷）</option>
                     <option value={SKIN_NIGHT}>深色（夜航）</option>
                   </select>
                 </div>

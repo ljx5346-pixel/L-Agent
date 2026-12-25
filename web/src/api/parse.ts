@@ -36,6 +36,7 @@ import {
   SESSION_STATUS_WAITING_INPUT,
   SKIN_NIGHT,
   SKIN_PAPER,
+  SKIN_CELADON,
   TERMINAL_PRESET_KIND_SHELL,
   TERMINAL_PRESET_KIND_TOOL,
   TERMINAL_STATUS_CLOSED,
@@ -186,7 +187,7 @@ export function errorText(err: unknown): string {
 
 export function parseSkin(value: unknown): Skin | null {
   const skin = readString(asRecord(value)?.skin);
-  if (skin === SKIN_NIGHT || skin === SKIN_PAPER) {
+  if (skin === SKIN_NIGHT || skin === SKIN_PAPER || skin === SKIN_CELADON) {
     return skin;
   }
   return null;

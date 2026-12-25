@@ -69,10 +69,11 @@ const (
 	ClientDesktop = "desktop"
 )
 
-// 皮肤取值：night 夜航，paper 纸白。
+// 皮肤取值：night 夜航，paper 纸白，celadon 青瓷。
 const (
-	SkinNight = "night"
-	SkinPaper = "paper"
+	SkinNight   = "night"
+	SkinPaper   = "paper"
+	SkinCeladon = "celadon"
 )
 
 // 事件主题。
