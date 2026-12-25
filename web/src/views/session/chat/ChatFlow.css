@@ -59,3 +59,18 @@
 .ma-chat__hero-prompt { padding: var(--space-1) var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius-pill); background: var(--panel); color: var(--dim); font: inherit; font-size: var(--font-size-sm); cursor: pointer; transition: background var(--transition-fast), color var(--transition-fast); }
 .ma-chat__hero-prompt:hover { background: var(--hover); color: var(--text); }
 @keyframes ma-chat-shimmer { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+
+.ma-chat__extra-touch { display: none; }
+@media (hover: none) { .ma-chat__extra-touch { display: block; } }
+/* 回复操作条浮在段落右上角，不占行高 */
+@media (hover: hover) {
+  .ma-chat__row--assistant { position: relative; }
+  .ma-chat__actions--assistant { position: absolute; top: -14px; right: 0; z-index: 2; margin: 0; padding: 2px; border: var(--border-width) solid var(--border); border-radius: var(--radius-sm); background: var(--panel); box-shadow: var(--shadow-md); opacity: 0; pointer-events: none; transition: opacity 80ms ease; }
+  .ma-chat__row--assistant:hover > .ma-chat__actions--assistant,
+  .ma-chat__actions--assistant:focus-within,
+  .ma-chat__actions--assistant:has(details[open]) { opacity: 1; pointer-events: auto; }
+  .ma-chat__actions--assistant .ma-chat__action-group { opacity: 1; }
+  .ma-chat__actions--assistant .ma-chat__usage-panel { left: auto; right: 0; }
+}
+.ma-chat__row--process + .ma-chat__row--assistant,
+.ma-chat__row--assistant + .ma-chat__row--process { margin-top: var(--space-3); }

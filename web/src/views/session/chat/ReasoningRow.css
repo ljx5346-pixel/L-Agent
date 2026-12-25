@@ -24,3 +24,13 @@
 .ma-reasoning[data-running] .ma-reasoning__preview { mask-image: linear-gradient(to right, black calc(100% - 48px), transparent); }
 .ma-reasoning--open .ma-reasoning__header { position: sticky; top: 0; z-index: 1; background: var(--panel); }
 .ma-reasoning__body { min-width: 0; padding: 4px 0 4px 22px; color: var(--dim); }
+
+/* 思考是旁白：弱化标题，展开后的正文保证可读 */
+.ma-reasoning__header { min-height: 28px; font-size: var(--font-size-caption); }
+.ma-reasoning__preview { opacity: 0.85; }
+.ma-reasoning__body {
+  padding: 2px 0 8px 22px;
+  color: color-mix(in srgb, var(--text) 68%, var(--dim));
+  font-size: var(--font-size-label);
+  line-height: 1.7;
+}

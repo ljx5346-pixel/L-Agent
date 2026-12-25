@@ -8,7 +8,7 @@ function lineDiff(oldText: string, newText: string): string[] {
   const result: string[] = []; let i = 0; let j = 0;
   while (i < a.length || j < b.length) {
     if (i < a.length && j < b.length && a[i] === b[j]) { result.push(` ${a[i]}`); i++; j++; }
-    else if (j < b.length && (i === a.length || table[i]![j + 1]! >= table[i + 1]![j]!)) result.push(`+${b[j++]}`);
+    else if (j < b.length && (i === a.length || table[i]![j + 1]! > table[i + 1]![j]!)) result.push(`+${b[j++]}`);
     else result.push(`-${a[i++]}`);
   }
   return result;

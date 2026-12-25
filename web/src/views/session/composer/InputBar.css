@@ -237,7 +237,7 @@
 .ma-composer__pill--muted {
   padding: 3px 7px;
   background-color: transparent;
-  border-style: dashed;
+  border-color: transparent;
   color: var(--dim);
   font-weight: 500;
 }

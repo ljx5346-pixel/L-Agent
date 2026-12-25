@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { sessionAttachmentUrl } from '../../../api/client';
 import {
   type ApprovalDecision,
@@ -184,6 +184,8 @@ interface MessageIconActionsProps {
   onFork?: (seq: number) => void;
   onInspect?: (seq: number) => void;
   className?: string;
+  /** 操作条末尾的附加内容。 */
+  extra?: ReactNode;
 }
 
 /** 消息操作：桌面端悬停或键盘焦点进入时显示，无悬停设备始终显示。 */
@@ -195,6 +197,7 @@ function MessageIconActions({
   onFork,
   onInspect,
   className,
+  extra,
 }: MessageIconActionsProps) {
   const [copied, setCopied] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -288,7 +291,9 @@ function MessageIconActions({
         {copyButton}
         {forkButton}
         {inspectButton}
+        {extra}
       </div>
+      {extra && <div className="ma-chat__extra-touch">{extra}</div>}
       {hasMenu && (
         <div className="ma-chat__menu" ref={menuRef}>
           <button
@@ -440,7 +445,7 @@ function RouteAnnotation({ item }: { item: AssistantChatItem }) {
 function UsageDetails({ usage }: { usage: NonNullable<AssistantChatItem['usage']> }) {
   return (
     <details className="ma-chat__usage">
-      <summary title="查看本次回复的 Token 明细">Token</summary>
+      <summary title="查看本次回复的 Token 明细" aria-label="Token 明细"><Info size={13} aria-hidden="true" /></summary>
       <div className="ma-chat__usage-panel" role="status">
         <span>输入 {usage.inputTokens}</span>
         <span>输出 {usage.outputTokens}</span>
@@ -508,6 +513,22 @@ export function ChatFlow({
     );
   }
 
+  const tail = flow.items.at(-1);
+  // 过程组头部已经在显示当前动作时，不再叠加一行“正在处理”。
+  const processShowsProgress = flow.turnActive && tail?.type === 'process';
+  // 同一轮回复只在首段署名；路由变化时重新署名。
+  const headed = new Set<ChatItem>();
+  let lastRoute: string | null = null;
+  for (const item of flow.items) {
+    if (item.type === 'user') {
+      lastRoute = null;
+    } else if (item.type === 'assistant') {
+      const route: string = item.route === null ? lastRoute ?? '' : JSON.stringify(item.route);
+      if (route !== lastRoute) headed.add(item);
+      lastRoute = route;
+    }
+  }
+
   return (
     <div className={classes}>
       {flow.items.map((item: ChatItem) => {
@@ -551,20 +572,15 @@ export function ChatFlow({
           case 'assistant':
             return (
               <div key={item.id} className="ma-chat__row ma-chat__row--assistant">
-                <div className="ma-chat__author">
-                  <span className="ma-chat__author-mark" aria-hidden="true">
-                    <AgentMark size={14} />
-                  </span>
-                  <span className="ma-chat__author-name">Assistant</span>
-                  <RouteAnnotation item={item} />
-                  {item.live && (
-                    <span className="ma-chat__live-tag">
-                      <Loader2 size={12} />
-                      <span>生成中</span>
+                {headed.has(item) && (
+                  <div className="ma-chat__author">
+                    <span className="ma-chat__author-mark" aria-hidden="true">
+                      <AgentMark size={14} />
                     </span>
-                  )}
-                  {item.usage !== null && <UsageDetails usage={item.usage} />}
-                </div>
+                    <span className="ma-chat__author-name">Assistant</span>
+                    <RouteAnnotation item={item} />
+                  </div>
+                )}
                 <div className="ma-chat__assistant-body">
                   <AssistantMarkdown
                     text={item.text}
@@ -579,6 +595,7 @@ export function ChatFlow({
                   onFork={onFork}
                   onInspect={onInspect}
                   className="ma-chat__actions--assistant"
+                  extra={item.usage !== null ? <UsageDetails usage={item.usage} /> : null}
                 />
               </div>
             );
@@ -610,7 +627,7 @@ export function ChatFlow({
         />
       ))}
 
-      {flow.turnActive && <RunningStatus />}
+      {flow.turnActive && !processShowsProgress && <RunningStatus />}
 
       {lightbox !== null && (
         <ImageLightbox

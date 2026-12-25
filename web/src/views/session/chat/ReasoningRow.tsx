@@ -54,7 +54,7 @@ export function ReasoningRow({
 
   const elapsedMs =
     running && startedAt > 0 ? Math.max(durationMs, now - startedAt) : durationMs;
-  const durationLabel = formatDurationLabel(elapsedMs);
+  const durationLabel = elapsedMs >= 1000 ? formatDurationLabel(elapsedMs) : '';
   const toggle = () => {
     const next = !expanded;
     if (open === undefined) {
@@ -79,7 +79,7 @@ export function ReasoningRow({
           {running ? <Loader2 size={13} /> : <Cpu size={13} />}
         </span>
         <span className={`ma-reasoning__title${running ? ' ma-reasoning__title--running' : ''}`}>
-          {running ? '正在思考…' : '思考过程'}
+          {running ? '正在思考…' : '思考'}
         </span>
         {durationLabel && <span className="ma-reasoning__meta">{durationLabel}</span>}
         {!expanded && <span className="ma-reasoning__preview">{trimmed}</span>}

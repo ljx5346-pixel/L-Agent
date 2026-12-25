@@ -1036,3 +1036,13 @@
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* 靠右放置，不压住正文 */
+.ma-session__jump {
+  left: auto;
+  right: var(--space-4);
+  margin-bottom: var(--space-1);
+  transform: none;
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+}

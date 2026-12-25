@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ChevronDown, Loader2 } from '../../../components';
 import { formatDurationLabel, type ProcessGroup, type ProcessStep } from '../model';
 import { ReasoningRow } from './ReasoningRow';
-import { ToolCallCard } from './ToolCallCard';
+import { ToolCallCard, summarizeStep } from './ToolCallCard';
 import './TurnProcessGroup.css';
 
 export type TurnDetailMode = 'compact' | 'detailed';
@@ -39,11 +39,19 @@ export function TurnProcessGroup({
     ? Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
     : formatDurationLabel(group.totalDurationMs);
   const toolSteps = steps.filter((step) => step.type === 'tool');
-  const runningCount = toolSteps.filter((step) => step.status === 'running').length;
   const approvalLabels = toolSteps
     .map((step) => step.approvalLabel ?? '')
     .filter((label) => label !== '');
   const approvalSummary = [...new Set(approvalLabels)];
+  // 头部一行说明当前动作（运行中）或做过哪些动作（结束后）。
+  const current = [...steps].reverse().find((step) =>
+    step.type === 'tool' ? step.status === 'running' : step.live);
+  const activeText = current === undefined ? '正在处理' : current.type === 'tool' ? '正在执行' : '正在思考';
+  const histogram = new Map<string, number>();
+  for (const step of toolSteps) {
+    histogram.set(step.toolName, (histogram.get(step.toolName) ?? 0) + 1);
+  }
+  const actions = [...histogram].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join('  ');
   const isStepOpen = (step: ProcessStep): boolean => {
     const override = openMap[stepKey(step)];
     if (override !== undefined) {
@@ -70,11 +78,16 @@ export function TurnProcessGroup({
         <span className="ma-process__summary-main">
           {active ? <Loader2 size={13} /> : null}
           <span className="ma-process__summary-text">
-            {active ? `正在执行${toolSteps.length > 0 ? ` ${toolSteps.length} 步` : ''}` : duration ? '工作过程' : ''}
+            {active ? activeText : toolSteps.length > 0 ? '工作过程' : '思考'}
           </span>
-          {!active && duration && <span className="ma-process__duration">{duration}</span>}
-          {toolSteps.length > 0 && !active && <span className="ma-process__count">{toolSteps.length} 步</span>}
-          {runningCount > 0 && <span className="ma-process__running">{runningCount} 项进行中</span>}
+          {active && current?.type === 'tool' && (
+            <span className="ma-process__current">
+              <b>{current.toolName}</b> {summarizeStep(current)}
+            </span>
+          )}
+          {!active && actions !== '' && <span className="ma-process__actions">{actions}</span>}
+          {!active && group.totalDurationMs >= 1000 && <span className="ma-process__duration">{duration}</span>}
+          {active && toolSteps.length > 0 && <span className="ma-process__count">第 {toolSteps.length} 步</span>}
         </span>
         {hasFailure && <span className="ma-process__failed">{group.failedCount} 项失败</span>}
         {approvalSummary.length > 0 && <span className="ma-process__approval">审批 · {approvalSummary.join(' / ')}</span>}
