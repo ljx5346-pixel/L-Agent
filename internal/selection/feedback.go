@@ -18,9 +18,35 @@ const (
 	// 毫秒级天数换算常量，用于时点半衰期衰减。
 	millisPerDay = 24.0 * 60.0 * 60.0 * 1000.0
 
-	// 当一侧缺少推理档位/档位元数据时采用的保守衰减系数，避免缺失元数据直接继承满权。
+	// 当一侧缺少推理档位/档位/版本元数据时采用的保守衰减系数，避免缺失元数据直接继承满权。
 	defaultMissingTierDecayFactor = 0.5
+
+	// 同类同栈相近匹配时各维度折减系数（相乘累积）。
+	simWeightStackPartial = 0.85
+	simWeightDiffAdjacent = 0.80
+	simWeightGranAdjacent = 0.80
+	simWeightRiskAdjacent = 0.90
+	simWeightRiskMismatch = 0.80
+	simWeightTypeMismatch = 0.85
+	simWeightFlagMismatch = 0.90
+	simWeightModeMismatch = 0.90
+
+	// 同类部分匹配（相关弱样本）基础折减系数与上限，不计入跨门槛有效任务数。
+	simWeightPartialBase = 0.35
+	simWeightPartialCap  = 0.40
+
+	// 版本匹配状态标识。
+	versionMatchSame     = "same"
+	versionMatchMismatch = "mismatch"
+	versionMatchUnknown  = "unknown"
 )
+
+type similarityMatch struct {
+	tier               string
+	weight             float64
+	countsForThreshold bool
+	reasons            []string
+}
 
 // FeedbackRecord 描述一条历史运行及其某次验收评价修订版本。
 // 同一运行可传入多条修订版本，引擎会按 AsOfMs 与修订规则选出该时点唯一有效版本，
@@ -69,6 +95,7 @@ type resolvedFeedback struct {
 	eventTime int64
 	outcome   string
 	baseWt    float64
+	sim       similarityMatch
 }
 
 // ComputeFeedback 将既往验收证据转化为下一次选型可用的有界增减分与样本依据。
@@ -93,14 +120,15 @@ func ComputeFeedback(req FeedbackRequest) FeedbackResult {
 		countedResps[api.AttributionModel] = struct{}{}
 	}
 
-	// 2. 筛选匹配类别、技术栈、难度与委派条件的记录，并预先判定单次运行的正负向归因。
+	// 2. 按类别与任务特征分层计算相似度，并预先判定单次运行的正负向归因。
 	matched := make([]resolvedFeedback, 0, len(effectiveRuns))
 	for _, rf := range effectiveRuns {
-		if !matchesFeedbackScope(req.Facts, rf.record.Facts) {
+		sim := classifyFeedbackSimilarity(req.Facts, rf.record.Facts)
+		if sim.tier == api.SampleSimilarityNone || sim.weight <= 0 {
 			continue
 		}
-		outcome := classifyFeedbackOutcome(rf.record, countedResps)
-		rf.outcome = outcome
+		rf.sim = sim
+		rf.outcome = classifyFeedbackOutcome(rf.record, countedResps)
 		rf.baseWt = resolveGradeWeight(policy.Feedback.GradeWeights, rf.record.Review.Grade)
 		matched = append(matched, rf)
 	}
@@ -355,62 +383,232 @@ func sampleEventTime(rec FeedbackRecord) int64 {
 }
 
 func matchesFeedbackScope(target, actual api.TaskFacts) bool {
-	if cat := strings.ToLower(strings.TrimSpace(target.Category)); cat != "" {
-		if !strings.EqualFold(strings.TrimSpace(actual.Category), cat) {
-			return false
-		}
+	return classifyFeedbackSimilarity(target, actual).tier != api.SampleSimilarityNone
+}
+
+func classifyFeedbackSimilarity(target, actual api.TaskFacts) similarityMatch {
+	tCat := strings.ToLower(strings.TrimSpace(target.Category))
+	aCat := strings.ToLower(strings.TrimSpace(actual.Category))
+	if tCat != "" && aCat != tCat {
+		return similarityMatch{tier: api.SampleSimilarityNone}
 	}
-	if targetStacks := buildNormalizedSet(target.TechStack); len(targetStacks) > 0 {
+
+	weight := 1.0
+	isExact := true
+	isClose := true
+	var reasons []string
+
+	targetStacks := buildNormalizedSet(target.TechStack)
+	stackOverlap := 0
+	if len(targetStacks) > 0 {
 		actualStacks := buildNormalizedSet(actual.TechStack)
-		if !hasSetOverlap(targetStacks, actualStacks) {
-			return false
+		stackOverlap = countSetOverlap(targetStacks, actualStacks)
+		if stackOverlap == 0 {
+			isExact = false
+			isClose = false
+			reasons = append(reasons, "技术栈不重合")
+		} else if !equalStringSets(targetStacks, actualStacks) {
+			isExact = false
+			weight *= simWeightStackPartial
+			reasons = append(reasons, fmt.Sprintf("技术栈部分重合(%d/%d)", stackOverlap, len(targetStacks)))
 		}
 	}
-	if diff := strings.ToLower(strings.TrimSpace(target.Difficulty)); diff != "" {
-		if !strings.EqualFold(strings.TrimSpace(actual.Difficulty), diff) {
-			return false
+
+	if tDiff := strings.ToLower(strings.TrimSpace(target.Difficulty)); tDiff != "" {
+		aDiff := strings.ToLower(strings.TrimSpace(actual.Difficulty))
+		tOrd, tOK := difficultyOrdinal(tDiff)
+		aOrd, aOK := difficultyOrdinal(aDiff)
+		switch {
+		case aDiff == "":
+			isExact = false
+			isClose = false
+			reasons = append(reasons, "历史难度缺失")
+		case tOK && aOK:
+			gap := absInt(tOrd - aOrd)
+			if gap == 1 {
+				isExact = false
+				weight *= simWeightDiffAdjacent
+				reasons = append(reasons, fmt.Sprintf("难度相差1级(%s→%s)", tDiff, aDiff))
+			} else if gap >= 2 {
+				isExact = false
+				isClose = false
+				reasons = append(reasons, fmt.Sprintf("难度相差%d级(%s→%s)", gap, tDiff, aDiff))
+			}
+		case tDiff != aDiff:
+			isExact = false
+			isClose = false
+			reasons = append(reasons, fmt.Sprintf("难度不同(%s→%s)", tDiff, aDiff))
 		}
 	}
-	if tt := strings.ToLower(strings.TrimSpace(target.TaskType)); tt != "" {
-		if !strings.EqualFold(strings.TrimSpace(actual.TaskType), tt) {
-			return false
+
+	if target.Granularity != nil {
+		if actual.Granularity == nil {
+			isExact = false
+			isClose = false
+			reasons = append(reasons, "历史粒度缺失")
+		} else {
+			gap := absInt(*target.Granularity - *actual.Granularity)
+			if gap == 1 {
+				isExact = false
+				weight *= simWeightGranAdjacent
+				reasons = append(reasons, fmt.Sprintf("粒度相差1级(%d→%d)", *target.Granularity, *actual.Granularity))
+			} else if gap >= 2 {
+				isExact = false
+				isClose = false
+				reasons = append(reasons, fmt.Sprintf("粒度相差%d级(%d→%d)", gap, *target.Granularity, *actual.Granularity))
+			}
 		}
 	}
+
+	if tType := strings.ToLower(strings.TrimSpace(target.TaskType)); tType != "" {
+		aType := strings.ToLower(strings.TrimSpace(actual.TaskType))
+		if aType != tType {
+			isExact = false
+			weight *= simWeightTypeMismatch
+			if aType == "" {
+				reasons = append(reasons, "任务类型缺失")
+			} else {
+				reasons = append(reasons, fmt.Sprintf("任务类型不同(%s→%s)", tType, aType))
+			}
+		}
+	}
+
 	if target.CrossModule != nil {
 		if actual.CrossModule == nil || *actual.CrossModule != *target.CrossModule {
-			return false
+			isExact = false
+			weight *= simWeightFlagMismatch
+			reasons = append(reasons, "跨模块条件不同/缺失")
 		}
 	}
+
 	if target.HasReferenceImpl != nil {
 		if actual.HasReferenceImpl == nil || *actual.HasReferenceImpl != *target.HasReferenceImpl {
-			return false
+			isExact = false
+			weight *= simWeightFlagMismatch
+			reasons = append(reasons, "参考实现条件不同/缺失")
 		}
 	}
-	if vm := strings.ToLower(strings.TrimSpace(target.VerificationMode)); vm != "" {
-		if !strings.EqualFold(strings.TrimSpace(actual.VerificationMode), vm) {
-			return false
+
+	if tVM := strings.ToLower(strings.TrimSpace(target.VerificationMode)); tVM != "" {
+		aVM := strings.ToLower(strings.TrimSpace(actual.VerificationMode))
+		if aVM != tVM {
+			isExact = false
+			weight *= simWeightModeMismatch
+			if aVM == "" {
+				reasons = append(reasons, "验证方式缺失")
+			} else {
+				reasons = append(reasons, fmt.Sprintf("验证方式不同(%s→%s)", tVM, aVM))
+			}
 		}
 	}
-	if risk := strings.ToLower(strings.TrimSpace(target.RiskLevel)); risk != "" {
-		if !strings.EqualFold(strings.TrimSpace(actual.RiskLevel), risk) {
-			return false
+
+	if tRisk := strings.ToLower(strings.TrimSpace(target.RiskLevel)); tRisk != "" {
+		aRisk := strings.ToLower(strings.TrimSpace(actual.RiskLevel))
+		if aRisk != tRisk {
+			isExact = false
+			tOrd, tOK := riskOrdinal(tRisk)
+			aOrd, aOK := riskOrdinal(aRisk)
+			if tOK && aOK && absInt(tOrd-aOrd) == 1 {
+				weight *= simWeightRiskAdjacent
+				reasons = append(reasons, fmt.Sprintf("风险相差1级(%s→%s)", tRisk, aRisk))
+			} else {
+				weight *= simWeightRiskMismatch
+				reasons = append(reasons, "风险等级不同/缺失")
+			}
 		}
 	}
-	if target.Granularity != nil {
-		if actual.Granularity == nil || *actual.Granularity != *target.Granularity {
+
+	// 目标未指定类别时，若技术栈完全不重合且非相近难度/粒度，按无关任务排除。
+	if tCat == "" && len(targetStacks) > 0 && stackOverlap == 0 && !isClose {
+		return similarityMatch{tier: api.SampleSimilarityNone}
+	}
+
+	if isExact {
+		return similarityMatch{
+			tier:               api.SampleSimilarityExact,
+			weight:             1.0,
+			countsForThreshold: true,
+		}
+	}
+	if isClose && weight >= simWeightPartialCap {
+		return similarityMatch{
+			tier:               api.SampleSimilarityClose,
+			weight:             clampFloat(weight, simWeightPartialCap, 1.0),
+			countsForThreshold: true,
+			reasons:            reasons,
+		}
+	}
+	partialWt := math.Min(weight*simWeightPartialBase, simWeightPartialCap)
+	if partialWt < 0.05 {
+		partialWt = 0.05
+	}
+	return similarityMatch{
+		tier:               api.SampleSimilarityPartial,
+		weight:             partialWt,
+		countsForThreshold: false,
+		reasons:            reasons,
+	}
+}
+
+func countSetOverlap(a, b map[string]struct{}) int {
+	n := 0
+	for k := range a {
+		if _, ok := b[k]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+func equalStringSets(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
 			return false
 		}
 	}
 	return true
 }
 
-func hasSetOverlap(a, b map[string]struct{}) bool {
-	for k := range a {
-		if _, ok := b[k]; ok {
-			return true
-		}
+func difficultyOrdinal(d string) (int, bool) {
+	switch d {
+	case api.TaskDifficultyTrivial:
+		return 0, true
+	case api.TaskDifficultyLow:
+		return 1, true
+	case api.TaskDifficultyMedium:
+		return 2, true
+	case api.TaskDifficultyHigh:
+		return 3, true
+	case api.TaskDifficultyExtreme:
+		return 4, true
+	default:
+		return 0, false
 	}
-	return false
+}
+
+func riskOrdinal(r string) (int, bool) {
+	switch r {
+	case api.TaskRiskLow:
+		return 0, true
+	case api.TaskRiskNormal:
+		return 1, true
+	case api.TaskRiskHigh:
+		return 2, true
+	case api.TaskRiskCritical:
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func classifyFeedbackOutcome(rec FeedbackRecord, countedResps map[string]struct{}) string {
@@ -490,12 +688,17 @@ func resolveGradeWeight(weights map[string]float64, grade string) float64 {
 }
 
 type aggregatedSample struct {
-	rf         resolvedFeedback
-	weight     float64
-	decayUsed  bool
-	cand       api.ModelCandidateKey
-	hasNegativ bool
-	hasPositiv bool
+	rf            resolvedFeedback
+	weight        float64
+	attenuation   float64
+	tierWeight    float64
+	versionWeight float64
+	versionState  string
+	timeWeight    float64
+	decayUsed     bool
+	cand          api.ModelCandidateKey
+	hasNegativ    bool
+	hasPositiv    bool
 }
 
 func computeCandidateCorrection(
@@ -527,13 +730,18 @@ func computeCandidateCorrection(
 			continue
 		}
 
-		versionWeight := computeVersionDecay(target.Version, recCand.Version, fb.VersionDecayFactor)
+		simWeight := rf.sim.weight
+		if simWeight <= 0 {
+			continue
+		}
+		versionWeight, versionState := computeVersionDecay(target.Version, recCand.Version, fb.VersionDecayFactor)
 		timeWeight := computeTimeDecay(asOfMs, rf.eventTime, fb.HalfLifeDays)
-		totalWeight := rf.baseWt * tierWeight * versionWeight * timeWeight
+		attenuation := simWeight * tierWeight * versionWeight * timeWeight
+		totalWeight := rf.baseWt * attenuation
 		if isInvalidFloat(totalWeight) || totalWeight <= 0 {
 			continue
 		}
-		decayUsed := tierWeight < 1.0-floatEpsilon || versionWeight < 1.0-floatEpsilon || timeWeight < 1.0-floatEpsilon
+		decayUsed := attenuation < 1.0-floatEpsilon
 
 		key := rf.runKey
 		if fb.DedupeByTaskTier {
@@ -543,47 +751,95 @@ func computeCandidateCorrection(
 		agg, exists := aggMap[key]
 		if !exists {
 			agg = &aggregatedSample{
-				rf:         rf,
-				weight:     totalWeight,
-				decayUsed:  decayUsed,
-				cand:       recCand,
-				hasNegativ: rf.outcome == FeedbackOutcomeNegative,
-				hasPositiv: rf.outcome == FeedbackOutcomePositive,
+				rf:            rf,
+				weight:        totalWeight,
+				attenuation:   attenuation,
+				tierWeight:    tierWeight,
+				versionWeight: versionWeight,
+				versionState:  versionState,
+				timeWeight:    timeWeight,
+				decayUsed:     decayUsed,
+				cand:          recCand,
+				hasNegativ:    rf.outcome == FeedbackOutcomeNegative,
+				hasPositiv:    rf.outcome == FeedbackOutcomePositive,
 			}
 			aggMap[key] = agg
 			aggOrder = append(aggOrder, key)
 			continue
 		}
 
-		// 同任务同版本档位聚合一次：重试成功不抹去首次返工。
-		if rf.outcome == FeedbackOutcomeNegative {
-			if !agg.hasNegativ {
-				agg.rf = rf
-				agg.weight = totalWeight
-				agg.decayUsed = decayUsed
-				agg.cand = recCand
-				agg.hasNegativ = true
-			}
+		// 同任务同版本档位聚合一次：重试成功不抹去首次返工，重复正向回报不涨分。
+		if rf.outcome == FeedbackOutcomeNegative && !agg.hasNegativ {
+			agg.rf = rf
+			agg.weight = totalWeight
+			agg.attenuation = attenuation
+			agg.tierWeight = tierWeight
+			agg.versionWeight = versionWeight
+			agg.versionState = versionState
+			agg.timeWeight = timeWeight
+			agg.decayUsed = decayUsed
+			agg.cand = recCand
+			agg.hasNegativ = true
 		} else if rf.outcome == FeedbackOutcomePositive {
 			agg.hasPositiv = true
 		}
 	}
 
 	var (
-		passWeight   float64
-		failWeight   float64
-		countedCount int
-		decayApplied bool
-		evidenceRuns []string
-		revisionRefs []string
-		distinctTask = make(map[string]struct{}, len(aggOrder))
+		passWeight                float64
+		failWeight                float64
+		baseQualifiedWeight       float64
+		attenuatedQualifiedWeight float64
+		countedCount              int
+		exactCount                int
+		closeCount                int
+		partialCount              int
+		decayApplied              bool
+		hasTimeDecay              bool
+		hasOldVersionDecay        bool
+		hasUnknownVersionDecay    bool
+		hasTierDecay              bool
+		evidenceRuns              []string
+		revisionRefs              []string
+		simReasonSet              = make(map[string]struct{})
+		qualifiedTaskSet          = make(map[string]struct{}, len(aggOrder))
 	)
 	for _, key := range aggOrder {
 		agg := aggMap[key]
 		countedCount++
-		distinctTask[strings.ToLower(agg.rf.taskKey)] = struct{}{}
+		switch agg.rf.sim.tier {
+		case api.SampleSimilarityExact:
+			exactCount++
+		case api.SampleSimilarityClose:
+			closeCount++
+		case api.SampleSimilarityPartial:
+			partialCount++
+		}
+		if agg.rf.sim.countsForThreshold {
+			qualifiedTaskSet[strings.ToLower(agg.rf.taskKey)] = struct{}{}
+			baseQualifiedWeight += agg.rf.baseWt
+			attenuatedQualifiedWeight += agg.weight
+		}
+		for _, r := range agg.rf.sim.reasons {
+			if r != "" {
+				simReasonSet[r] = struct{}{}
+			}
+		}
 		if agg.decayUsed {
 			decayApplied = true
+		}
+		if agg.timeWeight < 1.0-floatEpsilon {
+			hasTimeDecay = true
+		}
+		if agg.versionWeight < 1.0-floatEpsilon {
+			if agg.versionState == versionMatchUnknown {
+				hasUnknownVersionDecay = true
+			} else {
+				hasOldVersionDecay = true
+			}
+		}
+		if agg.tierWeight < 1.0-floatEpsilon {
+			hasTierDecay = true
 		}
 		if agg.hasNegativ {
 			failWeight += agg.weight
@@ -600,46 +856,76 @@ func computeCandidateCorrection(
 
 	slices.Sort(evidenceRuns)
 	slices.Sort(revisionRefs)
+	simReasons := make([]string, 0, len(simReasonSet))
+	for r := range simReasonSet {
+		simReasons = append(simReasons, r)
+	}
+	slices.Sort(simReasons)
 
-	effectiveSamples := passWeight + failWeight
-	maxCap, bucketLabel := BucketMaxDelta(fb, effectiveSamples)
-	floorSamples := int(math.Floor(effectiveSamples + floatEpsilon))
-	sufficient := effectiveSamples > 0 && floorSamples >= minSamples
+	effectiveWeight := passWeight + failWeight
+	qualifiedTasks := len(qualifiedTaskSet)
+	sufficient := qualifiedTasks >= minSamples
 
 	netPassRatio := 0.0
-	if effectiveSamples > 0 {
-		netPassRatio = clampFloat((passWeight-failWeight)/effectiveSamples, -1.0, 1.0)
+	if effectiveWeight > 0 {
+		netPassRatio = clampFloat((passWeight-failWeight)/effectiveWeight, -1.0, 1.0)
 	}
-
-	delta := 0.0
-	reason := ""
-	if !fb.Enabled {
-		reason = "历史反馈修正已关闭"
-	} else if effectiveSamples <= 0 {
-		reason = "零有效样本，修正为 0"
-	} else if maxCap <= 0 {
-		reason = fmt.Sprintf("有效权重 %.2f（分档 %s，限幅 0），修正为 0", effectiveSamples, bucketLabel)
-	} else {
-		delta = maxCap * netPassRatio
-		reason = fmt.Sprintf("有效权重 %.2f（分档 %s，限幅 ±%.0f，正=%.2f，负=%.2f，净比例=%.2f），修正=%+.2f",
-			effectiveSamples, bucketLabel, maxCap, passWeight, failWeight, netPassRatio, delta)
-	}
-	if decayApplied && reason != "" {
-		reason += "（已含衰减）"
+	strengthFactor := 0.0
+	if baseQualifiedWeight > 0 {
+		strengthFactor = clampFloat(attenuatedQualifiedWeight/baseQualifiedWeight, 0, 1.0)
 	}
 
 	summary := api.EffectiveSampleSummary{
 		RawCount:         rawCount,
 		AttributedCount:  countedCount,
-		EffectiveSamples: effectiveSamples,
-		DistinctTasks:    len(distinctTask),
+		EffectiveSamples: effectiveWeight,
+		DistinctTasks:    qualifiedTasks,
 		PassCount:        passWeight,
 		FailCount:        failWeight,
 		NetPassRatio:     netPassRatio,
-		BucketLabel:      bucketLabel,
-		MaxCorrection:    maxCap,
 		Sufficient:       sufficient,
 		AsOfMs:           asOfMs,
+	}
+	maxCap, bucketLabel := CorrectionCapForSamples(fb, summary)
+	summary.BucketLabel = bucketLabel
+	summary.MaxCorrection = maxCap
+
+	delta := 0.0
+	reason := ""
+	if !fb.Enabled {
+		reason = "历史反馈修正已关闭"
+	} else if countedCount == 0 || effectiveWeight <= 0 {
+		reason = fmt.Sprintf("原始=%d，归因=0，同类有效任务=0，修正为 0", rawCount)
+	} else if !sufficient || maxCap <= 0 {
+		reason = fmt.Sprintf("原始=%d，归因=%d，同类有效任务=%d（完全一致=%d，同类相近=%d，弱参考=%d），有效权重=%.2f，分档=%s，限幅=0，修正为 0",
+			rawCount, countedCount, qualifiedTasks, exactCount, closeCount, partialCount, effectiveWeight, bucketLabel)
+		if partialCount > 0 && qualifiedTasks < minSamples {
+			reason += "（弱参考样本不计入跨门槛任务数）"
+		}
+	} else {
+		delta = maxCap * netPassRatio * strengthFactor
+		reason = fmt.Sprintf("原始=%d，归因=%d，同类有效任务=%d（完全一致=%d，同类相近=%d，弱参考=%d），有效权重=%.2f，强度系数=%.2f，分档=%s，限幅=±%.0f，正=%.2f，负=%.2f，净比例=%.2f，修正=%+.2f",
+			rawCount, countedCount, qualifiedTasks, exactCount, closeCount, partialCount, effectiveWeight, strengthFactor, bucketLabel, maxCap, passWeight, failWeight, netPassRatio, delta)
+	}
+
+	var notes []string
+	if len(simReasons) > 0 {
+		notes = append(notes, "相似度折减："+strings.Join(simReasons, "、"))
+	}
+	if hasTimeDecay {
+		notes = append(notes, "含时间衰减")
+	}
+	if hasOldVersionDecay {
+		notes = append(notes, "含旧版本衰减")
+	}
+	if hasUnknownVersionDecay {
+		notes = append(notes, "含未知版本衰减")
+	}
+	if hasTierDecay {
+		notes = append(notes, "含档位元数据缺失衰减")
+	}
+	if len(notes) > 0 && reason != "" {
+		reason += "（" + strings.Join(notes, "；") + "）"
 	}
 
 	return api.ScoreCorrectionDetail{
@@ -731,12 +1017,24 @@ func matchCandidateDecay(target, rec api.ModelCandidateKey) (float64, bool) {
 	return decay, true
 }
 
-func computeVersionDecay(targetVersion, recordVersion string, factor float64) float64 {
+func computeVersionDecay(targetVersion, recordVersion string, factor float64) (float64, string) {
 	tv := strings.ToLower(strings.TrimSpace(targetVersion))
 	rv := strings.ToLower(strings.TrimSpace(recordVersion))
-	if tv == rv {
-		return 1.0
+	// 未知版本（任一侧缺失）不得继承满权。
+	if tv == "" || rv == "" {
+		d := resolveConservativeDecay(factor)
+		if d > defaultMissingTierDecayFactor {
+			d = defaultMissingTierDecayFactor
+		}
+		return d, versionMatchUnknown
 	}
+	if tv == rv {
+		return 1.0, versionMatchSame
+	}
+	return resolveConservativeDecay(factor), versionMatchMismatch
+}
+
+func resolveConservativeDecay(factor float64) float64 {
 	if isInvalidFloat(factor) {
 		return 0
 	}

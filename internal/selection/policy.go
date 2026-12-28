@@ -590,7 +590,33 @@ func ResolveRelativeCost(cost api.RelativeCost, legacyPrice *int, mapping api.Le
 	return out
 }
 
-// BucketMaxDelta 按有效样本量（向下取整）和策略分档配置返回修正分上限与分档标签。
+// SampleGateCount 返回用于门槛与限幅分档判定的同类有效任务数。
+// 优先使用已按任务去重且排除弱参考的 DistinctTasks；若已存在归因样本但 DistinctTasks 为 0（如仅弱参考），返回 0；
+// 仅在旧摘要未填 DistinctTasks 与 AttributedCount 时回退至向下取整的 EffectiveSamples。
+func SampleGateCount(samples api.EffectiveSampleSummary) int {
+	if samples.DistinctTasks > 0 {
+		return samples.DistinctTasks
+	}
+	if samples.AttributedCount > 0 {
+		return 0
+	}
+	if isInvalidFloat(samples.EffectiveSamples) || samples.EffectiveSamples <= 0 {
+		return 0
+	}
+	return int(math.Floor(samples.EffectiveSamples + floatEpsilon))
+}
+
+// CorrectionCapForSamples 统一按同类有效任务数判定分档限幅与分档标签，供反馈修正、排序与榜单共用。
+func CorrectionCapForSamples(fb api.FeedbackCorrectionPolicy, samples api.EffectiveSampleSummary) (float64, string) {
+	gateCount := SampleGateCount(samples)
+	if gateCount <= 0 {
+		return 0, bucketLabelFor(fb.Buckets, 0)
+	}
+	return BucketMaxDelta(fb, float64(gateCount))
+}
+
+// BucketMaxDelta 按样本计数（向下取整）和策略分档配置返回修正分上限与分档标签。
+// 历史反馈门槛判定应传入同类有效任务数而非衰减后权重和。
 func BucketMaxDelta(fb api.FeedbackCorrectionPolicy, effectiveSamples float64) (float64, string) {
 	if isInvalidFloat(effectiveSamples) || effectiveSamples <= 0 {
 		return 0, bucketLabelFor(fb.Buckets, 0)

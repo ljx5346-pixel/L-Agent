@@ -13,6 +13,12 @@ const (
 	RankBoardCapability  = "capability"
 	RankBoardTrackRecord = "track_record"
 	RankBoardValue       = "value"
+
+	// 历史样本相似度分层标识。
+	SampleSimilarityExact   = "exact"
+	SampleSimilarityClose   = "close"
+	SampleSimilarityPartial = "partial"
+	SampleSimilarityNone    = "none"
 )
 
 // SelectionObjectiveWeights 定义合格候选综合比较的维度权重。
@@ -183,7 +189,10 @@ type ModelRankRow struct {
 	ReworkCost       *float64               `json:"reworkCost,omitempty"`
 	SampleCount      int                    `json:"sampleCount"`
 	EffectiveSamples float64                `json:"effectiveSamples"`
+	DistinctTasks    int                    `json:"distinctTasks,omitempty"`
+	SampleWeight     float64                `json:"sampleWeight,omitempty"`
 	SampleSufficient bool                   `json:"sampleSufficient"`
+	CorrectionReason string                 `json:"correctionReason,omitempty"`
 	EstimatedUsed    bool                   `json:"estimatedUsed"`
 	MissingMetrics   []string               `json:"missingMetrics,omitempty"`
 	Correction       *ScoreCorrectionDetail `json:"correction,omitempty"`

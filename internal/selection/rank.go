@@ -654,13 +654,18 @@ func resolveSourceWeight(weights map[string]float64, src string) float64 {
 }
 
 func resolveCorrectionCap(fb api.FeedbackCorrectionPolicy, samples api.EffectiveSampleSummary) float64 {
-	// 当样本摘要提供了有效样本数时，按策略分档与摘要限幅双重取严。
-	if samples.EffectiveSamples > 0 || samples.RawCount > 0 {
-		bucketCap, _ := BucketMaxDelta(fb, samples.EffectiveSamples)
+	// 统一按同类有效任务数判定分档限幅，并与摘要限幅取严。
+	gateCount := SampleGateCount(samples)
+	if gateCount > 0 {
+		bucketCap, _ := CorrectionCapForSamples(fb, samples)
 		if samples.MaxCorrection > 0 && samples.MaxCorrection < bucketCap {
 			return samples.MaxCorrection
 		}
 		return bucketCap
+	}
+	// 已存在原始或归因样本但同类有效任务数为 0（如仅弱参考样本）时，不允许跨越门槛。
+	if samples.AttributedCount > 0 || samples.RawCount > 0 {
+		return 0
 	}
 	// 零样本时若未显式声明 Sufficient，不允许产生非零修正。
 	if !samples.Sufficient {
@@ -760,7 +765,7 @@ func scoreEligibleObjectives(eligible []*evaluatedCandidate, policy api.Selectio
 
 func computeTrackRecordScore(ec *evaluatedCandidate, minSamples int, partialWeight float64) (float64, bool) {
 	var samples *api.EffectiveSampleSummary
-	if ec.decision.Correction != nil && (ec.decision.Correction.Samples.EffectiveSamples > 0 || ec.decision.Correction.Samples.RawCount > 0) {
+	if ec.decision.Correction != nil && (ec.decision.Correction.Samples.EffectiveSamples > 0 || ec.decision.Correction.Samples.RawCount > 0 || ec.decision.Correction.Samples.DistinctTasks > 0) {
 		s := ec.decision.Correction.Samples
 		samples = &s
 	} else if ec.input.SampleSummary != nil {
@@ -775,9 +780,18 @@ func computeTrackRecordScore(ec *evaluatedCandidate, minSamples int, partialWeig
 		netRatio = (samples.PassCount + partialWeight*samples.PartialCount - samples.FailCount) / samples.EffectiveSamples
 	}
 	netRatio = clampFloat(netRatio, -1.0, 1.0)
-	confidence := clampFloat(samples.EffectiveSamples/float64(minSamples), 0, 1.0)
-	score := clampFloat(50.0+50.0*netRatio*confidence, 0, 100)
-	sufficient := samples.Sufficient || samples.EffectiveSamples+floatEpsilon >= float64(minSamples)
+	gateCount := SampleGateCount(*samples)
+	hasExplicitCounts := samples.DistinctTasks > 0 || samples.AttributedCount > 0 || samples.RawCount > 0
+	confidence := clampFloat(float64(gateCount)/float64(minSamples), 0, 1.0)
+	strength := 1.0
+	if samples.AttributedCount > 0 {
+		strength = clampFloat(samples.EffectiveSamples/float64(samples.AttributedCount), 0, 1.0)
+	}
+	score := clampFloat(50.0+50.0*netRatio*confidence*strength, 0, 100)
+	sufficient := gateCount >= minSamples
+	if !hasExplicitCounts {
+		sufficient = samples.Sufficient || sufficient
+	}
 	return score, sufficient
 }
 
@@ -957,6 +971,13 @@ func buildEligibleReason(ec *evaluatedCandidate, escalated bool) string {
 				*ec.decision.BaseScore, ec.decision.Correction.Delta, *ec.decision.FinalScore))
 		} else {
 			parts = append(parts, fmt.Sprintf("有效分=%.2f", *ec.decision.FinalScore))
+		}
+	}
+	if ec.decision.Correction != nil {
+		s := ec.decision.Correction.Samples
+		if s.RawCount > 0 || s.AttributedCount > 0 || s.DistinctTasks > 0 || s.EffectiveSamples > 0 {
+			parts = append(parts, fmt.Sprintf("样本=原始%d/有效任务%d/权重%.2f",
+				s.RawCount, SampleGateCount(s), s.EffectiveSamples))
 		}
 	}
 	if ec.decision.Cost.Known && ec.decision.Cost.Amount != nil {
