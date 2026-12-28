@@ -35,6 +35,7 @@ import {
   type ExecutorsSessionCancelParams,
   type ExecutorsSessionGetParams,
   type ExecutorsSessionGetResult,
+  type ExecutorsSessionResetParams,
   type ExecutorsSessionSendParams,
   type ExecutorsSessionSendResult,
   type LedgerRange,
@@ -1043,6 +1044,14 @@ export function executorsSessionGet(
   options?: RpcCallOptions,
 ): Promise<ExecutorsSessionGetResult> {
   return rpc(RPC_METHODS.ExecutorsSessionGet, params, options);
+}
+
+/** 同时删除管理会话的持久化日志，运行中的会话会被服务端拒绝。 */
+export function executorsSessionReset(
+  params: ExecutorsSessionResetParams,
+  options?: RpcCallOptions,
+): Promise<ExecutorsSessionGetResult> {
+  return rpc(RPC_METHODS.ExecutorsSessionReset, params, options);
 }
 
 /** 向下发器管理会话发送一条自然语言指令，返回本轮命中的档位与模型。 */

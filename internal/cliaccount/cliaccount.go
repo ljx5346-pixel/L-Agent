@@ -4,10 +4,14 @@
 package cliaccount
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // 工具标识，取值须与 store.CLIAccountTool* 一致。
@@ -21,7 +25,7 @@ var ErrUnsupportedTool = errors.New("cliaccount: 不支持的工具标识")
 
 // CredentialPath 返回该工具登录凭证在本机的落盘路径。
 // claude 把配置与登录态合并存在 <home>/.claude.json 一个文件里；
-// codex 只把鉴权信息存在 <home>/.codex/auth.json，其余配置不受影响。
+// codex 优先使用 CODEX_HOME，默认目录为 <home>/.codex。
 func CredentialPath(tool string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -31,6 +35,9 @@ func CredentialPath(tool string) (string, error) {
 	case Claude:
 		return filepath.Join(home, ".claude.json"), nil
 	case Codex:
+		if dir := os.Getenv("CODEX_HOME"); dir != "" {
+			return filepath.Join(dir, "auth.json"), nil
+		}
 		return filepath.Join(home, ".codex", "auth.json"), nil
 	default:
 		return "", fmt.Errorf("%w: %s", ErrUnsupportedTool, tool)
@@ -73,4 +80,50 @@ func Restore(tool string, data []byte) error {
 		return fmt.Errorf("cliaccount: 覆盖 %s 凭证文件失败: %w", tool, err)
 	}
 	return nil
+}
+
+type codexAuth struct {
+	Tokens struct {
+		Account string `json:"account_id"`
+		Owner   string `json:"login_owner_id"`
+		Access  string `json:"access_token"`
+	} `json:"tokens"`
+}
+
+// SameCodexAccount 同一登录人可以切换多个工作区，令牌刷新后仍需同时匹配登录人和工作区。
+func SameCodexAccount(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return len(a) > 0
+	}
+	var x, y codexAuth
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return x.Tokens.Account != "" && x.Tokens.Account == y.Tokens.Account &&
+		x.Tokens.Owner != "" && x.Tokens.Owner == y.Tokens.Owner
+}
+
+// CodexPlan 只用于展示。切换工作区后 ID 令牌可能仍显示个人套餐，访问令牌才对应所选工作区。
+func CodexPlan(data []byte) string {
+	var auth codexAuth
+	if json.Unmarshal(data, &auth) != nil {
+		return ""
+	}
+	parts := strings.Split(auth.Tokens.Access, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Auth struct {
+			Plan string `json:"chatgpt_plan_type"`
+		} `json:"https://api.openai.com/auth"`
+	}
+	if json.Unmarshal(raw, &claims) != nil {
+		return ""
+	}
+	return claims.Auth.Plan
 }

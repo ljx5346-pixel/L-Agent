@@ -26,6 +26,7 @@ type CLIAccountItem struct {
 	ID             string `json:"id"`
 	Tool           string `json:"tool"`
 	Label          string `json:"label"`
+	Plan           string `json:"plan,omitempty"`
 	IsActive       bool   `json:"isActive"`
 	CreatedAt      int64  `json:"createdAt"`
 	LastSwitchedAt int64  `json:"lastSwitchedAt"`
@@ -34,6 +35,8 @@ type CLIAccountItem struct {
 // CLIAccountsListResult 是 cli_accounts.list 的结果。
 type CLIAccountsListResult struct {
 	Items []CLIAccountItem `json:"items"`
+	// 仅多账号工具返回占用状态，缺失时不能判定为空闲。
+	BusyByTool map[string]bool `json:"busyByTool"`
 }
 
 // CLIAccountsSaveParams 是 cli_accounts.save 的参数。

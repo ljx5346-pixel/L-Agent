@@ -66,6 +66,10 @@ func (s *terminalService) launchPresets(cfg store.TerminalConfig) []store.Termin
 
 // PowerShell 的双引号会提前展开 Bash 的变量，按参数逐个传递字面值。
 func shellToolCommand(shell, command string, args []string) string {
+	// Codex 0.180 的共享服务可跨终端保留旧登录态。默认交互入口和恢复会话都应从磁盘重新读取。
+	if strings.EqualFold(command, "codex") && (len(args) == 0 || args[0] == "resume") {
+		args = append([]string{"--no-daemon"}, args...)
+	}
 	switch strings.TrimSuffix(strings.ToLower(filepath.Base(shell)), ".exe") {
 	case "pwsh", "powershell":
 		quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }

@@ -2999,6 +2999,7 @@ export const CLI_ACCOUNT_TOOL_CLAUDE = 'claude' as const;
 export const CLI_ACCOUNT_TOOL_CODEX = 'codex' as const;
 
 export interface CLIAccountItem {
+  plan?: string;
   id: string;
   tool: string;
   label: string;
@@ -3013,6 +3014,7 @@ export interface CLIAccountsListParams {
 
 export interface CLIAccountsListResult {
   items: CLIAccountItem[];
+  busyByTool?: Record<string, boolean>;
 }
 
 export interface CLIAccountsSaveParams {

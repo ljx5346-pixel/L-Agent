@@ -1,10 +1,15 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { cliAccountsList, cliAccountsSwitch } from '../api/client';
+import { errorText } from '../api/parse';
+import type { CLIAccountItem, CLIAccountsListResult } from '../api/types';
 import { TerminalIcon, useTerminalEntries } from './TerminalEntries';
 import type { useRecentHistory } from './useRecentHistory';
 import {
   Activity,
   AgentMark,
+  ChevronDown,
   ChevronRight,
+  Dialog,
   Design,
   Dock,
   Grid2x2,
@@ -77,11 +82,85 @@ export function TerminalPicker({ onSelect, onClose, onManage }: {
 }) {
   const { items, loading, error } = useTerminalEntries();
   const choices = items.filter((item) => item.visible);
+  const [accounts, setAccounts] = useState<CLIAccountsListResult>();
+  const [target, setTarget] = useState<CLIAccountItem>();
+  const [switching, setSwitching] = useState(false);
+  const [accountError, setAccountError] = useState('');
+  const [loadError, setLoadError] = useState('');
+
+  useEffect(() => {
+    if (switching) return;
+    let closed = false;
+    const refresh = async () => {
+      try {
+        const result = await cliAccountsList({ tool: '' });
+        if (!closed) {
+          setAccounts(result);
+          setLoadError('');
+        }
+      } catch (err) {
+        if (!closed) {
+          setAccounts(undefined);
+          setLoadError(errorText(err));
+        }
+      }
+    };
+    void refresh();
+    // 从外部关闭工具后返回窗口时重新检查占用。
+    window.addEventListener('focus', refresh);
+    return () => {
+      closed = true;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [switching]);
+
+  async function confirmSwitch() {
+    if (!target || switching || accounts?.busyByTool?.[target.tool] !== false) return;
+    setSwitching(true);
+    try {
+      await cliAccountsSwitch({ tool: target.tool, targetId: target.id });
+    } catch (err) {
+      setAccountError(errorText(err));
+    } finally {
+      setAccounts(undefined);
+      setTarget(undefined);
+      setSwitching(false);
+    }
+  }
+
+  function accountPicker(command: string) {
+    // 名称和图标可自定义，只按实际启动的程序关联本机凭证。
+    const tool = command.trim().toLowerCase().split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat|ps1)$/, '');
+    if (tool !== 'codex' && tool !== 'claude') return null;
+    const list = accounts?.items.filter(item => item.tool === tool) ?? [];
+    if (list.length < 2) return null;
+    const current = list.find(item => item.isActive);
+    const busy = accounts?.busyByTool?.[tool];
+    const hint = busy ? '运行中，请先关闭相关程序和任务' : busy === false ? '切换账号' : '无法确认运行状态';
+    return (
+      <label className="ma-terminal-picker__account" title={`${current?.label ?? '未选择账号'} · ${hint}`}>
+        <span>{current?.label ?? '切换账号'}</span>
+        {busy === false ? <ChevronDown size={13} /> : <small>{busy ? '运行中' : '状态未知'}</small>}
+        <select aria-label={`切换 ${tool} 账号`} disabled={busy !== false} value={current?.id ?? ''}
+          onChange={event => {
+            setAccountError('');
+            setTarget(list.find(item => item.id === event.target.value));
+          }}>
+          {!current && <option value="" disabled>选择账号</option>}
+          {list.map(item => (
+            <option key={item.id} value={item.id} disabled={item.isActive}>
+              {item.label}{item.plan ? ` · ${item.plan}` : ''}{item.isActive ? '（当前）' : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  }
   return (
     <div className="ma-scrim" onClick={(event) => {
-      if (event.target === event.currentTarget) onClose();
+      if (!target && event.target === event.currentTarget) onClose();
     }}>
-      <section className="ma-overlay ma-terminal-picker" role="dialog" aria-modal aria-label="打开终端">
+      <section className="ma-overlay ma-terminal-picker" inert={!!target} role="dialog" aria-modal aria-label="打开终端">
         <header className="ma-overlay__header">
           <h3 className="ma-overlay__title">打开终端</h3>
           <button type="button" className="ma-overlay__close ma-terminal-picker__manage" aria-label="管理终端入口" title="管理终端入口" onClick={onManage}>
@@ -93,17 +172,27 @@ export function TerminalPicker({ onSelect, onClose, onManage }: {
         </header>
         <div className="ma-overlay__body">
           {choices.map((choice, index) => (
-            <button key={choice.id} type="button" className="ma-terminal-picker__item" autoFocus={index === 0}
-              onClick={() => onSelect(choice.id)}>
-              <TerminalIcon icon={choice.icon} />
-              <span>{choice.name}</span>
-              <ChevronRight size={14} />
-            </button>
+            <div key={choice.id} className="ma-terminal-picker__row">
+              <button type="button" className="ma-terminal-picker__item" autoFocus={index === 0}
+                onClick={() => onSelect(choice.id)}>
+                <TerminalIcon icon={choice.icon} />
+                <span>{choice.name}</span>
+              </button>
+              {choice.kind === 'tool' && accountPicker(choice.command)}
+              <ChevronRight size={14} aria-hidden />
+            </div>
           ))}
           {!loading && !error && !choices.length && <button type="button" className="ma-terminal-picker__item" onClick={onManage}>添加终端入口</button>}
           {error && <span role="alert">{error}</span>}
+          {(loadError || accountError) && <span role="alert">{loadError || accountError}</span>}
         </div>
       </section>
+      <Dialog open={!!target} title="切换账号" confirmLabel={switching ? '切换中…' : '确认切换'}
+        confirmDisabled={switching || !target || accounts?.busyByTool?.[target.tool] !== false}
+        onCancel={() => { if (!switching) setTarget(undefined); }} onConfirm={confirmSwitch}>
+        <p>确定将 {target?.tool === 'codex' ? 'Codex' : 'Claude'} 的本机登录账号切换为「{target?.label}」吗？</p>
+        {target && accounts?.busyByTool?.[target.tool] !== false && <p>无法确认程序已退出，请关闭相关程序后重试。</p>}
+      </Dialog>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 /**
  * 下发器管理设置页：
  * - 「模型与档位」页签：按执行器简洁列出模型档位，支持一键启用/禁用、行内编辑参数与新增/删除档位。
+ * - 「模型排行榜」页签：跨下发器比较评分，禁用和停用的模型仍参与排名。
  * - 「管理会话」页签：通过自然语言批量接入下发器或维护榜单评分。
  */
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
@@ -8,6 +9,7 @@ import {
   executorsList,
   executorsSessionCancel,
   executorsSessionGet,
+  executorsSessionReset,
   executorsSessionSend,
   executorsTierDelete,
   executorsTierSave,
@@ -42,11 +44,13 @@ import {
   ChevronRight,
   Cpu,
   Design,
+  Dialog,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
   Square,
+  Star,
   Tag,
   Trash2,
 } from '../../components';
@@ -104,6 +108,69 @@ function formatScore(value: number | null): string {
     return '—';
   }
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+type ScoreKey = typeof SCORE_COLUMNS[number]['key'];
+type RankedModel = Pick<ExecutorTierItem, 'tierName' | 'readiness' | ScoreKey>;
+
+const EXECUTOR_TABS = [
+  { id: 'list', label: '模型与档位', Icon: Layers },
+  { id: 'ranking', label: '模型排行榜', Icon: Star },
+  { id: 'session', label: '管理会话', Icon: Cpu },
+] as const;
+
+function ModelStatus({ readiness }: { readiness: string }) {
+  switch (readiness) {
+    case EXECUTOR_READINESS_READY: return <Tag variant="ok">已启用</Tag>;
+    case EXECUTOR_READINESS_DISABLED: return <Tag>已禁用</Tag>;
+    case EXECUTOR_READINESS_STOPPED: return <Tag variant="warn">已停用</Tag>;
+    default: return <Tag>未知</Tag>;
+  }
+}
+
+export function ModelRanking({ models }: { models: RankedModel[] }) {
+  const [metric, setMetric] = useState<ScoreKey>('intelligenceIndex');
+  const rows = [...models].sort((a, b) =>
+    (b[metric] ?? -Infinity) - (a[metric] ?? -Infinity) || a.tierName.localeCompare(b.tierName),
+  );
+  let rank = 0;
+  return (
+    <table className="ma-executors__ranking" aria-label="现有模型排行榜">
+      <thead>
+        <tr>
+          <th>排名</th>
+          <th>模型</th>
+          <th>状态</th>
+          {SCORE_COLUMNS.map(({ key, label, hint }) => (
+            <th key={key} aria-sort={metric === key ? 'descending' : undefined}>
+              <button type="button" title={hint} onClick={() => setMetric(key)}>
+                {key === 'intelligenceIndex' ? '智能指数' : label}
+                <span aria-hidden="true"> ↓</span>
+              </button>
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, index) => {
+          const score = row[metric];
+          if (score !== rows[index - 1]?.[metric]) rank = index + 1;
+          return (
+            <tr key={index}>
+              <td>{score === null ? '—' : rank}</td>
+              <th scope="row">{row.tierName}</th>
+              <td><ModelStatus readiness={row.readiness} /></td>
+              {SCORE_COLUMNS.map(({ key }) => (
+                <td key={key} className={metric === key ? 'is-ranked' : undefined}>
+                  {formatScore(row[key])}
+                </td>
+              ))}
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
 }
 
 function toInputStr(value: number | null): string {
@@ -214,13 +281,13 @@ export interface ExecutorsViewProps {
 }
 
 export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
-  const [activeTab, setActiveTab] = useState<'list' | 'session'>('list');
+  const [activeTab, setActiveTab] = useState<typeof EXECUTOR_TABS[number]['id']>('list');
   const [hosts, setHosts] = useState<ExecutorHostGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState('');
   const [togglingKey, setTogglingKey] = useState('');
   const [expanded, setExpanded] = useState<string[]>([]);
-  const [showScores, setShowScores] = useState(false);
+  const showRanking = activeTab === 'ranking';
   const [draft, setDraft] = useState<TierDraft | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [deletingKey, setDeletingKey] = useState('');
@@ -230,6 +297,10 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
   const [tier, setTier] = useState('');
   const [running, setRunning] = useState(false);
   const [sending, setSending] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const sessionBusy = running || sending || resetting;
+  const sessionRevision = useRef(0);
   const [input, setInput] = useState('');
   const [sessionError, setSessionError] = useState('');
   const mountedRef = useRef(true);
@@ -272,10 +343,11 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
   }, [onNotify]);
 
   const loadSession = useCallback(async () => {
+    const revision = ++sessionRevision.current;
     setSessionError('');
     try {
       const res = await executorsSessionGet({ sessionId: sessionIdRef.current, afterSeq: 0 });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || revision !== sessionRevision.current) {
         return;
       }
       const events: SessionLogEvent[] = [];
@@ -294,7 +366,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
       setRunning(res.status === SESSION_STATUS_RUNNING);
       setFlow(rebuildFlowFromEvents(events));
     } catch (err) {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || revision !== sessionRevision.current) {
         return;
       }
       setSessionError(errorText(err));
@@ -515,7 +587,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
   const send = useCallback(
     async (content: string) => {
       const text = content.trim();
-      if (text === '' || sending) {
+      if (text === '' || sessionBusy || confirmReset) {
         return;
       }
       setSending(true);
@@ -546,8 +618,29 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
         }
       }
     },
-    [onNotify, sending, tier],
+    [onNotify, sessionBusy, confirmReset, tier],
   );
+
+  async function resetSession() {
+    if (sessionBusy) return;
+    setConfirmReset(false);
+    setResetting(true);
+    setSessionError('');
+    try {
+      const res = await executorsSessionReset({ sessionId: sessionIdRef.current });
+      if (!mountedRef.current) return;
+      // 重置后会话 ID 不变，旧快照即使晚到也不能覆盖新对话，事件序号从头开始。
+      sessionRevision.current++;
+      lastSeqRef.current = 0;
+      setFlow(createEmptyFlowState());
+      setTier(res.tier ?? '');
+      setRunning(false);
+    } catch (err) {
+      if (mountedRef.current) setSessionError(errorText(err));
+    } finally {
+      if (mountedRef.current) setResetting(false);
+    }
+  }
 
   const cancel = useCallback(async () => {
     setSessionError('');
@@ -670,47 +763,31 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
     <div className="ma-executors">
       <header className="ma-executors__header">
         <div className="ma-executors__tabs" role="tablist" aria-label="下发器管理视图">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'list'}
-            className={['ma-executors__tab', activeTab === 'list' ? 'ma-executors__tab--active' : ''].filter(Boolean).join(' ')}
-            onClick={() => {
-              if (activeTab !== 'list') void loadList();
-              setActiveTab('list');
-            }}
-          >
-            <Layers size={13} aria-hidden="true" />
-            <span>模型与档位</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'session'}
-            className={['ma-executors__tab', activeTab === 'session' ? 'ma-executors__tab--active' : ''].filter(Boolean).join(' ')}
-            onClick={() => setActiveTab('session')}
-          >
-            <Cpu size={13} aria-hidden="true" />
-            <span>管理会话</span>
-            {running && <span className="ma-executors__dot" aria-label="运行中" />}
-          </button>
+          {EXECUTOR_TABS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === id}
+              className={activeTab === id ? 'ma-executors__tab ma-executors__tab--active' : 'ma-executors__tab'}
+              onClick={() => {
+                if (activeTab === 'session' && id !== 'session') void loadList();
+                setActiveTab(id);
+              }}
+            >
+              <Icon size={13} aria-hidden="true" />
+              <span>{label}</span>
+              {id === 'session' && running && <span className="ma-executors__dot" aria-label="运行中" />}
+            </button>
+          ))}
         </div>
 
         <div className="ma-executors__toolbar">
-          {activeTab === 'list' ? (
+          {activeTab !== 'session' ? (
             <>
-              <button
-                type="button"
-                className="ma-executors__add-tier"
-                aria-expanded={showScores}
-                onClick={() => {
-                  if (!showScores && !expanded.length) setExpanded(allTemplates.filter((tpl) => tpl.tiers.length).map((tpl) => tpl.name));
-                  setShowScores(!showScores);
-                }}
-              >
-                {showScores ? '收起评分' : '显示评分'}
-              </button>
-              <span className="ma-executors__summary">{`${readyTiers} / ${totalTiers} 已启用`}</span>
+              <span className="ma-executors__summary">
+                {`${readyTiers} / ${totalTiers} 已启用`}
+              </span>
               <Button
                 size="sm"
                 variant="secondary"
@@ -730,23 +807,37 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                   <span>运行中</span>
                 </span>
               )}
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Plus size={12} />}
+                loading={resetting}
+                disabled={sessionBusy}
+                onClick={() => setConfirmReset(true)}
+              >
+                新建会话
+              </Button>
             </>
           )}
         </div>
       </header>
 
-      {activeTab === 'list' && (
-        <div className="ma-executors__scroll">
+      {activeTab !== 'session' && (
+        <div className="ma-executors__scroll" key={activeTab}>
           {listError !== '' && (
             <p className="ma-executors__error" role="alert">{listError}</p>
           )}
-          {!loading && listError === '' && allTemplates.length === 0 && (
+          {!loading && listError === '' && (showRanking ? !totalTiers : !allTemplates.length) && (
             <div className="ma-executors__empty">
-              <p className="ma-executors__notice">尚未接入下发器，可切换到“管理会话”接入新的执行器。</p>
+              <p className="ma-executors__notice">
+                {showRanking ? '暂无模型，请先在“模型与档位”中添加模型。' : '尚未接入下发器，可切换到“管理会话”接入新的执行器。'}
+              </p>
             </div>
           )}
 
-          {allTemplates.map((tpl) => {
+          {showRanking ? (
+            totalTiers > 0 && <ModelRanking models={allTemplates.flatMap((tpl) => tpl.tiers)} />
+          ) : allTemplates.map((tpl) => {
             const open = expanded.includes(tpl.name);
             const isAddingHere = draft?.isNew && draft.templateName === tpl.name;
             return (
@@ -780,14 +871,11 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                     {tpl.tiers.length === 0 ? (
                       <p className="ma-executors__empty-inline">暂无模型档位</p>
                     ) : (
-                      <div className="ma-executors__list" data-scores={showScores}>
+                      <div className="ma-executors__list">
                         <div className="ma-executors__list-head">
                           <span>模型</span>
                           <span className="ma-executors__num" title={PRICE_HINT}>单价</span>
                           <span className="ma-executors__num" title={QUOTA_HINT}>额度</span>
-                          {showScores && SCORE_COLUMNS.map(({ key, label, hint }) => (
-                            <span key={key} className="ma-executors__num" title={hint}>{label}</span>
-                          ))}
                           <span className="ma-executors__ops-head">操作</span>
                         </div>
                         {tpl.tiers.map((row) => {
@@ -818,9 +906,6 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                                 </div>
                                 <span className="ma-executors__num">{row.price}</span>
                                 <span className="ma-executors__num">{row.tokenQuota}</span>
-                                {showScores && SCORE_COLUMNS.map(({ key }) => (
-                                  <span key={key} className="ma-executors__num">{formatScore(row[key])}</span>
-                                ))}
                                 <div className="ma-executors__ops">
                                   <button
                                     type="button"
@@ -865,6 +950,17 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
 
       {activeTab === 'session' && (
         <div className="ma-executors__session">
+          <Dialog
+            open={confirmReset}
+            title="新建管理会话？"
+            confirmLabel="清空并新建"
+            confirmVariant="danger"
+            confirmDisabled={sessionBusy}
+            onCancel={() => setConfirmReset(false)}
+            onConfirm={() => void resetSession()}
+          >
+            当前管理会话的全部消息和上下文将永久清空。已保存的下发器配置、模型评分和未发送的输入会保留。
+          </Dialog>
           {sessionError !== '' && (
             <p className="ma-executors__error" role="alert">{sessionError}</p>
           )}
@@ -882,7 +978,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                       key={prompt}
                       type="button"
                       className="ma-executors__prompt"
-                      disabled={sending || running}
+                      disabled={sessionBusy}
                       onClick={() => void send(prompt)}
                     >
                       {prompt}
@@ -913,7 +1009,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                 variant="primary"
                 size="sm"
                 loading={sending}
-                disabled={input.trim() === '' || running}
+                disabled={input.trim() === '' || sessionBusy}
                 onClick={() => void send(input)}
               >
                 发送

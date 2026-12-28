@@ -1,12 +1,14 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
@@ -26,6 +28,8 @@ var supportedCLIAccountTools = map[string]bool{
 // 数据库只存元信息；切换前聚合检查 dev-pro 下发运行记录与用户手动开的同类工具终端，
 // 只要有一处在用就拒绝切换，不做强切。
 type cliAccountService struct {
+	// 串行访问凭证和元数据，避免切换期间读到中间状态或删除目标快照。
+	mu        sync.Mutex
 	d         *deps
 	logger    *slog.Logger
 	creds     store.CredentialStore
@@ -73,6 +77,8 @@ func (*cliAccountService) checkTool(tool string) error {
 }
 
 func (s *cliAccountService) list(ctx context.Context, p api.CLIAccountsListParams) (api.CLIAccountsListResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if p.Tool != "" {
 		if err := s.checkTool(p.Tool); err != nil {
 			return api.CLIAccountsListResult{}, err
@@ -82,15 +88,61 @@ func (s *cliAccountService) list(ctx context.Context, p api.CLIAccountsListParam
 	if err != nil {
 		return api.CLIAccountsListResult{}, mapStoreError(err)
 	}
+	plans := make(map[string]string)
+	if p.Tool == "" || p.Tool == cliaccount.Codex {
+		current, err := cliaccount.Backup(cliaccount.Codex)
+		if err != nil {
+			return api.CLIAccountsListResult{}, rpc.InternalError(err.Error())
+		}
+		plans = s.matchCodex(rows, current)
+	}
 	items := make([]api.CLIAccountItem, 0, len(rows))
 	for _, a := range rows {
-		items = append(items, toCLIAccountItem(a))
+		item := toCLIAccountItem(a)
+		item.Plan = plans[a.ID]
+		items = append(items, item)
 	}
-	return api.CLIAccountsListResult{Items: items}, nil
+	counts := make(map[string]int)
+	for _, item := range items {
+		counts[item.Tool]++
+	}
+	busy := make(map[string]bool)
+	for tool, count := range counts {
+		if count > 1 {
+			busy[tool] = len(s.activeUsers(ctx, tool)) > 0
+		}
+	}
+	return api.CLIAccountsListResult{Items: items, BusyByTool: busy}, nil
+}
+
+// 外部登录会使数据库标记过期。重复快照优先选上次切换的标签，其次保留最早的命名账号。
+func (s *cliAccountService) matchCodex(rows []store.CLIAccount, current []byte) map[string]string {
+	plans := make(map[string]string)
+	selected := -1
+	for i, a := range rows {
+		if a.Tool != cliaccount.Codex {
+			continue
+		}
+		rows[i].IsActive = false
+		data, err := s.creds.Load(a.CredentialRef)
+		if err != nil {
+			continue
+		}
+		plans[a.ID] = cliaccount.CodexPlan(data)
+		if (selected < 0 || a.IsActive) && cliaccount.SameCodexAccount(current, data) {
+			selected = i
+		}
+	}
+	if selected >= 0 {
+		rows[selected].IsActive = true
+	}
+	return plans
 }
 
 // save 把该工具当前生效的凭证文件整体快照保存为一个命名账号；同一工具下标签必须唯一。
 func (s *cliAccountService) save(ctx context.Context, p api.CLIAccountsSaveParams) (api.CLIAccountItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.checkTool(p.Tool); err != nil {
 		return api.CLIAccountItem{}, err
 	}
@@ -126,6 +178,8 @@ func (s *cliAccountService) save(ctx context.Context, p api.CLIAccountsSaveParam
 // switchAccount 是唯一的切换入口：先查占用，再在未存档时自动备份当前凭证，
 // 最后整体覆盖写入目标账号并记一条切换日志。
 func (s *cliAccountService) switchAccount(ctx context.Context, p api.CLIAccountsSwitchParams) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.checkTool(p.Tool); err != nil {
 		return err
 	}
@@ -141,7 +195,7 @@ func (s *cliAccountService) switchAccount(ctx context.Context, p api.CLIAccounts
 	}
 
 	if busy := s.activeUsers(ctx, p.Tool); len(busy) > 0 {
-		return rpc.InvalidParams(fmt.Sprintf("%s 当前有任务正在使用，无法切换：%s", p.Tool, strings.Join(busy, "、")))
+		return rpc.InvalidParams(fmt.Sprintf("%s 无法切换账号：%s", p.Tool, strings.Join(busy, "、")))
 	}
 
 	fromLabel, err := s.autoBackupCurrentIfUnsaved(ctx, p.Tool)
@@ -156,8 +210,12 @@ func (s *cliAccountService) switchAccount(ctx context.Context, p api.CLIAccounts
 	if err := cliaccount.Restore(p.Tool, data); err != nil {
 		return rpc.InternalError(fmt.Sprintf("写入目标账号凭证失败: %v", err))
 	}
+	actual, err := cliaccount.Backup(p.Tool)
+	if err != nil || !bytes.Equal(actual, data) {
+		return rpc.InternalError("凭证写入后校验失败，请检查是否有其他进程正在更新登录状态")
+	}
 	if err := s.accounts.SetActive(ctx, p.Tool, target.ID); err != nil {
-		s.logger.Warn("标记当前生效账号失败", "tool", p.Tool, "err", err)
+		return rpc.InternalError(fmt.Sprintf("凭证已写入，更新当前账号标记失败: %v", err))
 	}
 	if _, err := s.accounts.AppendSwitchLog(ctx, store.CLIAccountSwitchLog{
 		Tool: p.Tool, FromLabel: fromLabel, ToLabel: target.Label, Ts: time.Now().UnixMilli(),
@@ -178,8 +236,17 @@ func (s *cliAccountService) autoBackupCurrentIfUnsaved(ctx context.Context, tool
 	if err != nil {
 		return "", err
 	}
+	if tool == cliaccount.Codex {
+		s.matchCodex(rows, current)
+	}
 	for _, a := range rows {
 		if a.IsActive {
+			// Codex 可能已轮换令牌，切走前保留最新凭证。
+			if tool == cliaccount.Codex {
+				if err := s.creds.Save(a.CredentialRef, current); err != nil {
+					return "", err
+				}
+			}
 			return a.Label, nil
 		}
 	}
@@ -200,7 +267,7 @@ func (s *cliAccountService) autoBackupCurrentIfUnsaved(ctx context.Context, tool
 	return label, nil
 }
 
-// activeUsers 聚合两类占用来源：dev-pro 下发中的切片与用户手动开的同类工具终端。
+// 列表状态只用于提示，写入前须重新检查，避免用户确认期间启动了同类程序。
 func (s *cliAccountService) activeUsers(ctx context.Context, tool string) []string {
 	var busy []string
 	if rows, err := s.d.dispatches.ListRunningAll(ctx); err == nil {
@@ -211,17 +278,43 @@ func (s *cliAccountService) activeUsers(ctx context.Context, tool string) []stri
 		}
 	} else {
 		s.logger.Warn("查询运行中下发记录失败", "tool", tool, "err", err)
+		busy = append(busy, "无法确认任务状态")
 	}
 	if s.terminals != nil {
 		busy = append(busy, s.terminals.activeToolUsers(tool)...)
+	}
+	if running, err := cliProcessRunning(tool); err != nil {
+		s.logger.Warn("查询工具进程失败", "tool", tool, "err", err)
+		busy = append(busy, "无法确认进程状态")
+	} else if running {
+		busy = append(busy, tool+".exe 正在运行")
 	}
 	return busy
 }
 
 func (s *cliAccountService) delete(ctx context.Context, p api.CLIAccountsDeleteParams) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	acc, err := s.accounts.GetAccount(ctx, p.ID)
 	if err != nil {
 		return mapStoreError(err)
+	}
+	if acc.Tool == cliaccount.Codex {
+		rows, err := s.accounts.ListAccounts(ctx, acc.Tool)
+		if err != nil {
+			return mapStoreError(err)
+		}
+		current, err := cliaccount.Backup(acc.Tool)
+		if err != nil {
+			return rpc.InternalError(err.Error())
+		}
+		s.matchCodex(rows, current)
+		for _, a := range rows {
+			if a.ID == acc.ID {
+				acc = a
+				break
+			}
+		}
 	}
 	if acc.IsActive {
 		return rpc.InvalidParams("当前生效的账号不能删除，请先切到其他账号")

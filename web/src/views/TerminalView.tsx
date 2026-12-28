@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import type { IDisposable, ITheme } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { rpc } from '../api/client';
@@ -226,6 +227,8 @@ export function TerminalView({
         return null;
       }
       const term = new Terminal({
+        // xterm 6 将 Unicode 字宽提供程序的注册和切换列为实验接口。
+        allowProposedApi: true,
         fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace',
         // Windows Terminal 的 12 磅按每英寸 96 个 CSS 像素换算，系统缩放由 WebView2 处理。
         fontSize: 12 * 96 / 72,
@@ -237,6 +240,9 @@ export function TerminalView({
         // 声明 ConPTY 后端，让 xterm 按 Windows 伪终端的重排语义处理换行。
         windowsPty: { backend: 'conpty' },
       });
+      // 默认 Unicode 6 将 ✅、❌ 算作单列，ConPTY 按双列换行，后续局部重绘会写错行。
+      term.loadAddon(new Unicode11Addon());
+      term.unicode.activeVersion = '11';
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.open(host);

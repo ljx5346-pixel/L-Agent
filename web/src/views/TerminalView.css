@@ -130,6 +130,12 @@
   overflow-y: auto;
 }
 
+/* xterm 6 将 OSC 8 链接统一渲染为第 5 种下划线，与 ANSI 虚线共用样式。 */
+.ma-term__pane .xterm-underline-5 {
+  text-decoration-style: solid;
+  text-decoration-skip-ink: none;
+}
+
 .ma-term__back-bottom {
   position: absolute;
   bottom: var(--space-2);

@@ -3392,7 +3392,7 @@ export function App() {
       }
 
       if (event.key === 'Escape' && overlay !== null) {
-        if (overlay === 'providers' && document.querySelectorAll('.ma-scrim').length > 1) {
+        if ((overlay === 'providers' || overlay === 'terminal') && document.querySelectorAll('.ma-scrim').length > 1) {
           return;
         }
         event.preventDefault();
