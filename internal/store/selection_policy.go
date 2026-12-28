@@ -12,6 +12,15 @@ import (
 	"time"
 )
 
+// 相对成本来源：legacy_price 只在首次映射旧整数价格时写入，user_given 是用户明确填写的正小数，unknown 表示尚未配置。
+// inherit 只用于渠道或账号覆盖行，表示成本沿用上级（渠道默认或档位默认值），不进选型决策。
+const (
+	CostSourceUnknown     = "unknown"
+	CostSourceLegacyPrice = "legacy_price"
+	CostSourceUserGiven   = ScoreSourceUserGiven
+	CostSourceInherit     = "inherit"
+)
+
 // SelectionPolicy 的 ConfigJSON 对应 api.SelectionPolicyConfig，包含版本号与 Unix 毫秒更新时间。
 // 存储层保留完整规则，避免新增任务类别或反馈参数在旧客户端读写时被截断。
 type SelectionPolicy struct {
@@ -46,6 +55,8 @@ type SelectionProfileDetails struct {
 	// nil 沿用上级能力，空数组表示显式清空。
 	Capabilities []string                   `json:"capabilities"`
 	MetricScores map[string]SelectionMetric `json:"metricScores,omitempty"`
+	// CostSourceNote 记录相对成本的来源说明，与各项指标的 sourceNote 独立。
+	CostSourceNote string `json:"costSourceNote,omitempty"`
 }
 
 // SelectionCostProfile 的 PolicyVersion 是该行首次生效的版本。RelativeCost 为 nil 表示未知。
@@ -185,6 +196,7 @@ func (r *SelectionPolicyRepo) costProfiles(ctx context.Context, version int, fil
 			base = defaults[parent]
 		}
 		p.inherit(base.SelectionProfileDetails)
+		p.inheritCost(base)
 		if p.AccountID == "" {
 			defaults[p.SelectionProfileKey] = p
 		}
@@ -208,6 +220,19 @@ func (r *SelectionPolicyRepo) ResolveCostProfile(ctx context.Context, key Select
 	return list[len(list)-1], nil
 }
 
+// inheritCost 只补全覆盖行未自定成本的情况：inherit 沿用渠道默认或档位默认值，unknown 表示显式未知，不得被上级覆盖。
+func (p *SelectionCostProfile) inheritCost(base SelectionCostProfile) {
+	if p.CostSource != CostSourceInherit {
+		return
+	}
+	p.RelativeCost, p.CostSource = base.RelativeCost, base.CostSource
+	if p.CostSource == CostSourceInherit {
+		// 上级也未配置成本时保持未知，避免创建自我引用的继承链。
+		p.CostSource = CostSourceUnknown
+	}
+	p.LegacyPrice = base.LegacyPrice
+}
+
 func (d *SelectionProfileDetails) inherit(base SelectionProfileDetails) {
 	d.Coord = cmp.Or(d.Coord, base.Coord)
 	d.Readiness = cmp.Or(d.Readiness, base.Readiness)
@@ -215,11 +240,36 @@ func (d *SelectionProfileDetails) inherit(base SelectionProfileDetails) {
 	d.ModelID = cmp.Or(d.ModelID, base.ModelID)
 	d.Version = cmp.Or(d.Version, base.Version)
 	d.Reasoning = cmp.Or(d.Reasoning, base.Reasoning)
+	d.CostSourceNote = cmp.Or(d.CostSourceNote, base.CostSourceNote)
 	if d.Capabilities == nil {
 		d.Capabilities = base.Capabilities
 	}
+	// 分项评分按指标逐项补全：覆盖行只记来源或基准版本时，沿用上级的分值与其余字段。
+	// 自身为 nil 表示沿用上级整份指标，显式空映射表示清空。
 	if d.MetricScores == nil {
 		d.MetricScores = base.MetricScores
+	} else if len(d.MetricScores) > 0 && len(base.MetricScores) > 0 {
+		merged := make(map[string]SelectionMetric, len(base.MetricScores)+len(d.MetricScores))
+		for name, metric := range base.MetricScores {
+			merged[name] = metric
+		}
+		for name, own := range d.MetricScores {
+			parent := merged[name]
+			if own.Value == nil {
+				own.Value = parent.Value
+			}
+			if own.Version == "" {
+				own.Version = parent.Version
+			}
+			if own.Source == "" {
+				own.Source = parent.Source
+			}
+			if own.SourceNote == "" {
+				own.SourceNote = parent.SourceNote
+			}
+			merged[name] = own
+		}
+		d.MetricScores = merged
 	}
 }
 
@@ -249,15 +299,15 @@ func (p *SelectionCostProfile) applyScore(score ExecutorScore) {
 	input := score.Profile
 	if p.PolicyVersion == 0 && score.Price > 0 {
 		cost := float64(score.Price)
-		p.RelativeCost, p.CostSource, p.LegacyPrice = &cost, "legacy_price", &score.Price
+		p.RelativeCost, p.CostSource, p.LegacyPrice = &cost, CostSourceLegacyPrice, &score.Price
 	}
-	if input.RelativeCost != nil {
+	switch {
+	case input.CostSource == CostSourceUnknown:
+		// 用户显式清除相对成本：旧价格原值保留用于溯源，成本回到未知。
+		p.RelativeCost, p.CostSource = nil, CostSourceUnknown
+	case input.RelativeCost != nil:
 		p.RelativeCost, p.CostSource = input.RelativeCost, input.CostSource
 	}
-	details := input.SelectionProfileDetails
-	details.MetricScores = p.MetricScores
-	details.inherit(p.SelectionProfileDetails)
-	p.SelectionProfileDetails = details
 	p.Coord, p.Readiness = score.Coord, score.Readiness
 	if p.MetricScores == nil {
 		p.MetricScores = make(map[string]SelectionMetric)
@@ -286,19 +336,33 @@ func (p *SelectionCostProfile) applyScore(score ExecutorScore) {
 		}
 		p.MetricScores[name] = metric
 	}
+	// 明细在指标与坐标写完之后再组装，避免落库时丢掉分项来源与执行坐标。
+	details := input.SelectionProfileDetails
+	details.Coord, details.Readiness = score.Coord, score.Readiness
+	details.MetricScores = p.MetricScores
+	details.inherit(p.SelectionProfileDetails)
+	p.SelectionProfileDetails = details
 }
 
 func insertCostProfile(ctx context.Context, tx *sql.Tx, p SelectionCostProfile) (SelectionCostProfile, error) {
 	if strings.TrimSpace(p.TemplateName) == "" || strings.TrimSpace(p.TierName) == "" {
 		return p, fmt.Errorf("%w: 档位配置缺少模板名或档位名", ErrInvalidConfig)
 	}
-	if p.RelativeCost == nil {
-		p.CostSource = "unknown"
-	} else if *p.RelativeCost <= 0 || math.IsNaN(*p.RelativeCost) || math.IsInf(*p.RelativeCost, 0) {
+	// 渠道或账号覆盖可标记为继承，表示成本沿用上级（渠道默认或档位默认值）；档位默认值自身不能继承。
+	if p.CostSource == CostSourceInherit && p.Provider == "" && p.AccountID == "" {
+		p.CostSource = CostSourceUnknown
+	}
+	switch {
+	case p.CostSource == CostSourceInherit:
+		// 继承行不记录自身金额，由读取时按上级补全，避免把上级当时的数字固化在覆盖行里。
+		p.RelativeCost = nil
+	case p.RelativeCost == nil:
+		p.CostSource = CostSourceUnknown
+	case *p.RelativeCost <= 0 || math.IsNaN(*p.RelativeCost) || math.IsInf(*p.RelativeCost, 0):
 		return p, fmt.Errorf("%w: 相对成本必须为有限正数", ErrInvalidConfig)
-	} else if p.CostSource == "" || p.CostSource == "unknown" ||
-		(p.CostSource == "legacy_price" && (p.LegacyPrice == nil || *p.RelativeCost != float64(*p.LegacyPrice))) {
-		p.CostSource = ScoreSourceUserGiven
+	case p.CostSource == "" || p.CostSource == CostSourceUnknown ||
+		(p.CostSource == CostSourceLegacyPrice && (p.LegacyPrice == nil || *p.RelativeCost != float64(*p.LegacyPrice))):
+		p.CostSource = CostSourceUserGiven
 	}
 	raw, err := json.Marshal(p.SelectionProfileDetails)
 	if err != nil {
@@ -317,8 +381,22 @@ func insertCostProfile(ctx context.Context, tx *sql.Tx, p SelectionCostProfile) 
 }
 
 // SaveCostProfile 保存完整档位或渠道账号覆盖，成本留空表示显式未知。
+// 每次保存追加一个新版本行，旧版本行保持不变，历史决策可按原版本复算。
 func (r *SelectionPolicyRepo) SaveCostProfile(ctx context.Context, p SelectionCostProfile) (SelectionCostProfile, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	return saveCostProfile(ctx, r.db, p)
+}
+
+// ClearCostProfile 追加删除标记清除渠道或账号覆盖，读取时回退到渠道默认或档位默认值。
+// 档位默认值不接受清除，须显式保存为未知成本，避免旧价格映射被复活。
+func (r *SelectionPolicyRepo) ClearCostProfile(ctx context.Context, key SelectionProfileKey) error {
+	return clearCostProfile(ctx, r.db, key)
+}
+
+func saveCostProfile(ctx context.Context, db *sql.DB, p SelectionCostProfile) (SelectionCostProfile, error) {
+	if strings.TrimSpace(p.TemplateName) == "" || strings.TrimSpace(p.TierName) == "" {
+		return p, fmt.Errorf("%w: 档位配置缺少模板名或档位名", ErrInvalidConfig)
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return p, err
 	}
@@ -327,11 +405,49 @@ func (r *SelectionPolicyRepo) SaveCostProfile(ctx context.Context, p SelectionCo
 	if err != nil {
 		return p, err
 	}
+	// 旧价格原值只作溯源，不随新配置改写。
 	p.LegacyPrice = current.LegacyPrice
+	// 覆盖行声明成本沿用上级时，若该键已自定成本则保留原值，只在从未自定过成本时才落继承标记。
+	if p.CostSource == CostSourceInherit && current.PolicyVersion != 0 && current.CostSource != CostSourceInherit {
+		p.RelativeCost, p.CostSource = current.RelativeCost, current.CostSource
+	}
 	p.inherit(current.SelectionProfileDetails)
 	p, err = insertCostProfile(ctx, tx, p)
 	if err != nil {
 		return p, err
 	}
 	return p, tx.Commit()
+}
+
+func clearCostProfile(ctx context.Context, db *sql.DB, key SelectionProfileKey) error {
+	if strings.TrimSpace(key.TemplateName) == "" || strings.TrimSpace(key.TierName) == "" {
+		return fmt.Errorf("%w: 档位配置缺少模板名或档位名", ErrInvalidConfig)
+	}
+	if key.Provider == "" && key.AccountID == "" {
+		return fmt.Errorf("%w: 档位默认值不能清除，请保存为显式未知成本", ErrInvalidConfig)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := currentProfile(ctx, tx, key)
+	if err != nil {
+		return err
+	}
+	// 没有覆盖行时清除为空操作，避免写入无意义的删除标记。
+	if current.PolicyVersion == 0 {
+		return nil
+	}
+	version, err := nextProfileVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO selection_cost_profiles
+		(template_name, tier_name, provider, account_id, policy_version, details_json, deleted)
+		VALUES (?, ?, ?, ?, ?, '{}', 1)`,
+		key.TemplateName, key.TierName, key.Provider, key.AccountID, version); err != nil {
+		return fmt.Errorf("清除档位配置: %w", err)
+	}
+	return tx.Commit()
 }

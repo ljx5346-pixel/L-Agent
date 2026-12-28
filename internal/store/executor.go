@@ -104,9 +104,19 @@ type ExecutorRepo interface {
 	// GetScore 按模板名与档位名返回评分。
 	GetScore(ctx context.Context, templateName, tierName string) (ExecutorScore, error)
 	// SaveScore 按 (TemplateName, TierName) 写入或覆盖评分；UpdatedAt 由本方法补齐。
+	// 同时原子写入档位默认成本配置（渠道与账号为空的 SelectionCostProfile），旧版本行保持不变。
 	SaveScore(ctx context.Context, score ExecutorScore) (ExecutorScore, error)
 	// DeleteScore 删除评分。
 	DeleteScore(ctx context.Context, templateName, tierName string) error
+
+	// SaveTierProfile 保存档位默认值或渠道账号覆盖配置，不改动评分行，每次追加新版本。
+	SaveTierProfile(ctx context.Context, p SelectionCostProfile) (SelectionCostProfile, error)
+	// ClearTierProfile 清除渠道或账号覆盖，读取时回退到渠道默认或档位默认值。
+	ClearTierProfile(ctx context.Context, key SelectionProfileKey) error
+	// ListOverrides 返回全部档位配置（含档位默认值，已按上级继承补全），供列表映射覆盖配置时过滤。
+	ListOverrides(ctx context.Context) ([]SelectionCostProfile, error)
+	// ResolveCostProfile 按账号覆盖、渠道默认、档位默认的优先级解析指定键的有效配置。
+	ResolveCostProfile(ctx context.Context, key SelectionProfileKey) (SelectionCostProfile, error)
 }
 
 // NewExecutorRepo 基于已迁移的 DB 创建下发器仓库。
@@ -347,6 +357,28 @@ func (r *executorRepo) DeleteScore(ctx context.Context, templateName, tierName s
 		return fmt.Errorf("停用档位配置: %w", err)
 	}
 	return tx.Commit()
+}
+
+// SaveTierProfile 保存档位默认值或渠道账号覆盖配置，不改动评分行，每次追加新版本。
+func (r *executorRepo) SaveTierProfile(ctx context.Context, p SelectionCostProfile) (SelectionCostProfile, error) {
+	return saveCostProfile(ctx, r.db, p)
+}
+
+// ClearTierProfile 清除渠道或账号覆盖，读取时回退到渠道默认或档位默认值。
+func (r *executorRepo) ClearTierProfile(ctx context.Context, key SelectionProfileKey) error {
+	return clearCostProfile(ctx, r.db, key)
+}
+
+// ListOverrides 返回全部渠道与账号覆盖配置（含档位默认值，以便按上级继承补全），已按上级继承补全。
+func (r *executorRepo) ListOverrides(ctx context.Context) ([]SelectionCostProfile, error) {
+	repo := &SelectionPolicyRepo{db: r.db}
+	return repo.costProfiles(ctx, 0, "")
+}
+
+// ResolveCostProfile 按账号覆盖、渠道默认、档位默认的优先级解析指定键的有效配置。
+func (r *executorRepo) ResolveCostProfile(ctx context.Context, key SelectionProfileKey) (SelectionCostProfile, error) {
+	repo := &SelectionPolicyRepo{db: r.db}
+	return repo.ResolveCostProfile(ctx, key, 0)
 }
 
 // marshalJSONColumn 把 Go 值编码为 JSON 列文本；nil 切片或映射回落到空列默认值，避免落库 NULL。

@@ -75,29 +75,33 @@ type ExecutorMetricInput struct {
 }
 
 // ExecutorScoreInput 限定管理会话可写的档位字段，不能接受选型规则或人工豁免。
-// 旧价格、额度和相对成本省略时保留已有配置，三项编码跑分为 nil 时表示缺分。
+// 旧价格与额度省略时保留已有配置，三项编码跑分为 nil 时表示缺分。
+// RelativeCost 只用于管理会话读回已有成本；工具入口拒绝写入，相对成本仅用户可在设置页修改。
 type ExecutorScoreInput struct {
-	TemplateName      string                         `json:"template_name"`
-	TierName          string                         `json:"tier_name"`
-	Coord             string                         `json:"coord"`
-	Price             int                            `json:"price"`
-	TokenQuota        int                            `json:"token_quota"`
-	RelativeCost      *float64                       `json:"relative_cost,omitempty"`
-	ModelFamily       string                         `json:"model_family,omitempty"`
-	ModelID           string                         `json:"model_id,omitempty"`
-	Version           string                         `json:"version,omitempty"`
-	Reasoning         string                         `json:"reasoning,omitempty"`
-	Capabilities      []string                       `json:"capabilities,omitempty"`
-	Metrics           map[string]ExecutorMetricInput `json:"metrics,omitempty"`
-	IntelligenceIndex float64                        `json:"intelligence_index"`
-	SWEAtlasQnA       *float64                       `json:"swe_atlas_qna"`
-	TerminalBench     *float64                       `json:"terminal_bench"`
-	FrontierCode      *float64                       `json:"frontier_code"`
-	ScoreSource       string                         `json:"score_source"`
-	ScoreSourceNote   string                         `json:"score_source_note,omitempty"`
-	Readiness         string                         `json:"readiness"`
-	UpdatedAt         int64                          `json:"updated_at,omitempty"`
-	provided          map[string]json.RawMessage
+	TemplateName string `json:"template_name"`
+	TierName     string `json:"tier_name"`
+	Coord        string `json:"coord"`
+	Price        int    `json:"price"`
+	TokenQuota   int    `json:"token_quota"`
+	// RelativeCost 是读回的已有相对成本，管理工具不得改写。
+	RelativeCost *float64 `json:"relative_cost,omitempty"`
+	// RelativeCostSource 记录读取时相对成本的来源；沿用旧值时保留来源，避免把 legacy_price 改写为 user_given。
+	RelativeCostSource string                         `json:"-"`
+	ModelFamily        string                         `json:"model_family,omitempty"`
+	ModelID            string                         `json:"model_id,omitempty"`
+	Version            string                         `json:"version,omitempty"`
+	Reasoning          string                         `json:"reasoning,omitempty"`
+	Capabilities       []string                       `json:"capabilities,omitempty"`
+	Metrics            map[string]ExecutorMetricInput `json:"metrics,omitempty"`
+	IntelligenceIndex  float64                        `json:"intelligence_index"`
+	SWEAtlasQnA        *float64                       `json:"swe_atlas_qna"`
+	TerminalBench      *float64                       `json:"terminal_bench"`
+	FrontierCode       *float64                       `json:"frontier_code"`
+	ScoreSource        string                         `json:"score_source"`
+	ScoreSourceNote    string                         `json:"score_source_note,omitempty"`
+	Readiness          string                         `json:"readiness"`
+	UpdatedAt          int64                          `json:"updated_at,omitempty"`
+	provided           map[string]json.RawMessage
 }
 
 // WithDefaults 区分管理工具省略字段与显式传入零或 null。直接构造的记录仍按完整评分处理。
@@ -128,6 +132,27 @@ func (e ExecutorScoreInput) WithDefaults(old ExecutorScoreInput) ExecutorScoreIn
 	}
 	if e.provided["score_source_note"] == nil {
 		e.ScoreSourceNote = old.ScoreSourceNote
+	}
+	// 选型元数据省略时沿用已有值，避免管理工具的一次局部更新抹掉家族版本与分项来源。
+	// 相对成本由工具入口拒绝写入，这里只读回旧值与来源，保证落库时不被误改。
+	e.RelativeCost, e.RelativeCostSource = old.RelativeCost, old.RelativeCostSource
+	if e.provided["model_family"] == nil {
+		e.ModelFamily = old.ModelFamily
+	}
+	if e.provided["model_id"] == nil {
+		e.ModelID = old.ModelID
+	}
+	if e.provided["version"] == nil {
+		e.Version = old.Version
+	}
+	if e.provided["reasoning"] == nil {
+		e.Reasoning = old.Reasoning
+	}
+	if e.provided["capabilities"] == nil {
+		e.Capabilities = old.Capabilities
+	}
+	if e.provided["metrics"] == nil {
+		e.Metrics = old.Metrics
 	}
 	return e
 }
@@ -635,7 +660,6 @@ func (t *updateScoreEntryTool) Parameters() json.RawMessage {
 					"coord": { "type": "string", "description": "执行坐标（如 self --tier flash）。" },
 					"price": { "type": "integer", "description": "旧整数价格，仅供兼容。" },
 					"token_quota": { "type": "integer", "description": "旧额度，仅供兼容。" },
-					"relative_cost": { "type": "number", "exclusiveMinimum": 0, "description": "用户指定的档位相对成本，支持正小数。" },
 					"model_family": { "type": "string" },
 					"model_id": { "type": "string" },
 					"version": { "type": "string", "description": "模型版本。" },
@@ -692,8 +716,9 @@ func (t *updateScoreEntryTool) Execute(ctx context.Context, args json.RawMessage
 	}
 	entry := in.Entry
 	entry.provided = fields.Entry
-	if entry.RelativeCost != nil && *entry.RelativeCost <= 0 {
-		return "", errors.New("参数 entry.relative_cost 必须为正数")
+	// 相对成本属于受保护属性，只能由用户在设置页修改，管理会话不得代改。
+	if _, ok := fields.Entry["relative_cost"]; ok {
+		return "", errors.New("参数 entry.relative_cost 属于受保护属性，仅用户可在设置页修改档位成本，管理会话不得代改")
 	}
 	for name, metric := range entry.Metrics {
 		switch name {

@@ -60,8 +60,21 @@ func (s *executorService) RegisterRPC(r *rpc.Router) {
 		}
 		return res, nil
 	})
-	rpc.Register(r, api.ExecutorsTierSave, func(ctx context.Context, _ *rpc.Conn, p api.ExecutorsTierSaveParams) (api.ExecutorTierItem, error) {
+	rpc.Register(r, api.ExecutorsTierSave, func(ctx context.Context, c *rpc.Conn, p api.ExecutorsTierSaveParams) (api.ExecutorTierItem, error) {
+		if err := requireUserWrite(c, "保存档位成本与配置"); err != nil {
+			return api.ExecutorTierItem{}, err
+		}
 		res, err := api.SaveExecutorTier(ctx, s.d.executors, p)
+		if err != nil {
+			return api.ExecutorTierItem{}, mapStoreError(err)
+		}
+		return res, nil
+	})
+	rpc.Register(r, api.ExecutorsTierCostClear, func(ctx context.Context, c *rpc.Conn, p api.ExecutorsTierCostClearParams) (api.ExecutorTierItem, error) {
+		if err := requireUserWrite(c, "清除档位成本覆盖"); err != nil {
+			return api.ExecutorTierItem{}, err
+		}
+		res, err := api.ClearExecutorTierOverride(ctx, s.d.executors, p)
 		if err != nil {
 			return api.ExecutorTierItem{}, mapStoreError(err)
 		}
