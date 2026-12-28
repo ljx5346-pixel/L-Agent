@@ -32,6 +32,7 @@ import {
   type ExecutorsTierSaveParams,
   type ExecutorsTierSetReadinessParams,
   type ExecutorTierItem,
+  type JsonValue,
   type ExecutorsSessionCancelParams,
   type ExecutorsSessionGetParams,
   type ExecutorsSessionGetResult,
@@ -83,12 +84,14 @@ const config: BridgeConfig = readInitialBridgeConfig();
 export class RpcClientError extends Error {
   readonly code: number;
   readonly httpStatus?: number;
+  readonly data?: JsonValue;
 
-  constructor(code: number, message: string, httpStatus?: number) {
+  constructor(code: number, message: string, httpStatus?: number, data?: JsonValue) {
     super(message);
     this.name = 'RpcClientError';
     this.code = code;
     this.httpStatus = httpStatus;
+    this.data = data;
   }
 }
 
@@ -177,8 +180,11 @@ export async function rpc<P = Record<string, never>, R = unknown>(
     // 非 JSON 错误体在下方统一处理
   }
 
+  // 读取响应体期间也可能切换筛选条件，不能把取消误报成空结果或解析失败。
+  options?.signal?.throwIfAborted();
   if (envelope?.error) {
-    throw new RpcClientError(envelope.error.code, envelope.error.message, res.status);
+    const { code, message, data } = envelope.error;
+    throw new RpcClientError(code, message, res.status, data);
   }
 
   if (!res.ok) {

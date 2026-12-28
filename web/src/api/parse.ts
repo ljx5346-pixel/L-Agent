@@ -43,6 +43,26 @@ import {
   TERMINAL_STATUS_EXITED,
   TERMINAL_STATUS_FAILED,
   TERMINAL_STATUS_RUNNING,
+  TOPIC_SELECTION_ARCHIVE_CHANGED,
+  TOPIC_SELECTION_DECISION_CHANGED,
+  TOPIC_SELECTION_POLICY_CHANGED,
+  TOPIC_TASK_REVIEW_CHANGED,
+  type ApiEvent,
+  type ModelRankRow,
+  type SelectionArchiveDetail,
+  type SelectionArchiveItem,
+  type SelectionArchiveListResult,
+  type SelectionArchiveRun,
+  type SelectionDecisionDetail,
+  type SelectionDecisionSnapshot,
+  type SelectionEvent,
+  type SelectionPolicyListResult,
+  type SelectionPolicyVersionItem,
+  type SelectionRanksResult,
+  type SelectionReplayItem,
+  type SelectionReplayRPCResult,
+  type TaskReselectResult,
+  type TaskReviewRecord,
   type AccountInfo,
   type AccountResetResult,
   type AccountRetestItem,
@@ -537,6 +557,7 @@ export function parseDispatchRecord(value: unknown): DispatchRecord | null {
     return null;
   }
   return {
+    ...parseTaskSelectionFields(rec),
     runId,
     taskKey: readString(rec?.taskKey) ?? '',
     workspacePath: readString(rec?.workspacePath) ?? '',
@@ -566,10 +587,18 @@ export function parseDispatchRecord(value: unknown): DispatchRecord | null {
 export function parseTaskRecord(value: unknown): TaskRecord | null {
   const rec = asRecord(value);
   const runId = readString(rec?.runId);
-  if (runId === undefined) {
+  if (!runId) {
     return null;
   }
   return {
+    ...parseTaskSelectionFields(rec),
+    modelFamily: readString(rec?.modelFamily),
+    modelVersion: readString(rec?.modelVersion),
+    facts: asRecord(rec?.facts) ?? undefined,
+    delegation: asRecord(rec?.delegation) ?? undefined,
+    requestFingerprint: readString(rec?.requestFingerprint),
+    metadata: rec?.metadata as JsonValue | undefined,
+    health: rec?.health as JsonValue | undefined,
     runId,
     taskKey: readString(rec?.taskKey) ?? '',
     workspacePath: readString(rec?.workspacePath) ?? '',
@@ -595,6 +624,277 @@ export function parseTaskRecord(value: unknown): TaskRecord | null {
     seq: readNumber(rec?.seq) ?? 0,
     reused: readBoolean(rec?.reused) ?? false,
   };
+}
+
+function readChoice<const T extends string>(value: unknown, ...choices: T[]): T | undefined {
+  return choices.find(choice => choice === value);
+}
+
+function parseTaskSelectionFields(rec: Record<string, unknown> | null) {
+  return {
+    taskUid: readString(rec?.taskUid),
+    taskKind: readChoice(rec?.taskKind, 'list', 'standalone'),
+    taskId: readString(rec?.taskId) || readString(rec?.sliceId),
+    parentRunId: readString(rec?.parentRunId),
+    attempt: readNumber(rec?.attempt),
+    selectionMode: readChoice(rec?.selectionMode, 'auto', 'manual', 'legacy'),
+    decision: rec && isDecisionSnapshot(rec.decision) ? rec.decision : undefined,
+    deliveryStatus: readChoice(rec?.deliveryStatus, '', 'done', 'partial', 'blocked', 'failed'),
+    reviewStatus: readChoice(rec?.reviewStatus, 'unreviewed', 'reviewed', 'corrected', 'voided'),
+    reviewGrade: readChoice(rec?.reviewGrade, 'A', 'B', 'C', 'D', 'E', 'N'),
+    latestReview: parseTaskReviewRecord(rec?.latestReview) ?? undefined,
+  };
+}
+
+// Go 的 nil 切片编码为 null。缺字段或坏行则整页报错，避免把请求异常显示为无数据。
+function selectionRows<T>(value: unknown, valid: (item: unknown) => item is T): T[] | null {
+  if (value === null) return [];
+  const rows = readArray(value);
+  return rows?.every(valid) ? rows : null;
+}
+
+function selectionPage(rec: Record<string, unknown>) {
+  const total = readNumber(rec.total);
+  const offset = readNumber(rec.offset);
+  const limit = readNumber(rec.limit);
+  return total !== undefined && offset !== undefined && limit !== undefined ? { total, offset, limit } : null;
+}
+
+function isPolicyVersion(value: unknown): value is SelectionPolicyVersionItem {
+  const rec = asRecord(value);
+  const policy = asRecord(rec?.policy);
+  return readNumber(rec?.version) !== undefined && readNumber(policy?.version) !== undefined
+    && readNumber(policy?.baselineTotal) !== undefined && readBoolean(policy?.enabled) !== undefined
+    && !!asRecord(policy?.weights) && !!asRecord(policy?.defaultCategory) && !!asRecord(policy?.feedback)
+    && !!asRecord(policy?.retry) && !!asRecord(policy?.legacyPriceMap);
+}
+
+export function parseSelectionPolicy(value: unknown): SelectionPolicyVersionItem | null {
+  return isPolicyVersion(value) ? value : null;
+}
+
+export function parseSelectionPolicyList(value: unknown): SelectionPolicyListResult | null {
+  const versions = selectionRows(asRecord(value)?.versions, isPolicyVersion);
+  return versions && { versions };
+}
+
+function validCost(value: unknown): boolean {
+  const cost = asRecord(value);
+  return typeof cost?.known === 'boolean' && (cost.amount == null || readNumber(cost.amount) !== undefined);
+}
+
+function validCorrection(value: unknown): boolean {
+  if (value == null) return true;
+  const correction = asRecord(value);
+  const samples = asRecord(correction?.samples);
+  return readNumber(correction?.delta) !== undefined && readNumber(samples?.effectiveSamples) !== undefined;
+}
+
+function validScores(...scores: unknown[]): boolean {
+  return scores.every(score => score == null || readNumber(score) !== undefined);
+}
+
+function isDecisionSnapshot(value: unknown): value is SelectionDecisionSnapshot {
+  const rec = asRecord(value);
+  if (!rec || (rec.selected != null && !asRecord(rec.selected))) return false;
+  if (!validScores(rec.selectedBaseScore, rec.selectedDelta, rec.selectedFinalScore)) return false;
+  if (rec.selectedCost != null && !validCost(rec.selectedCost)) return false;
+  return rec.candidates == null || readArray(rec.candidates)?.every(value => {
+    const item = asRecord(value);
+    return !!asRecord(item?.candidate) && typeof item?.eligible === 'boolean'
+      && validScores(item.baseScore, item.finalScore, item.valueRatio)
+      && validCost(item.cost) && validCorrection(item.correction);
+  }) === true;
+}
+
+function isReview(value: unknown): value is TaskReviewRecord {
+  const rec = asRecord(value);
+  if (!rec || !readString(rec.runId)) return false;
+  if (rec.evidence != null && !asRecord(rec.evidence)) return false;
+  return rec.criteria == null || readArray(rec.criteria)?.every(value => {
+    const criterion = asRecord(value);
+    return typeof criterion?.criterion === 'string'
+      && (criterion.passed == null || typeof criterion.passed === 'boolean');
+  }) === true;
+}
+
+export function parseTaskReviewRecord(value: unknown): TaskReviewRecord | null {
+  return isReview(value) ? value : null;
+}
+
+function isArchiveItem(value: unknown): value is SelectionArchiveItem {
+  return !!readString(asRecord(value)?.taskUid);
+}
+
+export function parseSelectionArchiveList(value: unknown): SelectionArchiveListResult | null {
+  const rec = asRecord(value);
+  const page = rec && selectionPage(rec);
+  const items = selectionRows(rec?.items, isArchiveItem);
+  return page && items && { ...page, items };
+}
+
+function isArchiveRun(value: unknown): value is SelectionArchiveRun {
+  const rec = asRecord(value);
+  if (!rec || !readString(rec.runId) || (rec.review != null && !isReview(rec.review))) return false;
+  if (rec.invocations != null && !readArray(rec.invocations)?.every(asRecord)) return false;
+  return rec.decisions == null || readArray(rec.decisions)?.every(value => {
+    const decision = asRecord(value);
+    return readNumber(decision?.revision) !== undefined
+      && (decision?.snapshot == null || isDecisionSnapshot(decision.snapshot));
+  }) === true;
+}
+
+export function parseSelectionArchiveDetail(value: unknown): SelectionArchiveDetail | null {
+  const rec = asRecord(value);
+  const total = readNumber(rec?.total);
+  const runs = selectionRows(rec?.runs, isArchiveRun);
+  return rec && isArchiveItem(rec.task) && total !== undefined && runs ? { task: rec.task, runs, total } : null;
+}
+
+export function parseSelectionDecisionDetail(value: unknown): SelectionDecisionDetail | null {
+  const rec = asRecord(value);
+  const runId = readString(rec?.runId);
+  const frozen = readBoolean(rec?.frozen);
+  if (!rec || !runId || frozen === undefined) return null;
+  const decision = isDecisionSnapshot(rec.decision) ? rec.decision : undefined;
+  if ((frozen || rec.decision != null) && !decision) return null;
+  const review = parseTaskReviewRecord(rec.review);
+  const reviewHistory = selectionRows(rec.reviewHistory ?? null, isReview);
+  if ((rec.review != null && !review) || !reviewHistory) return null;
+  return {
+    runId, frozen, decision, review: review ?? undefined, reviewHistory,
+    taskUid: readString(rec.taskUid),
+    taskKind: readChoice(rec.taskKind, 'list', 'standalone'),
+    taskId: readString(rec.taskId) || readString(rec.sliceId),
+    workspacePath: readString(rec.workspacePath),
+    status: readString(rec.status),
+    resultStatus: readString(rec.resultStatus),
+    selectionMode: readChoice(rec.selectionMode, 'auto', 'manual', 'legacy'),
+    delegation: asRecord(rec.delegation) ?? undefined,
+  };
+}
+
+function isRankRow(value: unknown): value is ModelRankRow {
+  const row = asRecord(value);
+  return !!row && !!asRecord(row.candidate) && validCost(row.cost) && validCorrection(row.correction)
+    && validScores(row.capabilityScore, row.trackRecordScore, row.valueScore, row.efficiencyScore,
+      row.reliabilityRate, row.coverageRate, row.reworkRate, row.reworkCost)
+    && readNumber(row.rank) !== undefined && readNumber(row.sampleCount) !== undefined
+    && readNumber(row.effectiveSamples) !== undefined && typeof row.sampleSufficient === 'boolean';
+}
+
+export function parseSelectionRanks(value: unknown): SelectionRanksResult | null {
+  const rec = asRecord(value);
+  const page = rec && selectionPage(rec);
+  const data = asRecord(rec?.board);
+  const board = readChoice(data?.board, 'capability', 'track_record', 'value');
+  const policyVersion = readNumber(data?.policyVersion);
+  const rows = selectionRows(data?.rows, isRankRow);
+  if (!page || !board || policyVersion === undefined || !rows) return null;
+  return {
+    ...page,
+    board: { board, policyVersion, rows, category: readString(data?.category), asOfMs: readNumber(data?.asOfMs) },
+  };
+}
+
+function isReplayItem(value: unknown): value is SelectionReplayItem {
+  const rec = asRecord(value);
+  return !!rec && !!readString(rec.runId) && typeof rec.changed === 'boolean'
+    && validScores(rec.scoreDelta, rec.costDelta)
+    && (rec.baseline == null || isDecisionSnapshot(rec.baseline))
+    && (rec.proposed == null || isDecisionSnapshot(rec.proposed));
+}
+
+export function parseSelectionReplay(value: unknown): SelectionReplayRPCResult | null {
+  const rec = asRecord(value);
+  const items = selectionRows(rec?.items, isReplayItem);
+  if (!rec || rec.readOnly !== true || !items) return null;
+  const { baselineVersion, proposedVersion, total, changedCount, coverageRate, baselineCoverageRate,
+    theoreticalCost, baselineTheoreticalCost, noLearningChangedCount } = rec;
+  if (typeof baselineVersion !== 'number' || typeof proposedVersion !== 'number'
+    || typeof total !== 'number' || typeof changedCount !== 'number'
+    || typeof coverageRate !== 'number' || typeof baselineCoverageRate !== 'number'
+    || typeof theoreticalCost !== 'number' || typeof baselineTheoreticalCost !== 'number'
+    || typeof noLearningChangedCount !== 'number') return null;
+  return {
+    baselineVersion, proposedVersion, total, changedCount, coverageRate, baselineCoverageRate,
+    theoreticalCost, baselineTheoreticalCost, noLearningChangedCount, readOnly: true,
+    asOfMs: readNumber(rec.asOfMs),
+    items: items.map(item => ({ ...item, taskId: item.taskId || item.sliceId })),
+  };
+}
+
+export function parseTaskReselect(value: unknown): TaskReselectResult | null {
+  const rec = asRecord(value);
+  const counts = asRecord(rec?.counts);
+  const parentRunId = readString(rec?.parentRunId);
+  if (!rec || !counts || !parentRunId || typeof rec.action !== 'string'
+    || typeof rec.retried !== 'boolean' || typeof rec.stopped !== 'boolean'
+    || typeof rec.countsTowardSample !== 'boolean') return null;
+  const { totalAttempts, reworkSameTier, channelSwitches, escalations } = counts;
+  if (typeof totalAttempts !== 'number' || typeof reworkSameTier !== 'number'
+    || typeof channelSwitches !== 'number' || typeof escalations !== 'number') return null;
+  const record = parseTaskRecord(rec.record);
+  if (rec.record != null && !record) return null;
+  if (rec.decision != null && !isDecisionSnapshot(rec.decision)) return null;
+  return {
+    parentRunId,
+    taskUid: readString(rec.taskUid),
+    action: rec.action,
+    reason: readString(rec.reason),
+    retried: rec.retried,
+    reused: readBoolean(rec.reused),
+    stopped: rec.stopped,
+    stopReason: readString(rec.stopReason),
+    attempt: readNumber(rec.attempt),
+    countsTowardSample: rec.countsTowardSample,
+    escalationLevel: readNumber(rec.escalationLevel),
+    excludedKeys: readStringList(rec.excludedKeys),
+    excludedPools: readStringList(rec.excludedPools),
+    counts: { totalAttempts, reworkSameTier, channelSwitches, escalations },
+    record: record ?? undefined,
+    decision: rec.decision ?? undefined,
+  };
+}
+
+export function parseSelectionEvent(event: ApiEvent): SelectionEvent | null {
+  const data = asRecord(event.data);
+  if (!data) return null;
+  const { seq } = event;
+  const runId = readString(data.runId);
+  const taskUid = readString(data.taskUid);
+  const workspacePath = readString(data.workspacePath);
+  switch (event.topic) {
+    case TOPIC_SELECTION_POLICY_CHANGED: {
+      const version = readNumber(data.version);
+      if (version === undefined) return null;
+      return { topic: TOPIC_SELECTION_POLICY_CHANGED, seq, data: {
+        version, policyHash: readString(data.policyHash), updatedAt: readNumber(data.updatedAt),
+        updatedBy: readString(data.updatedBy), changeNote: readString(data.changeNote),
+      } };
+    }
+    case TOPIC_SELECTION_ARCHIVE_CHANGED:
+      return { topic: TOPIC_SELECTION_ARCHIVE_CHANGED, seq, data: {
+        runId, taskUid, workspacePath, kind: readString(data.kind), recordedAt: readNumber(data.recordedAt),
+      } };
+    case TOPIC_SELECTION_DECISION_CHANGED:
+      if (!runId) return null;
+      return { topic: TOPIC_SELECTION_DECISION_CHANGED, seq, data: {
+        runId, taskUid, workspacePath, selectionMode: readChoice(data.selectionMode, 'auto', 'manual', 'legacy'),
+        policyVersion: readNumber(data.policyVersion), action: readString(data.action), reason: readString(data.reason),
+        manualOverride: readBoolean(data.manualOverride), decidedAt: readNumber(data.decidedAt),
+      } };
+    case TOPIC_TASK_REVIEW_CHANGED:
+      if (!runId) return null;
+      return { topic: TOPIC_TASK_REVIEW_CHANGED, seq, data: {
+        runId, taskUid, workspacePath, reviewId: readString(data.reviewId), revision: readNumber(data.revision),
+        reviewStatus: readChoice(data.reviewStatus, 'unreviewed', 'reviewed', 'corrected', 'voided'),
+        grade: readChoice(data.grade, 'A', 'B', 'C', 'D', 'E', 'N'),
+        reviewerKind: readString(data.reviewerKind), updatedAt: readNumber(data.updatedAt),
+      } };
+    default:
+      return null;
+  }
 }
 
 export function parseTaskUpdatedEvent(value: unknown): TaskUpdatedEvent | null {

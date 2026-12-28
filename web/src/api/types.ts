@@ -1,6 +1,5 @@
 /**
- * 与 internal/api/api.go 逐字段对齐的 TypeScript 契约类型定义，
- * 覆盖 M0/M1/M2/M3 全部 RPC 方法参数与结果、状态常量、事件负载、错误码及本地桥接协议。
+ * 桌面桥接、RPC 与事件契约以 internal/api 下的 JSON 字段为准。
  */
 
 /** 协议版本，对应 api.ProtocolVersion。 */
@@ -101,6 +100,10 @@ export const TOPIC_DISPATCH_UPDATED = 'dispatch.updated' as const;
 export const TOPIC_DISPATCH_FINISHED = 'dispatch.finished' as const;
 export const TOPIC_TASK_UPDATED = 'task.updated' as const;
 export const TOPIC_TASK_FINISHED = 'task.finished' as const;
+export const TOPIC_SELECTION_POLICY_CHANGED = 'selection.policy.changed' as const;
+export const TOPIC_SELECTION_DECISION_CHANGED = 'selection.decision.changed' as const;
+export const TOPIC_SELECTION_ARCHIVE_CHANGED = 'selection.archive.changed' as const;
+export const TOPIC_TASK_REVIEW_CHANGED = 'task.review.changed' as const;
 export const TOPIC_SLICES_CHANGED = 'slices.changed' as const;
 export const TOPIC_LOGWATCH_LINE = 'logwatch.line' as const;
 export const TOPIC_LOGWATCH_STATUS = 'logwatch.status' as const;
@@ -142,6 +145,10 @@ export type ApiEventTopic =
   | typeof TOPIC_DISPATCH_FINISHED
   | typeof TOPIC_TASK_UPDATED
   | typeof TOPIC_TASK_FINISHED
+  | typeof TOPIC_SELECTION_POLICY_CHANGED
+  | typeof TOPIC_SELECTION_DECISION_CHANGED
+  | typeof TOPIC_SELECTION_ARCHIVE_CHANGED
+  | typeof TOPIC_TASK_REVIEW_CHANGED
   | typeof TOPIC_SLICES_CHANGED
   | typeof TOPIC_LOGWATCH_LINE
   | typeof TOPIC_LOGWATCH_STATUS
@@ -173,6 +180,10 @@ export const ALL_EVENT_TOPICS: readonly ApiEventTopic[] = [
   TOPIC_DISPATCH_FINISHED,
   TOPIC_TASK_UPDATED,
   TOPIC_TASK_FINISHED,
+  TOPIC_SELECTION_POLICY_CHANGED,
+  TOPIC_SELECTION_DECISION_CHANGED,
+  TOPIC_SELECTION_ARCHIVE_CHANGED,
+  TOPIC_TASK_REVIEW_CHANGED,
   TOPIC_SLICES_CHANGED,
   TOPIC_LOGWATCH_LINE,
   TOPIC_LOGWATCH_STATUS,
@@ -319,7 +330,6 @@ export type LogKind =
   | typeof LOG_KIND_ERROR
   | typeof LOG_KIND_RAW;
 
-/** RPC 方法名常量，对应 internal/api/api.go 全部 M0 + M1 + M2 + M3 方法。 */
 export const RPC_METHODS = {
   SessionModels: 'session.models',
   SessionSetModel: 'session.set_model',
@@ -392,6 +402,17 @@ export const RPC_METHODS = {
   DispatchGet: 'dispatch.get',
 
   TaskSubmit: 'task.submit',
+  SelectionPolicyList: 'selection.policy.list',
+  SelectionPolicyGet: 'selection.policy.get',
+  SelectionPolicySave: 'selection.policy.save',
+  SelectionArchiveList: 'selection.archive.list',
+  SelectionArchiveGet: 'selection.archive.get',
+  SelectionDecisionGet: 'selection.decision.get',
+  SelectionRanks: 'selection.ranks',
+  SelectionReplay: 'selection.replay',
+  TaskReviewSubmit: 'task.review.submit',
+  TaskReselect: 'task.reselect',
+  TaskSubmitManual: 'task.submit_manual',
   TaskGet: 'task.get',
   TaskList: 'task.list',
   TaskCancel: 'task.cancel',
@@ -504,6 +525,7 @@ export interface BootstrapInfo {
 export interface RpcErrorBody {
   code: number;
   message: string;
+  data?: JsonValue;
 }
 
 /** 本地桥接 /api/rpc 请求与响应包装。 */
@@ -945,7 +967,22 @@ export interface DispatchSubmitParams {
   timeoutSec: number;
 }
 
-export interface DispatchRecord {
+/** 旧运行可能只有 sliceId。执行完成不代表交付通过或已评价。 */
+interface TaskSelectionFields {
+  taskUid?: string;
+  taskKind?: 'list' | 'standalone';
+  taskId?: string;
+  parentRunId?: string;
+  attempt?: number;
+  selectionMode?: SelectionMode;
+  decision?: SelectionDecisionSnapshot;
+  deliveryStatus?: DeliveryStatus;
+  reviewStatus?: ReviewStatus;
+  reviewGrade?: ReviewGrade;
+  latestReview?: TaskReviewRecord;
+}
+
+export interface DispatchRecord extends TaskSelectionFields {
   runId: string;
   taskKey: string;
   workspacePath: string;
@@ -1005,6 +1042,12 @@ export interface DispatchFinishedEvent {
 
 /** task.submit 的强类型入参，对应 internal/api/api.go 的 TaskSubmitParams。 */
 export interface TaskSubmitParams {
+  taskUid?: string;
+  taskKind?: 'list' | 'standalone';
+  taskId?: string;
+  parentRunId?: string;
+  facts?: TaskFacts;
+  delegation?: DelegationSnapshot;
   workspacePath: string;
   requestId?: string;
   prompt: string;
@@ -1026,7 +1069,13 @@ export interface TaskSubmitParams {
 }
 
 /** 通用任务受理记录；终态以运行记录为准，日志里的错误行不参与判定。 */
-export interface TaskRecord {
+export interface TaskRecord extends TaskSelectionFields {
+  modelFamily?: string;
+  modelVersion?: string;
+  facts?: TaskFacts;
+  delegation?: DelegationSnapshot;
+  requestFingerprint?: string;
+  health?: JsonValue;
   runId: string;
   taskKey: string;
   workspacePath: string;
@@ -1054,10 +1103,687 @@ export interface TaskRecord {
   reused?: boolean;
 }
 
+export type SelectionMode = 'auto' | 'manual' | 'legacy';
+export type MetricScoreSource = ExecutorScoreSource | 'estimated' | 'unknown' | 'missing';
+export type DeliveryStatus = '' | 'done' | 'partial' | 'blocked' | 'failed';
+export type ReviewStatus = 'unreviewed' | 'reviewed' | 'corrected' | 'voided';
+/** N 表示不计入模型能力样本，不能据此推断通过或失败。 */
+export type ReviewGrade = 'A' | 'B' | 'C' | 'D' | 'E' | 'N';
+export type RankBoard = 'capability' | 'track_record' | 'value';
+export type RetryAction = 'none' | 'rework_same_tier' | 'switch_channel' | 'escalate_tier'
+  | 'return_spec' | 'manual_takeover' | 'abort';
+export type ReviewResponsibility = 'unknown' | 'model' | 'spec' | 'rate_limit'
+  | 'upstream' | 'cancelled' | 'timeout' | 'tooling';
+
+export interface MetricValue {
+  /** 未填与实测 0 分不同，展示时同时检查 known。 */
+  value?: number;
+  known: boolean;
+  source?: MetricScoreSource;
+  sourceNote?: string;
+  updatedAt?: number;
+}
+
+export interface RelativeCost {
+  /** 正小数相对成本，缺失时不能用旧整数价格代替。 */
+  amount?: number;
+  known: boolean;
+  unit?: string;
+  /** 仅用于追溯旧价格映射。 */
+  legacyPrice?: number;
+  source?: string;
+  sourceNote?: string;
+}
+
+export interface DelegationSnapshot {
+  prompt?: string;
+  promptFile?: string;
+  promptHash?: string;
+  promptBytes?: number;
+  listFile?: string;
+  listTitle?: string;
+  detailFile?: string;
+  detailArchived?: boolean;
+  techStack?: string[];
+  filesScope?: string[];
+  readFiles?: string[];
+  dependencies?: string[];
+  acceptance?: string[];
+  capturedAt?: number;
+}
+
+export interface TaskFacts {
+  category?: string;
+  taskType?: string;
+  techStack?: string[];
+  complexity?: number;
+  difficulty?: string;
+  granularity?: number;
+  importance?: string;
+  scopeFileCount?: number;
+  crossModule?: boolean;
+  hasReferenceImpl?: boolean;
+  referenceFiles?: string[];
+  dependencies?: string[];
+  requiredCapabilities?: string[];
+  acceptanceCriteria?: string[];
+  verificationMode?: string;
+  verificationStrict?: boolean;
+  riskLevel?: string;
+  specClarity?: number;
+  delegationNote?: string;
+  tags?: string[];
+  extra?: JsonValue;
+}
+
+export interface ModelCandidateKey {
+  executor?: string;
+  provider?: string;
+  accountId?: string;
+  modelFamily?: string;
+  modelId?: string;
+  tierName?: string;
+  reasoning?: string;
+  /** 模型版本，与策略版本独立。 */
+  version?: string;
+  coord?: string;
+}
+
+export interface EffectiveSampleSummary {
+  rawCount: number;
+  attributedCount: number;
+  /** 按反馈权重和衰减计算，允许小数。 */
+  effectiveSamples: number;
+  distinctTasks: number;
+  passCount: number;
+  failCount: number;
+  partialCount: number;
+  netPassRatio: number;
+  bucketLabel?: string;
+  maxCorrection: number;
+  sufficient: boolean;
+  asOfMs?: number;
+}
+
+export interface ScoreCorrectionDetail {
+  baseScore: number;
+  delta: number;
+  adjustedScore: number;
+  clamped: boolean;
+  samples: EffectiveSampleSummary;
+  decayApplied: boolean;
+  scopeKey?: string;
+  evidenceRunIds?: string[];
+  revisionRefs?: string[];
+  reason?: string;
+  policyVersion?: number;
+}
+
+export interface CandidateDecision {
+  candidate: ModelCandidateKey;
+  eligible: boolean;
+  excludedReasons?: string[];
+  exclusionDetails?: string[];
+  readiness?: string;
+  cost: RelativeCost;
+  baseScore?: number;
+  scoreKnown: boolean;
+  estimatedUsed: boolean;
+  missingMetrics?: string[];
+  metricSources?: Record<string, MetricScoreSource>;
+  correction?: ScoreCorrectionDetail;
+  finalScore?: number;
+  threshold?: number;
+  budget?: number;
+  valueRatio?: number;
+  rank?: number;
+  dominatedBy?: string;
+  reason?: string;
+}
+
+export interface SelectionDecisionSnapshot {
+  decisionId?: string;
+  runId?: string;
+  taskUid?: string;
+  selectionMode?: SelectionMode;
+  /** 由服务端根据实际连接身份写入，仅供审计。 */
+  authorized?: boolean;
+  authSource?: string;
+  authNote?: string;
+  manualOverride?: boolean;
+  policyVersion?: number;
+  policyHash?: string;
+  decidedAt?: number;
+  /** 历史取样截止点，Unix 毫秒。 */
+  asOfMs?: number;
+  selected?: ModelCandidateKey;
+  selectedBaseScore?: number;
+  selectedDelta?: number;
+  selectedFinalScore?: number;
+  selectedCost?: RelativeCost;
+  threshold?: number;
+  budget?: number;
+  escalated?: boolean;
+  escalationCap?: number;
+  fallbackUsed?: boolean;
+  /** 选型成功执行但无可用候选时的原因。 */
+  noCandidateReason?: string;
+  reason?: string;
+  taskFactsSnapshot?: TaskFacts;
+  candidates?: CandidateDecision[];
+  legacyCoord?: string;
+  replayed?: boolean;
+}
+
+export interface VerifyCommandEvidence {
+  cmd: string;
+  exitCode?: number;
+  summary?: string;
+}
+
+export interface ReviewCriterionResult {
+  criterion: string;
+  /** 缺省表示未验证，false 表示验证失败。 */
+  passed?: boolean;
+  evidence?: string;
+  note?: string;
+}
+
+export interface ReviewEvidence {
+  buildPassed?: boolean;
+  testsPassed?: boolean;
+  verifyCommands?: VerifyCommandEvidence[];
+  filesChanged?: string[];
+  exitCode?: number;
+  elapsedSec?: number;
+  logExcerpt?: string;
+  artifactRefs?: string[];
+}
+
+export interface TaskReviewRecord {
+  reviewId?: string;
+  revision?: number;
+  previousReviewId?: string;
+  idempotencyKey?: string;
+  runId: string;
+  taskUid?: string;
+  actualCandidate?: ModelCandidateKey;
+  executionStatus?: string;
+  deliveryStatus?: DeliveryStatus;
+  reviewStatus?: ReviewStatus;
+  grade?: ReviewGrade;
+  countsTowardSample?: boolean;
+  responsibility?: ReviewResponsibility;
+  remediation?: string;
+  reviewerKind?: string;
+  reviewerId?: string;
+  isUserCorrection?: boolean;
+  voided?: boolean;
+  voidReason?: string;
+  criteria?: ReviewCriterionResult[];
+  evidence?: ReviewEvidence;
+  summary?: string;
+  notes?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  supersededAt?: number;
+}
+
+export interface SelectionObjectiveWeights {
+  quality: number;
+  cost: number;
+  trackRecord: number;
+  latency: number;
+}
+
+export interface CategorySelectionRule {
+  category: string;
+  metricWeights?: Record<string, number>;
+  requiredCapabilities?: string[];
+  baseThreshold: number;
+  maxThreshold: number;
+  baseBudget: number;
+  maxBudget: number;
+  difficultyThresholdScale: number;
+  importanceBudgetScale: number;
+  referenceDiscount: number;
+  dependencyBoost: number;
+  allowSubjectiveEscalation: boolean;
+  maxSubjectiveBoost: number;
+}
+
+export interface SampleCapBucket {
+  minSamples: number;
+  /** 省略表示该档无上限。 */
+  maxSamples?: number;
+  maxDelta: number;
+  label: string;
+}
+
+export interface FeedbackCorrectionPolicy {
+  enabled: boolean;
+  minSamples: number;
+  buckets?: SampleCapBucket[];
+  halfLifeDays: number;
+  versionDecayFactor: number;
+  gradeWeights?: Record<string, number>;
+  countedResponsibilities?: string[];
+  dedupeByTaskTier: boolean;
+  includePartialAsPassWeight: number;
+}
+
+export interface RetryEscalationPolicy {
+  maxReworkSameTier: number;
+  maxChannelSwitches: number;
+  maxEscalations: number;
+  maxTotalAttempts: number;
+  maxBudgetOverrunRatio: number;
+  maxThresholdStep: number;
+  allowAutoDowngrade: boolean;
+}
+
+export interface LegacyPriceMapping {
+  formula?: string;
+  scale: number;
+  baselineTotal: number;
+  preserveOriginal: boolean;
+  note?: string;
+}
+
+export interface SelectionPolicyConfig {
+  version: number;
+  name?: string;
+  description?: string;
+  baselineTotal: number;
+  enabled: boolean;
+  weights: SelectionObjectiveWeights;
+  categories?: Record<string, CategorySelectionRule>;
+  defaultCategory: CategorySelectionRule;
+  feedback: FeedbackCorrectionPolicy;
+  retry: RetryEscalationPolicy;
+  legacyPriceMap: LegacyPriceMapping;
+  scoreSourceWeights?: Record<string, number>;
+  allowEstimatedScores: boolean;
+  updatedAt?: number;
+  updatedBy?: string;
+  changeNote?: string;
+  policyHash?: string;
+}
+
+export interface SelectionReplayParams {
+  workspacePath?: string;
+  policyVersion?: number;
+  /** 内联基线策略，优先于 policyVersion。 */
+  policy?: SelectionPolicyConfig;
+  comparePolicyVersion?: number;
+  /** 内联新策略，优先于 comparePolicyVersion。 */
+  comparePolicy?: SelectionPolicyConfig;
+  taskUids?: string[];
+  runIds?: string[];
+  category?: string;
+  asOfMs?: number;
+  disableFeedback?: boolean;
+  includeCandidates?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export interface SelectionReplayItem {
+  runId: string;
+  taskUid?: string;
+  listId?: string;
+  taskId?: string;
+  sliceId?: string;
+  category?: string;
+  actualCandidate?: ModelCandidateKey;
+  actualDelivery?: string;
+  actualGrade?: string;
+  baseline?: SelectionDecisionSnapshot;
+  proposed?: SelectionDecisionSnapshot;
+  changed: boolean;
+  costDelta?: number;
+  scoreDelta?: number;
+  /** no_learning_diff 表示关闭学习后与原策略选择不同。 */
+  notes?: string;
+}
+
+export interface SelectionReplayResult {
+  baselineVersion: number;
+  proposedVersion: number;
+  asOfMs?: number;
+  /** 本次取样的运行数，可能大于可复算的明细数。 */
+  total: number;
+  changedCount: number;
+  items: SelectionReplayItem[];
+  readOnly: boolean;
+}
+
+export interface ModelRankRow {
+  rank: number;
+  candidate: ModelCandidateKey;
+  readiness?: string;
+  cost: RelativeCost;
+  capabilityScore?: number;
+  trackRecordScore?: number;
+  valueScore?: number;
+  /** 服务端取平均运行耗时，单位为秒。 */
+  efficiencyScore?: number;
+  reliabilityRate?: number;
+  coverageRate?: number;
+  reworkRate?: number;
+  /** 平均补救耗时，单位为秒。 */
+  reworkCost?: number;
+  sampleCount: number;
+  effectiveSamples: number;
+  sampleSufficient: boolean;
+  estimatedUsed: boolean;
+  missingMetrics?: string[];
+  correction?: ScoreCorrectionDetail;
+  predictedOnly?: boolean;
+}
+
+export interface ModelRankBoard {
+  board: RankBoard;
+  category?: string;
+  policyVersion: number;
+  asOfMs?: number;
+  rows: ModelRankRow[];
+}
+
+export interface SelectionPolicyVersionItem {
+  version: number;
+  updatedAt?: number;
+  policyHash?: string;
+  policy: SelectionPolicyConfig;
+}
+
+export interface SelectionPolicyListResult {
+  versions: SelectionPolicyVersionItem[];
+}
+
+export interface SelectionPolicyGetParams {
+  /** 省略或 0 读取最新已提交版本。 */
+  version?: number;
+}
+
+export interface SelectionPolicySaveParams {
+  policy: SelectionPolicyConfig;
+  idempotencyKey?: string;
+  updatedBy?: string;
+  changeNote?: string;
+}
+
+export interface SelectionArchiveListParams {
+  /** 省略时检索全部项目。 */
+  workspacePath?: string;
+  category?: string;
+  stack?: string;
+  version?: string;
+  /** standalone 仅查独立任务。 */
+  listId?: string;
+  /** 创建时间区间起点，Unix 毫秒。 */
+  createdAfter?: number;
+  /** 创建时间区间终点，Unix 毫秒。 */
+  createdBefore?: number;
+  offset?: number;
+  limit?: number;
+}
+
+export interface SelectionArchiveItem {
+  taskUid: string;
+  workspacePath?: string;
+  listId?: string;
+  taskId?: string;
+  taskNo?: string;
+  title?: string;
+  kind?: string;
+  category?: string;
+  stack?: string;
+  version?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface SelectionArchiveListResult {
+  items: SelectionArchiveItem[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface SelectionArchiveGetParams {
+  taskUid: string;
+}
+
+export interface SelectionArchiveInvocation {
+  runId?: string;
+  requestId?: string;
+  sourcePath?: string;
+  prompt?: string;
+  executor?: string;
+  tier?: string;
+  coord?: string;
+  recordedAt?: number;
+}
+
+export interface SelectionArchiveDecision {
+  runId?: string;
+  revision: number;
+  policyVersion?: string;
+  manualOverride?: boolean;
+  reason?: string;
+  decidedAt?: number;
+  recordedAt?: number;
+  snapshot?: SelectionDecisionSnapshot;
+  costJson?: JsonValue;
+}
+
+export interface SelectionArchiveRun {
+  runId: string;
+  taskUid?: string;
+  requestId?: string;
+  executor?: string;
+  tier?: string;
+  coord?: string;
+  modelSource?: string;
+  modelId?: string;
+  reasoning?: string;
+  status?: string;
+  resultStatus?: string;
+  exitCode: number;
+  filesChanged: number;
+  errorMessage?: string;
+  startedAt?: number;
+  finishedAt?: number;
+  elapsedSec?: number;
+  invocations?: SelectionArchiveInvocation[];
+  decisions?: SelectionArchiveDecision[];
+  review?: TaskReviewRecord;
+}
+
+export interface SelectionArchiveDetail {
+  task: SelectionArchiveItem;
+  runs: SelectionArchiveRun[];
+  total: number;
+}
+
+export interface SelectionDecisionGetParams {
+  workspacePath: string;
+  runId: string;
+}
+
+export interface SelectionDecisionDetail {
+  runId: string;
+  taskUid?: string;
+  taskKind?: 'list' | 'standalone';
+  taskId?: string;
+  workspacePath?: string;
+  status?: string;
+  resultStatus?: string;
+  selectionMode?: SelectionMode;
+  /** false 表示旧运行没有固化的选型快照。 */
+  frozen: boolean;
+  decision?: SelectionDecisionSnapshot;
+  delegation?: DelegationSnapshot;
+  review?: TaskReviewRecord;
+  reviewHistory?: TaskReviewRecord[];
+}
+
+export interface SelectionRanksParams {
+  board?: RankBoard;
+  workspacePath?: string;
+  category?: string;
+  stack?: string;
+  version?: string;
+  policyVersion?: number;
+  asOfMs?: number;
+  offset?: number;
+  limit?: number;
+}
+
+export interface SelectionRanksResult {
+  board: ModelRankBoard;
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface SelectionReplayRPCResult extends SelectionReplayResult {
+  coverageRate: number;
+  baselineCoverageRate: number;
+  /** 仅累计选中且成本已知的候选，不代表实际支出。 */
+  theoreticalCost: number;
+  baselineTheoreticalCost: number;
+  noLearningChangedCount: number;
+}
+
+export interface TaskReselectCounts {
+  totalAttempts: number;
+  reworkSameTier: number;
+  channelSwitches: number;
+  escalations: number;
+}
+
+export interface TaskReselectParams {
+  workspacePath: string;
+  parentRunId: string;
+  action?: RetryAction;
+  reason?: string;
+  responsibility?: ReviewResponsibility;
+  summary?: string;
+  unfinished?: string[];
+  modifiedFiles?: string[];
+  extraPrompt?: string;
+  requestId?: string;
+  timeoutSec?: number;
+  /** 仅手动指定时传入，需同时提交 manualReason 并由服务端校验窗口归属。 */
+  manualCandidate?: ModelCandidateKey;
+  manualReason?: string;
+}
+
+export interface TaskReselectResult {
+  parentRunId: string;
+  taskUid?: string;
+  action: string;
+  reason?: string;
+  retried: boolean;
+  reused?: boolean;
+  stopped: boolean;
+  stopReason?: string;
+  attempt?: number;
+  countsTowardSample: boolean;
+  escalationLevel?: number;
+  excludedKeys?: string[];
+  excludedPools?: string[];
+  counts: TaskReselectCounts;
+  record?: TaskRecord;
+  decision?: SelectionDecisionSnapshot;
+}
+
+export interface TaskSubmitManualParams extends TaskSubmitParams {
+  requestId: string;
+  candidate: ModelCandidateKey & { executor: string; tierName: string };
+  reason: string;
+}
+
+export interface SelectionReviewSubmitParams {
+  workspacePath?: string;
+  runId: string;
+  idempotencyKey?: string;
+  deliveryStatus?: DeliveryStatus;
+  responsibility?: ReviewResponsibility;
+  remediation?: string;
+  remediationRounds?: number;
+  remediationFilesChanged?: number;
+  remediationElapsedSec?: number;
+  /** 服务端缺省按主 Agent 处理，桌面用户纠正须显式传 user。 */
+  reviewerKind?: 'main_agent' | 'user';
+  reviewerId?: string;
+  reviewerVersion?: string;
+  criteria?: ReviewCriterionResult[];
+  evidence?: ReviewEvidence;
+  summary?: string;
+  notes?: string;
+  actualCandidate?: ModelCandidateKey;
+  /** 被纠正的评价标识，修订和撤回均保留历史。 */
+  correctsReviewId?: string;
+  void?: boolean;
+  voidReason?: string;
+}
+
+export interface SelectionPolicyChangedEvent {
+  version: number;
+  policyHash?: string;
+  updatedAt?: number;
+  updatedBy?: string;
+  changeNote?: string;
+}
+
+export interface SelectionDecisionChangedEvent {
+  runId: string;
+  taskUid?: string;
+  workspacePath?: string;
+  selectionMode?: SelectionMode;
+  policyVersion?: number;
+  action?: string;
+  reason?: string;
+  manualOverride?: boolean;
+  decidedAt?: number;
+}
+
+export interface SelectionArchiveChangedEvent {
+  taskUid?: string;
+  runId?: string;
+  workspacePath?: string;
+  kind?: string;
+  recordedAt?: number;
+}
+
+export interface TaskReviewChangedEvent {
+  runId: string;
+  taskUid?: string;
+  workspacePath?: string;
+  reviewId?: string;
+  revision?: number;
+  reviewStatus?: ReviewStatus;
+  grade?: ReviewGrade;
+  reviewerKind?: string;
+  updatedAt?: number;
+}
+
+export type SelectionEvent =
+  | (ApiEvent<SelectionPolicyChangedEvent> & { topic: typeof TOPIC_SELECTION_POLICY_CHANGED })
+  | (ApiEvent<SelectionDecisionChangedEvent> & { topic: typeof TOPIC_SELECTION_DECISION_CHANGED })
+  | (ApiEvent<SelectionArchiveChangedEvent> & { topic: typeof TOPIC_SELECTION_ARCHIVE_CHANGED })
+  | (ApiEvent<TaskReviewChangedEvent> & { topic: typeof TOPIC_TASK_REVIEW_CHANGED });
+
 export interface TaskGetParams {
   runId: string;
-  workspacePath: string;
+  workspacePath?: string;
   includeResult?: boolean;
+  includeDecision?: boolean;
+  includeReview?: boolean;
+  includeDelegation?: boolean;
 }
 
 export interface TaskCancelParams {
@@ -2245,6 +2971,17 @@ export interface RpcMethodMap {
   'logwatch.tail': { params: LogwatchTailParams; result: LogwatchTailResult };
 
   'task.submit': { params: TaskSubmitParams; result: TaskRecord };
+  'selection.policy.list': { params: Empty; result: SelectionPolicyListResult };
+  'selection.policy.get': { params: SelectionPolicyGetParams; result: SelectionPolicyVersionItem };
+  'selection.policy.save': { params: SelectionPolicySaveParams; result: SelectionPolicyVersionItem };
+  'selection.archive.list': { params: SelectionArchiveListParams; result: SelectionArchiveListResult };
+  'selection.archive.get': { params: SelectionArchiveGetParams; result: SelectionArchiveDetail };
+  'selection.decision.get': { params: SelectionDecisionGetParams; result: SelectionDecisionDetail };
+  'selection.ranks': { params: SelectionRanksParams; result: SelectionRanksResult };
+  'selection.replay': { params: SelectionReplayParams; result: SelectionReplayRPCResult };
+  'task.review.submit': { params: SelectionReviewSubmitParams; result: TaskReviewRecord };
+  'task.reselect': { params: TaskReselectParams; result: TaskReselectResult };
+  'task.submit_manual': { params: TaskSubmitManualParams; result: TaskRecord };
   'task.get': { params: TaskGetParams; result: TaskRecord };
   'task.cancel': { params: TaskCancelParams; result: TaskRecord };
   'task.logs.open': { params: TaskLogsOpenParams; result: LogStreamMeta };
@@ -2973,7 +3710,20 @@ export interface ExecutorsTierSetReadinessParams {
   readiness: string;
 }
 
-export interface ExecutorsTierSaveParams {
+interface ExecutorTierSelectionFields {
+  provider?: string;
+  accountId?: string;
+  modelFamily?: string;
+  modelId?: string;
+  version?: string;
+  reasoning?: string;
+  relativeCost?: RelativeCost;
+  metricSources?: Record<string, MetricScoreSource>;
+  metricScores?: Record<string, MetricValue>;
+  capabilities?: string[];
+}
+
+export interface ExecutorsTierSaveParams extends ExecutorTierSelectionFields {
   templateName: string;
   tierName: string;
   coord: string;
@@ -3055,7 +3805,9 @@ export interface ExecutorTemplateItem {
 }
 
 /** 一个档位的执行坐标、评分与就绪状态；三项编码跑分为 null 表示缺分，与实测 0 分不同。 */
-export interface ExecutorTierItem {
+export interface ExecutorTierItem extends ExecutorTierSelectionFields {
+  sampleSummary?: EffectiveSampleSummary;
+  policyVersion?: number;
   tierName: string;
   coord: string;
   price: number;
