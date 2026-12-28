@@ -1,11 +1,3 @@
-/**
- * 下发器管理设置页：
- * - 「模型与档位」页签：按执行器简洁列出模型档位，支持一键启用/禁用、行内编辑参数与新增/删除档位。
- * - 「选型策略」页签：维护评分权重、类别门槛与预算、样本限幅与返工升档上限，保存生成新版本。
- * - 「模型榜单」页签：服务端排序与筛选的基础能力、实战、性价比三榜。
- * - 「选型模拟」页签：只读复算对比旧版、新版与关闭历史学习的选型差异。
- * - 「管理会话」页签：通过自然语言批量接入下发器或维护档位评分，不能代用户改策略。
- */
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   executorsList,
@@ -13,6 +5,7 @@ import {
   executorsSessionGet,
   executorsSessionReset,
   executorsSessionSend,
+  executorsTierCostClear,
   executorsTierDelete,
   executorsTierSave,
   executorsTierSetReadiness,
@@ -23,8 +16,6 @@ import {
   errorText,
   parseSessionLogEvent,
   readArray,
-  readBoolean,
-  readNumber,
   readString,
 } from '../../api/parse';
 import {
@@ -37,9 +28,11 @@ import {
   TOPIC_EXECUTORS_SESSION_EVENT,
   TOPIC_EXECUTORS_SESSION_STREAM,
   type ExecutorHostGroup,
-  type ExecutorTemplateItem,
+  type ExecutorTierSelectionFields,
   type ExecutorTierItem,
+  type ExecutorTierOverride,
   type MetricScoreSource,
+  type MetricValue,
   type RelativeCost,
   type SessionLogEvent,
 } from '../../api/types';
@@ -68,6 +61,7 @@ import {
   rebuildFlowFromEvents,
   type ChatFlowState,
 } from '../session/model';
+import { COST_SOURCE_LABELS, METRIC_LABELS, SCORE_SOURCE_LABELS, costAmount, costTrace } from '../../api/selection';
 import { CLIAccountsPanel } from './CLIAccountsPanel';
 import { ModelRanks } from './ModelRanks';
 import { SelectionPolicy } from './SelectionPolicy';
@@ -107,10 +101,28 @@ const QUICK_PROMPTS = [
   '更新某个档位的评分',
 ] as const;
 
-interface TierDraft {
+interface ProfileDraft {
   templateName: string;
   tierName: string;
   isNew: boolean;
+  /** 相对成本（正小数）；留空表示未知，不以旧整数价格代替。 */
+  relativeCost: string;
+  costSourceNote: string;
+  /** 加载时的成本来源与旧价原值，二次保存未改数值时保留原来源。 */
+  originalCostSource: string;
+  originalCostAmount: string;
+  originalLegacyPrice?: number;
+  modelFamily: string;
+  modelId: string;
+  version: string;
+  reasoning: string;
+  capabilities: string;
+  hadCapabilities: boolean;
+  metricSources: Record<string, string>;
+  originalMetricScores: Record<string, MetricValue>;
+}
+
+interface TierDraft extends ProfileDraft {
   coord: string;
   price: string;
   tokenQuota: string;
@@ -121,18 +133,14 @@ interface TierDraft {
   scoreSource: string;
   scoreSourceNote: string;
   readiness: string;
-  /** 相对成本（正小数）；留空表示未知，不以旧整数价格代替。 */
-  relativeCost: string;
-  costSourceNote: string;
-  modelFamily: string;
-  modelId: string;
-  version: string;
-  reasoning: string;
+}
+
+type OverrideCostMode = 'inherit' | 'custom' | 'unknown';
+
+interface OverrideDraft extends ProfileDraft {
   provider: string;
   accountId: string;
-  capabilities: string;
-  /** 逐项评分来源；留空表示沿用档位来源。 */
-  metricSources: Record<string, string>;
+  costMode: OverrideCostMode;
 }
 
 function toInputStr(value: number | null): string {
@@ -161,184 +169,133 @@ function parseFloatOrZero(raw: string): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** 策略侧使用的标准指标键，与服务端 selection.Metric* 保持一致。 */
-const SELECTION_METRIC_KEYS = [
-  { key: 'swe_atlas_qna', label: 'SWE-Atlas QnA', field: 'sweAtlasQna' },
-  { key: 'terminal_bench', label: 'Terminal-Bench', field: 'terminalBench' },
-  { key: 'frontier_code', label: 'FrontierCode', field: 'frontierCode' },
-] as const;
-
-/** 逐项评分来源可选取值，与服务端 metricSources 枚举一致。 */
 const METRIC_SOURCE_OPTIONS = [
   { value: '', label: '沿用档位来源' },
+  ...Object.entries(SCORE_SOURCE_LABELS).map(([value, label]) => ({ value, label })),
+];
+
+const SCORE_SOURCE_OPTIONS = [
   { value: 'measured', label: '榜单实测' },
   { value: 'user_given', label: '用户给定' },
   { value: 'folded', label: '折算推导' },
-  { value: 'estimated', label: '估算' },
-  { value: 'unknown', label: '来源未知' },
-  { value: 'missing', label: '缺分' },
 ] as const;
 
-const COST_SOURCE_LABELS: Record<string, string> = {
-  user_given: '用户填写',
-  legacy_price: '旧整数价格折算',
-  unknown: '未知',
-};
-
-/** 相对成本标签：未知与零值分开呈现，未配置时明确标为未知而不显示 0。 */
-function renderCostPill(cost: RelativeCost | undefined) {
-  if (!cost) {
-    return (
-      <span className="ma-executors__stopped-pill" title="服务端未回填相对成本，按未知展示">
-        成本未知
-      </span>
-    );
-  }
+function formatCostEcho(cost?: RelativeCost): string {
+  if (!cost) return '来源未知';
   const source = cost.source ? (COST_SOURCE_LABELS[cost.source] ?? cost.source) : '来源未知';
-  const trace = [
-    `口径 ${source}`,
-    cost.legacyPrice != null ? `旧价格原值 ${cost.legacyPrice}` : '',
-    cost.unit ? `单位 ${cost.unit}` : '',
-    cost.sourceNote ?? '',
-  ].filter((part) => part !== '').join(' · ');
-  if (!cost.known || cost.amount == null || !Number.isFinite(cost.amount)) {
-    return <span className="ma-executors__stopped-pill" title={trace}>成本未知</span>;
+  const parts = [source];
+  if (cost.legacyPrice != null) {
+    parts.push(`旧价格原值 ${cost.legacyPrice}`);
   }
-  const amount = cost.amount >= 10
-    ? cost.amount.toFixed(2)
-    : cost.amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  return parts.join(' · ');
+}
+
+function overrideKeyLabel(override: Pick<ExecutorTierOverride, 'provider' | 'accountId'>): string {
+  const provider = (override.provider ?? '').trim();
+  const accountId = (override.accountId ?? '').trim();
+  if (provider && accountId) return `渠道 ${provider} / 账号 ${accountId}`;
+  if (provider) return `渠道 ${provider}（默认）`;
+  if (accountId) return `账号 ${accountId}`;
+  return '未指定渠道或账号';
+}
+
+function renderCostPill(cost: RelativeCost | undefined) {
+  const amount = costAmount(cost);
   return (
-    <span className="ma-executors__cost-pill" title={trace}>
-      {`成本 ${amount}`}
+    <span
+      className={amount === null ? 'ma-executors__stopped-pill' : 'ma-executors__cost-pill'}
+      title={cost ? costTrace(cost) : '未配置成本'}
+    >
+      {amount === null ? '成本未知' : `成本 ${amount}${cost?.unit ? ' ' + cost.unit : ''}`}
     </span>
   );
 }
 
-function parseRelativeCost(raw: unknown): RelativeCost | undefined {
-  const rec = asRecord(raw);
-  if (!rec || typeof rec.known !== 'boolean') {
-    return undefined;
+function profileDraft(templateName: string, tierName: string, profile?: ExecutorTierSelectionFields): ProfileDraft {
+  const cost = profile?.relativeCost;
+  const metricSources: Record<string, string> = {};
+  for (const key of Object.keys(METRIC_LABELS)) {
+    metricSources[key] = profile?.metricScores?.[key]?.source ?? profile?.metricSources?.[key] ?? '';
   }
-  const amount = readNumber(rec.amount);
-  const legacyPrice = readNumber(rec.legacyPrice);
   return {
-    known: rec.known,
-    ...(amount !== undefined ? { amount } : {}),
-    ...(readString(rec.unit) !== undefined ? { unit: readString(rec.unit) } : {}),
-    ...(legacyPrice !== undefined ? { legacyPrice } : {}),
-    ...(readString(rec.source) !== undefined ? { source: readString(rec.source) } : {}),
-    ...(readString(rec.sourceNote) !== undefined ? { sourceNote: readString(rec.sourceNote) } : {}),
-  };
-}
-
-const METRIC_SOURCE_VALUES = new Set<string>(METRIC_SOURCE_OPTIONS.map((option) => option.value).filter((value) => value !== ''));
-
-function parseMetricSources(raw: unknown): Record<string, MetricScoreSource> | undefined {
-  const rec = asRecord(raw);
-  if (!rec) {
-    return undefined;
-  }
-  const out: Record<string, MetricScoreSource> = {};
-  for (const [name, value] of Object.entries(rec)) {
-    const source = readString(value);
-    // 服务端未回填或给出未知取值时保持缺省，不推断为某一来源。
-    if (source !== undefined && METRIC_SOURCE_VALUES.has(source)) {
-      out[name] = source as MetricScoreSource;
-    }
-  }
-  return out;
-}
-
-function parseTierItem(raw: unknown): ExecutorTierItem | null {
-  const rec = asRecord(raw);
-  const tierName = readString(rec?.tierName);
-  if (tierName === undefined) {
-    return null;
-  }
-  const readScore = (key: string): number | null => readNumber(rec?.[key]) ?? null;
-  const provider = readString(rec?.provider);
-  const accountId = readString(rec?.accountId);
-  const modelFamily = readString(rec?.modelFamily);
-  const modelId = readString(rec?.modelId);
-  const version = readString(rec?.version);
-  const reasoning = readString(rec?.reasoning);
-  const capabilities = readArray(rec?.capabilities)
-    ?.map((item) => readString(item))
-    .filter((item): item is string => item !== undefined);
-  const relativeCost = parseRelativeCost(rec?.relativeCost);
-  const metricSources = parseMetricSources(rec?.metricSources);
-  return {
+    templateName,
     tierName,
-    coord: readString(rec?.coord) ?? '',
-    price: readNumber(rec?.price) ?? 0,
-    tokenQuota: readNumber(rec?.tokenQuota) ?? 0,
-    intelligenceIndex: readNumber(rec?.intelligenceIndex) ?? 0,
-    sweAtlasQna: readScore('sweAtlasQna'),
-    terminalBench: readScore('terminalBench'),
-    frontierCode: readScore('frontierCode'),
-    scoreSource: readString(rec?.scoreSource) ?? '',
-    scoreSourceNote: readString(rec?.scoreSourceNote) ?? '',
-    readiness: readString(rec?.readiness) ?? '',
-    updatedAt: readNumber(rec?.updatedAt) ?? 0,
-    ...(provider !== undefined ? { provider } : {}),
-    ...(accountId !== undefined ? { accountId } : {}),
-    ...(modelFamily !== undefined ? { modelFamily } : {}),
-    ...(modelId !== undefined ? { modelId } : {}),
-    ...(version !== undefined ? { version } : {}),
-    ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(capabilities !== undefined ? { capabilities } : {}),
-    ...(relativeCost !== undefined ? { relativeCost } : {}),
-    ...(metricSources !== undefined ? { metricSources } : {}),
+    isNew: !profile,
+    relativeCost: costAmount(cost) ?? '',
+    costSourceNote: cost?.sourceNote ?? '',
+    originalCostSource: cost?.source ?? '',
+    originalCostAmount: costAmount(cost) ?? '',
+    originalLegacyPrice: cost?.legacyPrice,
+    modelFamily: profile?.modelFamily ?? '',
+    modelId: profile?.modelId ?? '',
+    version: profile?.version ?? '',
+    reasoning: profile?.reasoning ?? '',
+    capabilities: profile?.capabilities?.join(', ') ?? '',
+    hadCapabilities: !!profile?.capabilities?.length,
+    metricSources,
+    originalMetricScores: profile?.metricScores ?? {},
   };
 }
 
-function parseTemplateItem(raw: unknown): ExecutorTemplateItem | null {
-  const rec = asRecord(raw);
-  const name = readString(rec?.name);
-  if (name === undefined) {
-    return null;
+function profileParams(draft: ProfileDraft, mode: OverrideCostMode): ExecutorTierSelectionFields {
+  const sourceNote = draft.costSourceNote.trim() || undefined;
+  let relativeCost: RelativeCost | undefined;
+  if (mode === 'custom') {
+    const amount = Number(draft.relativeCost);
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error('相对成本必须是有限的正数');
+    const legacy = draft.originalCostSource === 'legacy_price' && Number(draft.originalCostAmount) === amount;
+    relativeCost = {
+      known: true, amount, sourceNote,
+      source: legacy ? 'legacy_price' : 'user_given',
+      legacyPrice: legacy ? draft.originalLegacyPrice : undefined,
+    };
+  } else if (mode === 'unknown') {
+    relativeCost = { known: false, source: 'unknown', sourceNote };
   }
-  const tiers: ExecutorTierItem[] = [];
-  for (const rawTier of readArray(rec?.tiers) ?? []) {
-    const tier = parseTierItem(rawTier);
-    if (tier) {
-      tiers.push(tier);
-    }
+
+  const metricSources: Record<string, MetricScoreSource> = {};
+  const metricScores: Record<string, MetricValue> = {};
+  for (const [key, value] of Object.entries(draft.metricSources)) {
+    const source = value as MetricScoreSource | '';
+    if (source) metricSources[key] = source;
+    const existing = draft.originalMetricScores[key];
+    // 服务端优先采用 metricScores 中的来源，保留说明时需同时同步来源。
+    if (existing) metricScores[key] = { ...existing, source: source || undefined };
   }
+  const capabilities = draft.capabilities.split(/[,，]/).map(value => value.trim()).filter(Boolean);
   return {
-    name,
-    hostKind: readString(rec?.hostKind) ?? '',
-    templateMissing: readBoolean(rec?.templateMissing) ?? false,
-    command: readString(rec?.command) ?? '',
-    promptMode: readString(rec?.promptMode) ?? '',
-    logFormat: readString(rec?.logFormat) ?? '',
-    resultMode: readString(rec?.resultMode) ?? '',
-    requireSchema: readBoolean(rec?.requireSchema) ?? false,
-    wsl: readBoolean(rec?.wsl) ?? false,
-    idleTimeoutSec: readNumber(rec?.idleTimeoutSec) ?? 0,
-    updatedAt: readNumber(rec?.updatedAt) ?? 0,
-    tiers,
+    relativeCost,
+    metricSources,
+    metricScores,
+    capabilities: capabilities.length || draft.hadCapabilities ? capabilities : undefined,
+    modelFamily: draft.modelFamily.trim() || undefined,
+    modelId: draft.modelId.trim() || undefined,
+    version: draft.version.trim() || undefined,
+    reasoning: draft.reasoning.trim() || undefined,
   };
 }
 
-function parseHostGroups(raw: unknown): ExecutorHostGroup[] {
-  const rec = asRecord(raw);
-  const groups: ExecutorHostGroup[] = [];
-  for (const rawGroup of readArray(rec?.hosts) ?? []) {
-    const groupRec = asRecord(rawGroup);
-    if (!groupRec) {
-      continue;
-    }
-    const templates: ExecutorTemplateItem[] = [];
-    for (const rawTpl of readArray(groupRec.templates) ?? []) {
-      const tpl = parseTemplateItem(rawTpl);
-      if (tpl) {
-        templates.push(tpl);
-      }
-    }
-    groups.push({ hostKind: readString(groupRec.hostKind) ?? '', templates });
-  }
-  return groups;
+function MetricFields({ draft, onChange }: {
+  draft: ProfileDraft;
+  onChange: (sources: ProfileDraft['metricSources']) => void;
+}) {
+  return Object.entries(METRIC_LABELS).map(([key, label]) => {
+    const note = draft.originalMetricScores[key]?.sourceNote;
+    return (
+      <label key={key} className="ma-executors__field">
+        <span>{label} 来源</span>
+        <select
+          value={draft.metricSources[key] ?? ''}
+          onChange={event => onChange({ ...draft.metricSources, [key]: event.target.value })}
+        >
+          {METRIC_SOURCE_OPTIONS.map(option => (
+            <option key={option.value} value={option.value}>{option.label}</option>
+          ))}
+        </select>
+        {note && <span className="ma-executors__editor-note">{note}</span>}
+      </label>
+    );
+  });
 }
 
 function readinessOrder(tier: ExecutorTierItem) {
@@ -360,6 +317,9 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
   const [expanded, setExpanded] = useState<string[]>([]);
   const [draft, setDraft] = useState<TierDraft | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
+  const [overrideDraft, setOverrideDraft] = useState<OverrideDraft | null>(null);
+  const [savingOverride, setSavingOverride] = useState(false);
+  const [clearingOverrideKey, setClearingOverrideKey] = useState('');
   const [deletingKey, setDeletingKey] = useState('');
 
   const [flow, setFlow] = useState<ChatFlowState>(() => createEmptyFlowState());
@@ -389,24 +349,26 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
     };
   }, []);
 
+  const listRevision = useRef(0);
   const loadList = useCallback(async () => {
+    const revision = ++listRevision.current;
     setLoading(true);
     setListError('');
     try {
       const res = await executorsList();
-      if (!mountedRef.current) {
+      if (!mountedRef.current || revision !== listRevision.current) {
         return;
       }
-      setHosts(parseHostGroups(res));
+      setHosts(res.hosts);
     } catch (err) {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || revision !== listRevision.current) {
         return;
       }
       const message = errorText(err);
       setListError(message);
       onNotify?.('读取下发器列表失败', message);
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && revision === listRevision.current) {
         setLoading(false);
       }
     }
@@ -543,15 +505,9 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
 
   const openEdit = useCallback((templateName: string, row: ExecutorTierItem) => {
     setListError('');
-    const metricSources: Record<string, string> = {};
-    for (const { key } of SELECTION_METRIC_KEYS) {
-      metricSources[key] = row.metricSources?.[key] ?? '';
-    }
-    const cost = row.relativeCost;
+    setOverrideDraft(null);
     setDraft({
-      templateName,
-      tierName: row.tierName,
-      isNew: false,
+      ...profileDraft(templateName, row.tierName, row),
       coord: row.coord,
       price: String(row.price),
       tokenQuota: String(row.tokenQuota),
@@ -562,30 +518,14 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
       scoreSource: row.scoreSource || 'user_given',
       scoreSourceNote: row.scoreSourceNote ?? '',
       readiness: row.readiness || EXECUTOR_READINESS_READY,
-      // 未知成本保持留空，不能用旧整数价格或零值代替。
-      relativeCost: cost?.known && cost.amount != null && Number.isFinite(cost.amount) ? String(cost.amount) : '',
-      costSourceNote: cost?.sourceNote ?? '',
-      modelFamily: row.modelFamily ?? '',
-      modelId: row.modelId ?? '',
-      version: row.version ?? '',
-      reasoning: row.reasoning ?? '',
-      provider: row.provider ?? '',
-      accountId: row.accountId ?? '',
-      capabilities: (row.capabilities ?? []).join(', '),
-      metricSources,
     });
   }, []);
 
   const openNewTier = useCallback((templateName: string) => {
     setListError('');
-    const metricSources: Record<string, string> = {};
-    for (const { key } of SELECTION_METRIC_KEYS) {
-      metricSources[key] = '';
-    }
+    setOverrideDraft(null);
     setDraft({
-      templateName,
-      tierName: '',
-      isNew: true,
+      ...profileDraft(templateName, ''),
       coord: `${templateName} `,
       price: '1',
       tokenQuota: '60',
@@ -596,16 +536,27 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
       scoreSource: 'user_given',
       scoreSourceNote: '',
       readiness: EXECUTOR_READINESS_READY,
-      relativeCost: '',
-      costSourceNote: '',
-      modelFamily: '',
-      modelId: '',
-      version: '',
-      reasoning: '',
+    });
+  }, []);
+
+  const openNewOverride = useCallback((templateName: string, tierName: string) => {
+    setListError('');
+    setOverrideDraft({
+      ...profileDraft(templateName, tierName),
       provider: '',
       accountId: '',
-      capabilities: '',
-      metricSources,
+      costMode: 'inherit',
+    });
+  }, []);
+
+  const openEditOverride = useCallback((templateName: string, tierName: string, ov: ExecutorTierOverride) => {
+    setListError('');
+    const cost = ov.relativeCost;
+    setOverrideDraft({
+      ...profileDraft(templateName, tierName, ov),
+      provider: ov.provider ?? '',
+      accountId: ov.accountId ?? '',
+      costMode: !cost || cost.source === 'inherit' ? 'inherit' : cost.known ? 'custom' : 'unknown',
     });
   }, []);
 
@@ -618,39 +569,11 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
       setListError('模型/档位名称不能为空');
       return;
     }
-    // 相对成本必须是正小数；留空按显式未知提交，不折算为零或旧整数价格。
-    const costText = draft.relativeCost.trim();
-    let relativeCost: RelativeCost;
-    if (costText !== '') {
-      const amount = Number(costText);
-      if (!Number.isFinite(amount) || amount <= 0) {
-        setListError('相对成本必须是有限的正小数；未知请留空');
-        return;
-      }
-      relativeCost = {
-        amount,
-        known: true,
-        source: 'user_given',
-        ...(draft.costSourceNote.trim() !== '' ? { sourceNote: draft.costSourceNote.trim() } : {}),
-      };
-    } else {
-      relativeCost = {
-        known: false,
-        source: 'unknown',
-        ...(draft.costSourceNote.trim() !== '' ? { sourceNote: draft.costSourceNote.trim() } : {}),
-      };
+    if (draft.isNew && hosts.some(group => group.templates.some(template =>
+      template.name === draft.templateName && template.tiers.some(row => row.tierName === tierName)))) {
+      setListError('档位已存在，请在对应行编辑');
+      return;
     }
-    const metricSources: Record<string, MetricScoreSource> = {};
-    for (const { key } of SELECTION_METRIC_KEYS) {
-      const source = draft.metricSources[key];
-      if (source !== undefined && source !== '' && METRIC_SOURCE_VALUES.has(source)) {
-        metricSources[key] = source as MetricScoreSource;
-      }
-    }
-    const capabilities = draft.capabilities
-      .split(',')
-      .map((item) => item.trim())
-      .filter((item) => item !== '');
     setSavingDraft(true);
     setListError('');
     try {
@@ -667,20 +590,13 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
         scoreSource: draft.scoreSource || 'user_given',
         ...(draft.scoreSourceNote.trim() !== '' ? { scoreSourceNote: draft.scoreSourceNote.trim() } : {}),
         readiness: draft.readiness || EXECUTOR_READINESS_READY,
-        relativeCost,
-        ...(Object.keys(metricSources).length > 0 ? { metricSources } : {}),
-        ...(capabilities.length > 0 ? { capabilities } : {}),
-        ...(draft.modelFamily.trim() !== '' ? { modelFamily: draft.modelFamily.trim() } : {}),
-        ...(draft.modelId.trim() !== '' ? { modelId: draft.modelId.trim() } : {}),
-        ...(draft.version.trim() !== '' ? { version: draft.version.trim() } : {}),
-        ...(draft.reasoning.trim() !== '' ? { reasoning: draft.reasoning.trim() } : {}),
-        ...(draft.provider.trim() !== '' ? { provider: draft.provider.trim() } : {}),
-        ...(draft.accountId.trim() !== '' ? { accountId: draft.accountId.trim() } : {}),
+        ...profileParams(draft, draft.relativeCost.trim() ? 'custom' : 'unknown'),
       });
       if (!mountedRef.current) {
         return;
       }
       setDraft(null);
+      setOverrideDraft(null);
       await loadList();
     } catch (err) {
       if (!mountedRef.current) {
@@ -694,7 +610,101 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
         setSavingDraft(false);
       }
     }
-  }, [draft, loadList, onNotify, savingDraft]);
+  }, [draft, hosts, loadList, onNotify, savingDraft]);
+
+  const handleSaveOverride = useCallback(async (row: ExecutorTierItem) => {
+    if (!overrideDraft || savingOverride) {
+      return;
+    }
+    const provider = overrideDraft.provider.trim();
+    const accountId = overrideDraft.accountId.trim();
+    if (provider === '' && accountId === '') {
+      setListError('渠道与账号至少填写一项才能保存覆盖配置');
+      return;
+    }
+    if (overrideDraft.isNew && row.overrides?.some(ov =>
+      (ov.provider ?? '') === provider && (ov.accountId ?? '') === accountId)) {
+      setListError('该渠道与账号已有覆盖，请编辑已有配置');
+      return;
+    }
+    setSavingOverride(true);
+    setListError('');
+    try {
+      await executorsTierSave({
+        templateName: overrideDraft.templateName,
+        tierName: overrideDraft.tierName,
+        coord: row.coord,
+        price: row.price,
+        tokenQuota: row.tokenQuota,
+        intelligenceIndex: row.intelligenceIndex,
+        sweAtlasQna: row.sweAtlasQna,
+        terminalBench: row.terminalBench,
+        frontierCode: row.frontierCode,
+        scoreSource: row.scoreSource,
+        scoreSourceNote: row.scoreSourceNote,
+        readiness: row.readiness,
+        provider: provider || undefined,
+        accountId: accountId || undefined,
+        ...profileParams(overrideDraft, overrideDraft.costMode),
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      setOverrideDraft(null);
+      await loadList();
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      const message = errorText(err);
+      setListError(message);
+      onNotify?.('保存覆盖配置失败', message);
+    } finally {
+      if (mountedRef.current) {
+        setSavingOverride(false);
+      }
+    }
+  }, [loadList, onNotify, overrideDraft, savingOverride]);
+
+  const handleClearOverride = useCallback(
+    async (templateName: string, tierName: string, ov: ExecutorTierOverride) => {
+      const provider = ov.provider ?? '';
+      const accountId = ov.accountId ?? '';
+      const key = `${templateName}::${tierName}::${provider}::${accountId}`;
+      if (clearingOverrideKey !== '') return;
+      setClearingOverrideKey(key);
+      setListError('');
+      try {
+        await executorsTierCostClear({
+          templateName,
+          tierName,
+          ...(provider !== '' ? { provider } : {}),
+          ...(accountId !== '' ? { accountId } : {}),
+        });
+        if (!mountedRef.current) return;
+        if (
+          overrideDraft
+          && overrideDraft.templateName === templateName
+          && overrideDraft.tierName === tierName
+          && overrideDraft.provider.trim() === provider.trim()
+          && overrideDraft.accountId.trim() === accountId.trim()
+        ) {
+          setOverrideDraft(null);
+        }
+        await loadList();
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const message = errorText(err);
+        setListError(message);
+        onNotify?.('清除覆盖配置失败', message);
+      } finally {
+        if (mountedRef.current) {
+          setClearingOverrideKey('');
+        }
+      }
+    },
+    [clearingOverrideKey, loadList, onNotify, overrideDraft],
+  );
 
   const handleDeleteTier = useCallback(
     async (templateName: string, tierName: string) => {
@@ -816,225 +826,424 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
   const hasSessionMessages =
     flow.items.length > 0 || flow.approvals.length > 0 || flow.questions.length > 0 || flow.turnActive;
 
-  const renderDraftForm = (activeDraft: TierDraft, example?: string) => (
-    <div ref={revealEditor} className="ma-executors__editor">
-      <div className="ma-executors__editor-grid">
-        {activeDraft.isNew && (
-          <label className="ma-executors__field ma-executors__field--wide">
-            <span>模型名称</span>
-            <input
-              type="text"
-              autoFocus
-              placeholder="例如 GPT-6.3 Astra high"
-              value={activeDraft.tierName}
-              onChange={(e) => setDraft({ ...activeDraft, tierName: e.target.value })}
-            />
-          </label>
-        )}
-        <label className="ma-executors__field ma-executors__field--full">
-          <span>启动命令{example && <small>例如 {example}</small>}</span>
-          <input
-            type="text"
-            autoFocus={!activeDraft.isNew}
-            value={activeDraft.coord}
-            onChange={(e) => setDraft({ ...activeDraft, coord: e.target.value })}
-          />
-        </label>
-        <label className="ma-executors__field">
-          <span title="禁用和停用都不参与选型，停用会在列表中额外标记">状态</span>
-          <select
-            value={activeDraft.readiness}
-            onChange={(e) => setDraft({ ...activeDraft, readiness: e.target.value })}
-          >
-            <option value={EXECUTOR_READINESS_READY}>启用</option>
-            <option value={EXECUTOR_READINESS_DISABLED}>禁用（暂不可用）</option>
-            <option value={EXECUTOR_READINESS_STOPPED}>停用（列表标记）</option>
-          </select>
-        </label>
-        <label className="ma-executors__field">
-          <span title={PRICE_HINT}>单价</span>
-          <input
-            type="number"
-            value={activeDraft.price}
-            onChange={(e) => setDraft({ ...activeDraft, price: e.target.value })}
-          />
-        </label>
-        <label className="ma-executors__field">
-          <span title={QUOTA_HINT}>额度</span>
-          <input
-            type="number"
-            value={activeDraft.tokenQuota}
-            onChange={(e) => setDraft({ ...activeDraft, tokenQuota: e.target.value })}
-          />
-        </label>
-        {SCORE_COLUMNS.map(({ key, label, hint }) => (
-          <label key={key} className="ma-executors__field">
-            <span title={hint}>{label}</span>
-            <input
-              type="number"
-              step="0.1"
-              placeholder="—"
-              value={activeDraft[key]}
-              onChange={(e) => setDraft({ ...activeDraft, [key]: e.target.value })}
-            />
-          </label>
-        ))}
-      </div>
+  const editingBusy = savingDraft || savingOverride || clearingOverrideKey !== '' || deletingKey !== '';
+  const renderDraftForm = (activeDraft: TierDraft, row?: ExecutorTierItem, example?: string) => {
+    const scoreSourceOptions = SCORE_SOURCE_OPTIONS.some((opt) => opt.value === activeDraft.scoreSource)
+      ? SCORE_SOURCE_OPTIONS
+      : [...SCORE_SOURCE_OPTIONS, { value: activeDraft.scoreSource, label: activeDraft.scoreSource }];
+    const overrides = row?.overrides ?? [];
+    const activeOverride = overrideDraft
+      && overrideDraft.templateName === activeDraft.templateName
+      && overrideDraft.tierName === activeDraft.tierName
+      ? overrideDraft
+      : null;
 
-      <div className="ma-executors__editor-section">
-        <span className="ma-executors__editor-title">选型成本与模型标识</span>
+    return (
+      <div ref={revealEditor} className="ma-executors__editor" inert={editingBusy}>
         <div className="ma-executors__editor-grid">
-          <label className="ma-executors__field">
-            <span title={COST_HINT}>相对成本</span>
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              placeholder="未知"
-              value={activeDraft.relativeCost}
-              onChange={(e) => setDraft({ ...activeDraft, relativeCost: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field ma-executors__field--wide">
-            <span title="成本口径说明，如折算依据或补录原因">成本说明</span>
-            <input
-              type="text"
-              placeholder="未填写"
-              value={activeDraft.costSourceNote}
-              onChange={(e) => setDraft({ ...activeDraft, costSourceNote: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field">
-            <span title="模型家族，与模型版本独立">模型家族</span>
+          {activeDraft.isNew && (
+            <label className="ma-executors__field ma-executors__field--wide">
+              <span>模型名称</span>
+              <input
+                type="text"
+                autoFocus
+                placeholder="例如 GPT-6.3 Astra high"
+                value={activeDraft.tierName}
+                onChange={(e) => setDraft({ ...activeDraft, tierName: e.target.value })}
+              />
+            </label>
+          )}
+          <label className="ma-executors__field ma-executors__field--full">
+            <span>启动命令{example && <small>例如 {example}</small>}</span>
             <input
               type="text"
-              placeholder="未知"
-              value={activeDraft.modelFamily}
-              onChange={(e) => setDraft({ ...activeDraft, modelFamily: e.target.value })}
+              autoFocus={!activeDraft.isNew}
+              value={activeDraft.coord}
+              onChange={(e) => setDraft({ ...activeDraft, coord: e.target.value })}
             />
           </label>
           <label className="ma-executors__field">
-            <span title="模型标识">模型 ID</span>
-            <input
-              type="text"
-              placeholder="未知"
-              value={activeDraft.modelId}
-              onChange={(e) => setDraft({ ...activeDraft, modelId: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field">
-            <span title="模型版本，与策略版本独立">模型版本</span>
-            <input
-              type="text"
-              placeholder="未知"
-              value={activeDraft.version}
-              onChange={(e) => setDraft({ ...activeDraft, version: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field">
-            <span title="实际下发的推理档">推理档</span>
-            <input
-              type="text"
-              placeholder="未指定"
-              value={activeDraft.reasoning}
-              onChange={(e) => setDraft({ ...activeDraft, reasoning: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field">
-            <span title="渠道；留空表示档位默认值">渠道</span>
-            <input
-              type="text"
-              placeholder="档位默认"
-              value={activeDraft.provider}
-              onChange={(e) => setDraft({ ...activeDraft, provider: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field">
-            <span title="账号；不同账号可配置独立成本">账号</span>
-            <input
-              type="text"
-              placeholder="档位默认"
-              value={activeDraft.accountId}
-              onChange={(e) => setDraft({ ...activeDraft, accountId: e.target.value })}
-            />
-          </label>
-          <label className="ma-executors__field ma-executors__field--wide">
-            <span title="英文逗号分隔，留空表示不声明额外能力">能力</span>
-            <input
-              type="text"
-              placeholder="无"
-              value={activeDraft.capabilities}
-              onChange={(e) => setDraft({ ...activeDraft, capabilities: e.target.value })}
-            />
-          </label>
-        </div>
-      </div>
-
-      <div className="ma-executors__editor-section">
-        <span className="ma-executors__editor-title">评分来源</span>
-        <div className="ma-executors__editor-grid">
-          <label className="ma-executors__field">
-            <span title="档位整体评分来源">档位来源</span>
+            <span title="禁用和停用都不参与选型，停用会在列表中额外标记">状态</span>
             <select
-              value={activeDraft.scoreSource}
-              onChange={(e) => setDraft({ ...activeDraft, scoreSource: e.target.value })}
+              value={activeDraft.readiness}
+              onChange={(e) => setDraft({ ...activeDraft, readiness: e.target.value })}
             >
-              <option value="measured">榜单实测</option>
-              <option value="user_given">用户给定</option>
-              <option value="folded">折算推导</option>
+              <option value={EXECUTOR_READINESS_READY}>启用</option>
+              <option value={EXECUTOR_READINESS_DISABLED}>禁用（暂不可用）</option>
+              <option value={EXECUTOR_READINESS_STOPPED}>停用（列表标记）</option>
             </select>
           </label>
-          <label className="ma-executors__field ma-executors__field--wide">
-            <span title="榜单出处、折算公式或补录依据">来源说明</span>
+          <label className="ma-executors__field">
+            <span title={PRICE_HINT}>单价</span>
             <input
-              type="text"
-              placeholder="未填写"
-              value={activeDraft.scoreSourceNote}
-              onChange={(e) => setDraft({ ...activeDraft, scoreSourceNote: e.target.value })}
+              type="number"
+              value={activeDraft.price}
+              onChange={(e) => setDraft({ ...activeDraft, price: e.target.value })}
             />
           </label>
-          {SELECTION_METRIC_KEYS.map(({ key, label }) => (
+          <label className="ma-executors__field">
+            <span title={QUOTA_HINT}>额度</span>
+            <input
+              type="number"
+              value={activeDraft.tokenQuota}
+              onChange={(e) => setDraft({ ...activeDraft, tokenQuota: e.target.value })}
+            />
+          </label>
+          {SCORE_COLUMNS.map(({ key, label, hint }) => (
             <label key={key} className="ma-executors__field">
-              <span title={`${label} 的评分来源；留空沿用档位来源`}>{label} 来源</span>
+              <span title={hint}>{label}</span>
+              <input
+                type="number"
+                step="0.1"
+                placeholder="—"
+                value={activeDraft[key]}
+                onChange={(e) => setDraft({ ...activeDraft, [key]: e.target.value })}
+              />
+            </label>
+          ))}
+        </div>
+
+        <div className="ma-executors__editor-section">
+          <div className="ma-executors__editor-head">
+            <span className="ma-executors__editor-title">档位默认成本与模型标识</span>
+            <span className="ma-executors__editor-note">
+              {`成本来源：${formatCostEcho(row?.relativeCost)}`}
+            </span>
+          </div>
+          <div className="ma-executors__editor-grid">
+            <label className="ma-executors__field">
+              <span title={COST_HINT}>相对成本</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                placeholder="未知"
+                value={activeDraft.relativeCost}
+                onChange={(e) => setDraft({ ...activeDraft, relativeCost: e.target.value })}
+              />
+            </label>
+            <label className="ma-executors__field ma-executors__field--wide">
+              <span title="成本口径说明，如折算依据或补录原因">成本说明</span>
+              <input
+                type="text"
+                placeholder="未填写"
+                value={activeDraft.costSourceNote}
+                onChange={(e) => setDraft({ ...activeDraft, costSourceNote: e.target.value })}
+              />
+            </label>
+            <label className="ma-executors__field">
+              <span title="模型家族，与模型版本独立">模型家族</span>
+              <input
+                type="text"
+                placeholder="未知"
+                value={activeDraft.modelFamily}
+                onChange={(e) => setDraft({ ...activeDraft, modelFamily: e.target.value })}
+              />
+            </label>
+            <label className="ma-executors__field">
+              <span title="模型标识">模型 ID</span>
+              <input
+                type="text"
+                placeholder="未知"
+                value={activeDraft.modelId}
+                onChange={(e) => setDraft({ ...activeDraft, modelId: e.target.value })}
+              />
+            </label>
+            <label className="ma-executors__field">
+              <span title="模型版本，与策略版本独立">模型版本</span>
+              <input
+                type="text"
+                placeholder="未知"
+                value={activeDraft.version}
+                onChange={(e) => setDraft({ ...activeDraft, version: e.target.value })}
+              />
+            </label>
+            <label className="ma-executors__field">
+              <span title="实际下发的推理档">推理档</span>
+              <input
+                type="text"
+                placeholder="未指定"
+                value={activeDraft.reasoning}
+                onChange={(e) => setDraft({ ...activeDraft, reasoning: e.target.value })}
+              />
+            </label>
+            <label className="ma-executors__field ma-executors__field--wide">
+              <span title="英文逗号分隔，留空表示不声明额外能力">能力</span>
+              <input
+                type="text"
+                placeholder="无"
+                value={activeDraft.capabilities}
+                onChange={(e) => setDraft({ ...activeDraft, capabilities: e.target.value })}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="ma-executors__editor-section">
+          <span className="ma-executors__editor-title">评分来源</span>
+          <div className="ma-executors__editor-grid">
+            <label className="ma-executors__field">
+              <span title="档位整体评分来源">档位来源</span>
               <select
-                value={activeDraft.metricSources[key] ?? ''}
-                onChange={(e) => setDraft({
-                  ...activeDraft,
-                  metricSources: { ...activeDraft.metricSources, [key]: e.target.value },
-                })}
+                value={activeDraft.scoreSource}
+                onChange={(e) => setDraft({ ...activeDraft, scoreSource: e.target.value })}
               >
-                {METRIC_SOURCE_OPTIONS.map((option) => (
+                {scoreSourceOptions.map((option) => (
                   <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
               </select>
             </label>
-          ))}
+            <label className="ma-executors__field ma-executors__field--wide">
+              <span title="榜单出处、折算公式或补录依据">来源说明</span>
+              <input
+                type="text"
+                placeholder="未填写"
+                value={activeDraft.scoreSourceNote}
+                onChange={(e) => setDraft({ ...activeDraft, scoreSourceNote: e.target.value })}
+              />
+            </label>
+            <MetricFields
+              draft={activeDraft}
+              onChange={metricSources => setDraft({ ...activeDraft, metricSources })}
+            />
+          </div>
         </div>
-      </div>
 
-      <div className="ma-executors__editor-actions">
-        {!activeDraft.isNew && (
-          <Button
-            size="sm"
-            variant="danger"
-            icon={<Trash2 size={12} />}
-            loading={deletingKey === `${activeDraft.templateName}::${activeDraft.tierName}`}
-            onClick={() => void handleDeleteTier(activeDraft.templateName, activeDraft.tierName)}
-          >
-            删除
-          </Button>
-        )}
-        <div className="ma-executors__editor-right">
-          <Button size="sm" variant="secondary" disabled={savingDraft} onClick={() => setDraft(null)}>
-            取消
-          </Button>
-          <Button size="sm" variant="primary" loading={savingDraft} onClick={() => void handleSaveDraft()}>
-            保存
-          </Button>
+        <div className="ma-executors__editor-actions">
+          {!activeDraft.isNew && (
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<Trash2 size={12} />}
+              loading={deletingKey === `${activeDraft.templateName}::${activeDraft.tierName}`}
+              onClick={() => void handleDeleteTier(activeDraft.templateName, activeDraft.tierName)}
+            >
+              删除
+            </Button>
+          )}
+          <div className="ma-executors__editor-right">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={savingDraft}
+              onClick={() => {
+                setDraft(null);
+                setOverrideDraft(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button size="sm" variant="primary" loading={savingDraft} disabled={!!activeOverride} onClick={() => void handleSaveDraft()}>
+              保存档位默认
+            </Button>
+          </div>
         </div>
+
+        {!activeDraft.isNew && (
+          <div className="ma-executors__editor-section">
+            <div className="ma-executors__editor-head">
+              <span className="ma-executors__editor-title">
+                渠道与账号覆盖
+                <span className="ma-executors__editor-note">优先级：账号覆盖 &gt; 渠道默认 &gt; 档位默认</span>
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Plus size={12} />}
+                disabled={savingOverride}
+                onClick={() => openNewOverride(activeDraft.templateName, activeDraft.tierName)}
+              >
+                添加覆盖
+              </Button>
+            </div>
+
+            {overrides.length > 0 && (
+              <div className="ma-executors__override-list">
+                {overrides.map((ov) => {
+                  const key = `${activeDraft.templateName}::${activeDraft.tierName}::${ov.provider ?? ''}::${ov.accountId ?? ''}`;
+                  const isOvEditing = activeOverride !== null
+                    && !activeOverride.isNew
+                    && activeOverride.provider === (ov.provider ?? '')
+                    && activeOverride.accountId === (ov.accountId ?? '');
+                  const meta = [
+                    ov.modelId ? `模型 ${ov.modelId}` : '',
+                    ov.version ? `v${ov.version}` : '',
+                    ov.reasoning ? `推理 ${ov.reasoning}` : '',
+                    `来源 ${formatCostEcho(ov.relativeCost)}`,
+                  ].filter(Boolean).join(' · ');
+                  return (
+                    <div key={key} className={isOvEditing ? 'ma-executors__override-row is-editing' : 'ma-executors__override-row'}>
+                      <div className="ma-executors__override-info">
+                        <span className="ma-executors__override-key">{overrideKeyLabel(ov)}</span>
+                        {renderCostPill(ov.relativeCost)}
+                        <span className="ma-executors__override-meta">{meta}</span>
+                      </div>
+                      <div className="ma-executors__override-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={clearingOverrideKey === key}
+                          onClick={() => openEditOverride(activeDraft.templateName, activeDraft.tierName, ov)}
+                        >
+                          编辑
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          loading={clearingOverrideKey === key}
+                          disabled={clearingOverrideKey !== '' && clearingOverrideKey !== key}
+                          onClick={() => void handleClearOverride(activeDraft.templateName, activeDraft.tierName, ov)}
+                        >
+                          清除覆盖
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {overrides.length === 0 && !activeOverride && (
+              <p className="ma-executors__editor-note">当前没有渠道或账号覆盖，全部请求沿用档位默认值。</p>
+            )}
+
+            {activeOverride && row && (
+              <div className="ma-executors__override-form">
+                <div className="ma-executors__editor-head">
+                  <span className="ma-executors__editor-title">
+                    {activeOverride.isNew ? '新增覆盖' : `编辑覆盖：${overrideKeyLabel(activeOverride)}`}
+                  </span>
+                  {!activeOverride.isNew && (
+                    <span className="ma-executors__editor-note">
+                      {`原来源：${COST_SOURCE_LABELS[activeOverride.originalCostSource] ?? (activeOverride.originalCostSource || '继承上级')}`
+                        + (activeOverride.originalLegacyPrice != null ? ` · 旧价格原值 ${activeOverride.originalLegacyPrice}` : '')}
+                    </span>
+                  )}
+                </div>
+                <div className="ma-executors__editor-grid">
+                  <label className="ma-executors__field">
+                    <span>渠道</span>
+                    <input
+                      type="text"
+                      disabled={!activeOverride.isNew}
+                      placeholder="例如 openai"
+                      value={activeOverride.provider}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, provider: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field">
+                    <span>账号</span>
+                    <input
+                      type="text"
+                      disabled={!activeOverride.isNew}
+                      placeholder="留空为渠道默认"
+                      value={activeOverride.accountId}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, accountId: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field">
+                    <span title="沿用上级只继承成本，清除覆盖会移除该键的所有配置">成本方式</span>
+                    <select
+                      value={activeOverride.costMode}
+                      onChange={(e) => setOverrideDraft({
+                        ...activeOverride,
+                        costMode: e.target.value as OverrideCostMode,
+                      })}
+                    >
+                      <option value="inherit">沿用上级</option>
+                      <option value="custom">指定小数成本</option>
+                      <option value="unknown">显式未知</option>
+                    </select>
+                  </label>
+                  <label className="ma-executors__field">
+                    <span title={COST_HINT}>覆盖相对成本</span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      disabled={activeOverride.costMode !== 'custom'}
+                      placeholder={activeOverride.costMode === 'custom' ? '正小数' : activeOverride.costMode === 'unknown' ? '未知' : '沿用上级'}
+                      value={activeOverride.costMode === 'custom' ? activeOverride.relativeCost : ''}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, relativeCost: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field ma-executors__field--wide">
+                    <span>成本说明</span>
+                    <input
+                      type="text"
+                      disabled={activeOverride.costMode === 'inherit'}
+                      placeholder={activeOverride.costMode === 'inherit' ? '沿用上级' : '未填写'}
+                      value={activeOverride.costMode === 'inherit' ? '' : activeOverride.costSourceNote}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, costSourceNote: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field">
+                    <span>模型家族（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="沿用上级"
+                      value={activeOverride.modelFamily}
+                      onChange={e => setOverrideDraft({ ...activeOverride, modelFamily: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field">
+                    <span>模型 ID（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="沿用上级"
+                      value={activeOverride.modelId}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, modelId: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field">
+                    <span>模型版本（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="沿用上级"
+                      value={activeOverride.version}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, version: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field">
+                    <span>推理档（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="沿用上级"
+                      value={activeOverride.reasoning}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, reasoning: e.target.value })}
+                    />
+                  </label>
+                  <label className="ma-executors__field ma-executors__field--wide">
+                    <span>能力（可选，逗号分隔）</span>
+                    <input
+                      type="text"
+                      placeholder="沿用上级"
+                      value={activeOverride.capabilities}
+                      onChange={(e) => setOverrideDraft({ ...activeOverride, capabilities: e.target.value })}
+                    />
+                  </label>
+                  <MetricFields
+                    draft={activeOverride}
+                    onChange={metricSources => setOverrideDraft({ ...activeOverride, metricSources })}
+                  />
+                </div>
+                <div className="ma-executors__editor-actions">
+                  <div className="ma-executors__editor-right">
+                    <Button size="sm" variant="secondary" disabled={savingOverride} onClick={() => setOverrideDraft(null)}>
+                      取消
+                    </Button>
+                    <Button size="sm" variant="primary" loading={savingOverride} onClick={() => void handleSaveOverride(row)}>
+                      保存覆盖
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="ma-executors">
@@ -1101,7 +1310,7 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
 
       {activeTab !== 'session' && (
         <div className="ma-executors__scroll" key={activeTab}>
-          {listError !== '' && (
+          {activeTab === 'list' && listError !== '' && (
             <p className="ma-executors__error" role="alert">{listError}</p>
           )}
 
@@ -1137,7 +1346,7 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
                     <span className="ma-executors__card-count">{tpl.tiers.length ? `${tpl.enabledCount}/${tpl.tiers.length} 已启用` : '暂无模型'}</span>
                   </button>
                   {open && (
-                    <button type="button" className="ma-executors__add-tier" onClick={() => openNewTier(tpl.name)}>
+                    <button type="button" className="ma-executors__add-tier" disabled={editingBusy} onClick={() => openNewTier(tpl.name)}>
                       <Plus size={12} />
                       <span>添加模型</span>
                     </button>
@@ -1147,6 +1356,7 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
                   <>
                     {isAddingHere && draft && renderDraftForm(
                       draft,
+                      undefined,
                       tpl.tiers.find((tier) => tier.coord)?.coord || tpl.command,
                     )}
 
@@ -1189,6 +1399,11 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
                                     <span className="ma-executors__stopped-pill">禁用</span>
                                   )}
                                   {renderCostPill(row.relativeCost)}
+                                  {row.overrides && row.overrides.length > 0 && (
+                                    <span className="ma-executors__override-pill" title="已配置渠道或账号覆盖">
+                                      {`${row.overrides.length} 项覆盖`}
+                                    </span>
+                                  )}
                                   {row.version && (
                                     <span className="ma-executors__stopped-pill" title="模型版本，与策略版本独立">
                                       {row.version}
@@ -1204,7 +1419,7 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
                                     aria-checked={enabled}
                                     aria-label={`${enabled ? '禁用' : '启用'} ${row.tierName}`}
                                     title={enabled ? '点击禁用' : '点击启用'}
-                                    disabled={busy}
+                                    disabled={busy || editingBusy || isEditing}
                                     className={['ma-switch', enabled ? 'ma-switch--on' : ''].filter(Boolean).join(' ')}
                                     onClick={() => void handleToggleReadiness(tpl.name, row)}
                                   >
@@ -1215,13 +1430,14 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
                                     className={['ma-executors__icon-btn', isEditing ? 'ma-executors__icon-btn--active' : ''].filter(Boolean).join(' ')}
                                     aria-label={`编辑 ${row.tierName}`}
                                     title="编辑模型参数"
+                                    disabled={editingBusy || busy}
                                     onClick={() => (isEditing ? setDraft(null) : openEdit(tpl.name, row))}
                                   >
                                     <Design size={13} />
                                   </button>
                                 </div>
                               </div>
-                              {isEditing && draft && renderDraftForm(draft)}
+                              {isEditing && draft && renderDraftForm(draft, row)}
                             </Fragment>
                           );
                         })}

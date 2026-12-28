@@ -1,5 +1,6 @@
 import {
   ALL_EVENT_TOPICS,
+  ERR_INTERNAL,
   RPC_METHODS,
   type AccountActionResult,
   type AccountDeleteParams,
@@ -28,6 +29,7 @@ import {
   type CLIAccountsSwitchParams,
   type CLIAccountsDeleteParams,
   type ExecutorsListResult,
+  type ExecutorsTierCostClearParams,
   type ExecutorsTierDeleteParams,
   type ExecutorsTierSaveParams,
   type ExecutorsTierSetReadinessParams,
@@ -982,10 +984,20 @@ export function sessionAttachmentUrl(sessionId: string, attachmentId: string): s
 /* ==================== 下发器管理强类型调用辅助 ==================== */
 
 /** 读取全部已接入下发器的模型、评分与就绪状态；只读接口。 */
-export function executorsList(
+export async function executorsList(
   options?: RpcCallOptions,
 ): Promise<ExecutorsListResult> {
-  return rpc(RPC_METHODS.ExecutorsList, undefined, options);
+  const result = await rpc(RPC_METHODS.ExecutorsList, undefined, options);
+  if (!Array.isArray(result.hosts) || result.hosts.some(host =>
+    !Array.isArray(host.templates) || host.templates.some(template =>
+      !Array.isArray(template.tiers) || template.tiers.some(tier =>
+        !tier.tierName || (tier.overrides != null && !Array.isArray(tier.overrides)),
+      ),
+    ),
+  )) {
+    throw new RpcClientError(ERR_INTERNAL, '下发器列表格式不符合契约');
+  }
+  return result;
 }
 
 /** 切换单个下发器档位的就绪状态（ready / disabled / stopped）。 */
@@ -1002,6 +1014,14 @@ export function executorsTierSave(
   options?: RpcCallOptions,
 ): Promise<ExecutorTierItem> {
   return rpc(RPC_METHODS.ExecutorsTierSave, params, options);
+}
+
+/** 返回清除后该键生效的配置，可能来自渠道默认值，不能用于替换档位默认值。 */
+export function executorsTierCostClear(
+  params: ExecutorsTierCostClearParams,
+  options?: RpcCallOptions,
+): Promise<ExecutorTierItem> {
+  return rpc(RPC_METHODS.ExecutorsTierCostClear, params, options);
 }
 
 /** 删除单个下发器档位。 */

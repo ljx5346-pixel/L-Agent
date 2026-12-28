@@ -479,6 +479,7 @@ export const RPC_METHODS = {
   ExecutorsList: 'executors.list',
   ExecutorsTierSetReadiness: 'executors.tier.set_readiness',
   ExecutorsTierSave: 'executors.tier.save',
+  ExecutorsTierCostClear: 'executors.tier.cost_clear',
   ExecutorsTierDelete: 'executors.tier.delete',
   ExecutorsSessionGet: 'executors.session.get',
   ExecutorsSessionSend: 'executors.session.send',
@@ -1410,6 +1411,20 @@ export interface SelectionPolicyConfig {
   policyHash?: string;
 }
 
+/** 选型回放/模拟模式，对应 internal/api/selection_rpc.go。 */
+export const REPLAY_MODE_HISTORICAL = 'historical' as const;
+export const REPLAY_MODE_CURRENT_POLICY = 'current_policy' as const;
+export type ReplayMode = typeof REPLAY_MODE_HISTORICAL | typeof REPLAY_MODE_CURRENT_POLICY;
+
+/** 单条回放记录的可还原状态。 */
+export const REPLAY_RESTORE_EXACT = 'exact' as const;
+export const REPLAY_RESTORE_PARTIAL = 'partial' as const;
+export const REPLAY_RESTORE_UNRESTORABLE = 'unrestorable' as const;
+export type ReplayRestoreStatus =
+  | typeof REPLAY_RESTORE_EXACT
+  | typeof REPLAY_RESTORE_PARTIAL
+  | typeof REPLAY_RESTORE_UNRESTORABLE;
+
 export interface SelectionReplayParams {
   workspacePath?: string;
   policyVersion?: number;
@@ -1428,6 +1443,11 @@ export interface SelectionReplayParams {
   limit?: number;
 }
 
+export interface SelectionReplayRPCParams extends SelectionReplayParams {
+  /** 省略时服务端按 current_policy 处理；historical 模式不接受策略覆盖或对比参数。 */
+  mode?: ReplayMode;
+}
+
 export interface SelectionReplayItem {
   runId: string;
   taskUid?: string;
@@ -1443,8 +1463,31 @@ export interface SelectionReplayItem {
   changed: boolean;
   costDelta?: number;
   scoreDelta?: number;
-  /** no_learning_diff 表示关闭学习后与原策略选择不同。 */
+  /** no_learning_diff / unrestorable / manual_override / rework_same_tier。 */
   notes?: string;
+}
+
+export interface SelectionReplayRPCItem extends SelectionReplayItem {
+  restorable?: boolean;
+  restoreStatus?: ReplayRestoreStatus;
+  restoreReason?: string;
+  missingItems?: string[];
+  actualSelectionMode?: SelectionMode;
+  actualManualOverride?: boolean;
+  actualCost?: RelativeCost;
+  actualPolicyVersion?: number;
+  /** 受理时的决策时间和取样截止时间，均为 Unix 毫秒。 */
+  actualDecidedAt?: number;
+  actualAsOfMs?: number;
+  autoRecommended?: SelectionDecisionSnapshot;
+  noLearning?: SelectionDecisionSnapshot;
+  /** 理论成本减实际成本，仅双方都已知时返回。 */
+  actualVsProposedCostDelta?: number;
+  actualVsBaselineCostDelta?: number;
+  baselineNoCandidate?: boolean;
+  proposedNoCandidate?: boolean;
+  evidenceCovered?: boolean;
+  evidenceMissingItems?: string[];
 }
 
 export interface SelectionReplayResult {
@@ -1649,11 +1692,32 @@ export interface SelectionRanksResult {
 }
 
 export interface SelectionReplayRPCResult extends SelectionReplayResult {
+  items: SelectionReplayRPCItem[];
+  mode?: ReplayMode;
+  /** 服务端本次取样的统一截止时间，Unix 毫秒。 */
+  effectiveAsOfMs?: number;
+  policyVersions?: number[];
+  offset?: number;
+  limit?: number;
+  /** 还原、覆盖和成本统计仅针对当前页，total 则为筛选后的全部运行数。 */
+  restorableCount?: number;
+  partialCount?: number;
+  unrestorableCount?: number;
+  manualOverrideCount?: number;
+  baselineNoCandidateCount?: number;
+  proposedNoCandidateCount?: number;
+  evidenceCoverageRate?: number;
+  evidenceCoveredCount?: number;
+  missingEvidenceCount?: number;
   coverageRate: number;
   baselineCoverageRate: number;
   /** 仅累计选中且成本已知的候选，不代表实际支出。 */
   theoreticalCost: number;
   baselineTheoreticalCost: number;
+  actualCostTotal?: number;
+  actualCostKnownCount?: number;
+  theoreticalVsActualCostDelta?: number;
+  baselineVsActualCostDelta?: number;
   noLearningChangedCount: number;
 }
 
@@ -2978,7 +3042,7 @@ export interface RpcMethodMap {
   'selection.archive.get': { params: SelectionArchiveGetParams; result: SelectionArchiveDetail };
   'selection.decision.get': { params: SelectionDecisionGetParams; result: SelectionDecisionDetail };
   'selection.ranks': { params: SelectionRanksParams; result: SelectionRanksResult };
-  'selection.replay': { params: SelectionReplayParams; result: SelectionReplayRPCResult };
+  'selection.replay': { params: SelectionReplayRPCParams; result: SelectionReplayRPCResult };
   'task.review.submit': { params: SelectionReviewSubmitParams; result: TaskReviewRecord };
   'task.reselect': { params: TaskReselectParams; result: TaskReselectResult };
   'task.submit_manual': { params: TaskSubmitManualParams; result: TaskRecord };
@@ -3042,6 +3106,7 @@ export interface RpcMethodMap {
   'executors.list': { params: Empty; result: ExecutorsListResult };
   'executors.tier.set_readiness': { params: ExecutorsTierSetReadinessParams; result: ExecutorTierItem };
   'executors.tier.save': { params: ExecutorsTierSaveParams; result: ExecutorTierItem };
+  'executors.tier.cost_clear': { params: ExecutorsTierCostClearParams; result: ExecutorTierItem };
   'executors.tier.delete': { params: ExecutorsTierDeleteParams; result: Empty };
   'executors.session.get': { params: ExecutorsSessionGetParams; result: ExecutorsSessionGetResult };
   'executors.session.send': { params: ExecutorsSessionSendParams; result: ExecutorsSessionSendResult };
@@ -3710,16 +3775,18 @@ export interface ExecutorsTierSetReadinessParams {
   readiness: string;
 }
 
-interface ExecutorTierSelectionFields {
+export interface ExecutorTierSelectionFields {
   provider?: string;
   accountId?: string;
   modelFamily?: string;
   modelId?: string;
   version?: string;
   reasoning?: string;
+  /** 保存覆盖时省略表示继承，显式传 known=false 表示成本未知。 */
   relativeCost?: RelativeCost;
   metricSources?: Record<string, MetricScoreSource>;
   metricScores?: Record<string, MetricValue>;
+  /** 保存时空数组清空能力，省略则保留原配置。 */
   capabilities?: string[];
 }
 
@@ -3738,9 +3805,21 @@ export interface ExecutorsTierSaveParams extends ExecutorTierSelectionFields {
   readiness: string;
 }
 
+export interface ExecutorsTierCostClearParams {
+  templateName: string;
+  tierName: string;
+  provider?: string;
+  accountId?: string;
+}
+
 export interface ExecutorsTierDeleteParams {
   templateName: string;
   tierName: string;
+}
+
+/** 渠道或账号维度的档位覆盖配置，读取优先级高于档位默认值。 */
+export interface ExecutorTierOverride extends ExecutorTierSelectionFields {
+  policyVersion?: number;
 }
 
 
@@ -3808,6 +3887,7 @@ export interface ExecutorTemplateItem {
 export interface ExecutorTierItem extends ExecutorTierSelectionFields {
   sampleSummary?: EffectiveSampleSummary;
   policyVersion?: number;
+  overrides?: ExecutorTierOverride[];
   tierName: string;
   coord: string;
   price: number;
