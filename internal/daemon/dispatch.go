@@ -350,10 +350,11 @@ type dispatchService struct {
 	sessions *sessionService
 	logs     *logwatchService
 
-	mu      sync.Mutex
-	runs    map[string]*dispatchRun
-	stopped bool
-	stopCh  chan struct{}
+	mu               sync.Mutex
+	runs             map[string]*dispatchRun
+	takeoverInFlight map[string]struct{}
+	stopped          bool
+	stopCh           chan struct{}
 
 	// waitMu 保护按 runId 索引的等待监听表，终态写回后统一唤醒。
 	waitMu  sync.Mutex
@@ -364,20 +365,22 @@ type dispatchService struct {
 	persistMu   sync.Mutex
 	selectionDB *sql.DB
 
-	wg sync.WaitGroup
+	wg         sync.WaitGroup
+	takeoverWG sync.WaitGroup
 }
 
 // newDispatchService 创建下发服务；会话与日志服务由 daemon 装配后注入，避免循环依赖。
 func newDispatchService(d *deps, status *statusService, sessions *sessionService, logs *logwatchService) *dispatchService {
 	return &dispatchService{
-		d:        d,
-		logger:   d.logger.With("module", "dispatch"),
-		status:   status,
-		sessions: sessions,
-		logs:     logs,
-		runs:     make(map[string]*dispatchRun),
-		stopCh:   make(chan struct{}),
-		waiters:  make(map[string]map[*taskWaiter]struct{}),
+		d:                d,
+		logger:           d.logger.With("module", "dispatch"),
+		status:           status,
+		sessions:         sessions,
+		logs:             logs,
+		runs:             make(map[string]*dispatchRun),
+		takeoverInFlight: make(map[string]struct{}),
+		stopCh:           make(chan struct{}),
+		waiters:          make(map[string]map[*taskWaiter]struct{}),
 	}
 }
 
@@ -431,11 +434,12 @@ func (s *dispatchService) Stop(ctx context.Context) error {
 	return nil
 }
 
-// waitRuns 等待全部已登记的下发运行退出；ctx 结束时放弃等待。
+// waitRuns 等待全部已登记的下发运行与在途自动接管退出；ctx 结束时放弃等待。
 func (s *dispatchService) waitRuns(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
+		s.takeoverWG.Wait()
 		close(done)
 	}()
 	select {
@@ -835,6 +839,12 @@ func (s *dispatchService) reserveAndStart(ctx context.Context, plan dispatchPlan
 		Reasoning:          plan.reasoning,
 	}
 	if err := s.persistSelection(ctx, &rec, plan.selection); err != nil {
+		if errors.Is(err, errChildRunExists) && plan.selection != nil && plan.selection.frozen.ParentRunID != "" {
+			if childRec, _, exists, findErr := s.findExistingChildRun(ctx, plan.selection.frozen.ParentRunID); findErr == nil && exists {
+				out, decErr := s.dispatchWithDecision(ctx, childRec)
+				return out, false, decErr
+			}
+		}
 		if requestID != "" {
 			if prev, findErr := s.findByRequestKey(ctx, plan.project, requestID); findErr == nil {
 				return s.replayDispatch(ctx, prev, fingerprint)
@@ -851,7 +861,7 @@ func (s *dispatchService) reserveAndStart(ctx context.Context, plan dispatchPlan
 		return out, true, nil
 	}
 
-	startErr := s.startReservedRun(ctx, rec, plan)
+	startErr := s.startReservedRun(ctx, rec, plan, false)
 	if startErr != nil {
 		return api.DispatchRecord{}, true, startErr
 	}
@@ -923,7 +933,7 @@ type dispatchStartParams struct {
 }
 
 // startReservedRun 在运行记录已持久化后创建实际执行：先登记运行态，再按执行器类型启动。
-func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispatch, plan dispatchPlan) error {
+func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispatch, plan dispatchPlan, allowTakeover bool) error {
 	now := time.Now()
 	run := &dispatchRun{
 		runID:          rec.RunID,
@@ -942,13 +952,13 @@ func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispat
 			run.selected = plan.selection.frozen.Selected
 			tier, err := selfTierName(plan.tier, plan.coord)
 			if err != nil {
-				return s.failReserved(rec, err)
+				return s.failReserved(rec, err, allowTakeover)
 			}
 			plan.tier = tier
 		}
 		logFile, openErr := os.OpenFile(rec.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			return s.failReserved(rec, rpc.InternalError(fmt.Sprintf("创建下发日志失败：%v", openErr)))
+			return s.failReserved(rec, rpc.InternalError(fmt.Sprintf("创建下发日志失败：%v", openErr)), allowTakeover)
 		}
 		run.logFile = logFile
 	}
@@ -957,14 +967,14 @@ func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispat
 	// 取消原因由 attach 在运行句柄就绪后补发，不会丢失。
 	if err := s.registerRun(run); err != nil {
 		run.closeLog()
-		return s.failReserved(rec, err)
+		return s.failReserved(rec, err, allowTakeover)
 	}
 	fail := func(cause error) error {
 		defer s.releaseRun(rec.RunID)
 		s.logs.closeStream(run.currentStreamID())
 		run.closeLog()
 		close(run.done)
-		return s.failReserved(rec, cause)
+		return s.failReserved(rec, cause, allowTakeover)
 	}
 
 	_, startErr := s.startRun(ctx, run, dispatchStartParams{
@@ -1024,7 +1034,7 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 	}
 	plan.contract, err = taskExecutorContract(activated)
 	if err != nil {
-		return s.failReserved(activated, err)
+		return s.failReserved(activated, err, true)
 	}
 	plan.timeout = time.Duration(api.DefaultDispatchTimeoutSec) * time.Second
 	plan.timeoutSet = activated.TimeoutSec > 0
@@ -1033,12 +1043,12 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 	}
 	frozen, err := s.readSelection(ctx, activated.RunID)
 	if err != nil {
-		return s.failReserved(activated, err)
+		return s.failReserved(activated, err, true)
 	}
 	if key := frozen.Selected; key != nil {
 		if key.Executor != plan.executor || key.TierName != plan.tier || key.Coord != plan.coord ||
 			key.ModelID != plan.modelID || key.Reasoning != plan.reasoning {
-			return s.failReserved(activated, rpc.InternalError("排队记录与受理决策不一致"))
+			return s.failReserved(activated, rpc.InternalError("排队记录与受理决策不一致"), true)
 		}
 		plan.selection = &taskSelection{frozen: frozen}
 	} else if plan.executor == "" {
@@ -1048,19 +1058,19 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 	if plan.executor != dispatchExecutorSelf {
 		tpl, found, err := executor.LookupTemplate(ctx, s.d.executors, plan.executor)
 		if err != nil || !found {
-			return s.failReserved(activated, rpc.TierUnavailable("排队任务的执行器模板不可用："+plan.executor))
+			return s.failReserved(activated, rpc.TierUnavailable("排队任务的执行器模板不可用："+plan.executor), true)
 		}
 		if frozen.TemplateHash != "" && frozen.TemplateHash != externalTemplateHash(tpl) {
-			return s.failReserved(activated, rpc.TierUnavailable("排队任务的执行器模板已变更："+plan.executor))
+			return s.failReserved(activated, rpc.TierUnavailable("排队任务的执行器模板已变更："+plan.executor), true)
 		}
 		plan.template = tpl
 	}
 	plan.logFormat = logFormatOf(plan.template, plan.executor != dispatchExecutorSelf)
 	if err := s.syncArchiveStatus(ctx, activated.RunID); err != nil {
-		return s.failReserved(activated, err)
+		return s.failReserved(activated, err, true)
 	}
 	s.publishTaskUpdated(activated)
-	if err := s.startReservedRun(ctx, activated, plan); err != nil {
+	if err := s.startReservedRun(ctx, activated, plan, true); err != nil {
 		return err
 	}
 	s.notifyStatus()
@@ -1480,7 +1490,7 @@ func (s *dispatchService) list(ctx context.Context, p api.DispatchListParams) (a
 	return res, nil
 }
 
-// get 返回单条下发记录，并附上结果文件原文。
+// get 返回单条下发记录，并附上结果文件原文与最新有效评价。
 func (s *dispatchService) get(ctx context.Context, p api.DispatchGetParams) (api.DispatchRecord, error) {
 	runID := strings.TrimSpace(p.RunID)
 	if runID == "" {
@@ -1490,7 +1500,12 @@ func (s *dispatchService) get(ctx context.Context, p api.DispatchGetParams) (api
 	if err != nil {
 		return api.DispatchRecord{}, mapDispatchGetError(err, runID)
 	}
-	return s.dispatchWithDecision(ctx, rec)
+	out, err := s.dispatchWithDecision(ctx, rec)
+	if err != nil {
+		return api.DispatchRecord{}, err
+	}
+	s.attachDispatchReview(ctx, &out)
+	return out, nil
 }
 
 // appendEvent 把一条会话事件写入下发日志并直推给日志跟随流。
@@ -1609,6 +1624,14 @@ func (s *dispatchService) finishRun(run *dispatchRun, finish store.DispatchFinis
 		s.notifyStatus()
 		return
 	}
+	// 先同步任务档案终态，再登记待接管标记，保证原事务完成后才触发自动接管且等待方不会提前返回。
+	s.archiveFinished(rec.RunID)
+	shouldTakeover := s.prepareTerminalTakeover(context.Background(), rec, retryTriggerAutoTerminal)
+	if shouldTakeover {
+		if refreshed, getErr := s.d.dispatches.Get(context.Background(), rec.RunID); getErr == nil {
+			rec = refreshed
+		}
+	}
 	s.publishTaskUpdated(rec)
 	// 日志流不随下发收尾关闭：内存直推流不启后台协程，保留登记可让日志窗口在任务结束后
 	// 继续 logwatch.tail 读完整缓冲；由客户端显式 logwatch.close 或服务 Stop 统一释放。
@@ -1628,6 +1651,13 @@ func (s *dispatchService) finishRun(run *dispatchRun, finish store.DispatchFinis
 		StderrDetail: stderr,
 	})
 	s.publishTaskFinished(rec, finish)
+	if shouldTakeover {
+		s.launchAutoTakeover(taskRetryRequest{
+			WorkspacePath: rec.WorkspacePath,
+			ParentRunID:   rec.RunID,
+			trigger:       retryTriggerAutoTerminal,
+		})
+	}
 	s.triggerQueued(rec.WorkspacePath)
 	s.notifyStatus()
 }

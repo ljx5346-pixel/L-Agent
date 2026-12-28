@@ -31,13 +31,51 @@ const (
 	retryMetaCountsTowardSampleKey = "retryCountsTowardSample"
 	retryMetaExcludedKeysKey       = "retryExcludedKeys"
 	retryMetaExcludedPoolsKey      = "retryExcludedPools"
+	retryMetaTakeoverKey           = "takeover"
+	retryMetaChainKey              = "retryChain"
+	retryMetaModifiedFilesKey      = "retryModifiedFiles"
+	retryMetaReviewIDKey           = "retryReviewId"
+	retryMetaTriggerKey            = "retryTrigger"
+
+	// 父运行 metadata.takeover.status 的取值，用于跨等待与重启追踪接管进展。
+	takeoverStatusPending = "pending"
+	takeoverStatusRetried = "retried"
+	takeoverStatusStopped = "stopped"
+
+	// 接管触发来源标识（仅服务端内部流转，不接受外部请求体伪造）。
+	retryTriggerAutoTerminal = "terminal_failure"
+	retryTriggerAutoReview   = "review_rework"
+	retryTriggerRecovery     = "recovery"
+	retryTriggerManual       = "manual"
 
 	// retryFloatEpsilon 用于浮点成本与分数比较，与 selection 包一致。
 	retryFloatEpsilon = 1e-9
+
+	// retryMaxChainHops 限制运行链追踪跳数，避免异常数据造成死循环。
+	retryMaxChainHops = 32
+	// retryMaxMetaFiles 限制保存在 metadata 中的已改文件数，确保不超过元数据字节上限。
+	retryMaxMetaFiles = 40
+	// autoTakeoverTimeout 为单次自动接管或恢复执行设置保护时限。
+	autoTakeoverTimeout = 15 * time.Second
 )
 
+// taskTakeoverState 记录父运行接管/重选的当前状态与最终原因，落盘于父运行 dispatches.metadata.takeover。
+type taskTakeoverState struct {
+	Status          string          `json:"status"`
+	Trigger         string          `json:"trigger,omitempty"`
+	ReviewID        string          `json:"reviewId,omitempty"`
+	Action          string          `json:"action,omitempty"`
+	Reason          string          `json:"reason,omitempty"`
+	StopReason      string          `json:"stopReason,omitempty"`
+	ChildRunID      string          `json:"childRunId,omitempty"`
+	EscalationLevel int             `json:"escalationLevel,omitempty"`
+	Counts          taskRetryCounts `json:"counts,omitempty"`
+	RequestedAt     int64           `json:"requestedAt,omitempty"`
+	UpdatedAt       int64           `json:"updatedAt,omitempty"`
+}
+
 // taskRetryRequest 描述针对一条终态运行的返工、换渠道、升档或接力请求。
-// 本结构不接受任何绕过策略或手动强制坐标字段；manual 仅供独立桌面鉴权入口内部填充。
+// 本结构不接受任何绕过策略或手动强制坐标字段；manual/trigger/reviewID 仅供服务端内部填充。
 type taskRetryRequest struct {
 	WorkspacePath  string   `json:"workspacePath"`
 	ParentRunID    string   `json:"parentRunId"`
@@ -52,6 +90,24 @@ type taskRetryRequest struct {
 	Origin         string   `json:"origin,omitempty"`
 	TimeoutSec     int      `json:"timeoutSec,omitempty"`
 	manual         *desktopChoice
+	trigger        string
+	reviewID       string
+}
+
+func (r taskRetryRequest) isAutomatic() bool {
+	switch r.trigger {
+	case retryTriggerAutoTerminal, retryTriggerAutoReview, retryTriggerRecovery:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r taskRetryRequest) effectiveTrigger() string {
+	if r.trigger != "" {
+		return r.trigger
+	}
+	return retryTriggerManual
 }
 
 // taskRetryCounts 汇总同一任务在当前重试决策前的累计尝试与各类动作次数。
@@ -90,6 +146,10 @@ type taskRetryMeta struct {
 	CountsTowardSample bool     `json:"retryCountsTowardSample"`
 	ExcludedKeys       []string `json:"retryExcludedKeys"`
 	ExcludedPools      []string `json:"retryExcludedPools"`
+	Chain              []string `json:"retryChain"`
+	ModifiedFiles      []string `json:"retryModifiedFiles"`
+	ReviewID           string   `json:"retryReviewId"`
+	Trigger            string   `json:"retryTrigger"`
 }
 
 type taskRetryLineage struct {
@@ -101,6 +161,10 @@ type taskRetryLineage struct {
 	CapabilityFailedKeys []string
 	ActiveSiblingRunID   string
 	ExistingChildRunID   string
+	LatestRunID          string
+	RunChain             []string
+	ModifiedFiles        []string
+	LatestReview         *store.TaskReview
 }
 
 type retryClassification struct {
@@ -113,7 +177,8 @@ type retryClassification struct {
 }
 
 // retryTask 按实际原因对一条终态运行执行返工、换渠道重选或升档接力：
-// 同一终态重复通知至多触发一次接管；取消优先；达到上限或无合格候选时停止并返回明确原因。
+// 同一终态重复通知、并发手动重选与进程恢复共用父运行幂等检查，至多产生一个子运行；
+// 取消优先，尊重策略开关、最大尝试数与预算限制，无解时停止并持久化可查原因。
 func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (taskRetryResult, error) {
 	parentRunID := strings.TrimSpace(req.ParentRunID)
 	if parentRunID == "" {
@@ -135,6 +200,34 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 	if req.TimeoutSec < 0 || req.TimeoutSec > api.TaskMaxTimeoutSec {
 		return taskRetryResult{}, rpc.InvalidParams(fmt.Sprintf("timeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxTimeoutSec, req.TimeoutSec))
 	}
+	req.ParentRunID = parentRunID
+
+	res, parentUpdated, retriedWS, err := s.retryTaskLocked(ctx, normWS, req)
+	if err != nil {
+		return taskRetryResult{}, err
+	}
+
+	// 释放 persistMu 后再广播事件并唤醒等待方，避免事件订阅者重入死锁。
+	if parentUpdated {
+		if latestParent, getErr := s.d.dispatches.Get(context.WithoutCancel(ctx), parentRunID); getErr == nil {
+			s.publishTaskUpdated(latestParent)
+		}
+	}
+	if res.Retried && !res.Reused && res.Record != nil {
+		ws := retriedWS
+		if ws == "" {
+			ws = normWS
+		}
+		s.publishDecisionChanged(res.Record.RunID, res.TaskUID, ws, res.Action, res.Decision)
+	}
+	if parentUpdated || res.Retried || res.Stopped {
+		s.notifyWaiters(parentRunID)
+	}
+	return res, nil
+}
+
+func (s *dispatchService) retryTaskLocked(ctx context.Context, normWS string, req taskRetryRequest) (taskRetryResult, bool, string, error) {
+	parentRunID := req.ParentRunID
 
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
@@ -143,20 +236,20 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 	stopped := s.stopped
 	s.mu.Unlock()
 	if stopped {
-		return taskRetryResult{}, rpc.InternalError("服务正在关闭，不接受新的重试")
+		return taskRetryResult{}, false, "", rpc.InternalError("服务正在关闭，不接受新的重试")
 	}
 
 	parentRec, err := s.d.dispatches.Get(ctx, parentRunID)
 	if err != nil {
-		return taskRetryResult{}, mapDispatchGetError(err, parentRunID)
+		return taskRetryResult{}, false, "", mapDispatchGetError(err, parentRunID)
 	}
 	if err := checkWorkspaceScope(normWS, parentRec.WorkspacePath); err != nil {
-		return taskRetryResult{}, err
+		return taskRetryResult{}, false, "", err
 	}
 
 	parentFrozen, err := s.readSelection(ctx, parentRunID)
 	if err != nil {
-		return taskRetryResult{}, err
+		return taskRetryResult{}, false, "", err
 	}
 
 	res := taskRetryResult{
@@ -165,14 +258,46 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 		Attempt:     parentFrozen.Attempt,
 	}
 
-	// 1. 取消优先：已取消的运行一律不自动重跑或接管。
+	recordStopped := func(r taskRetryResult) (taskRetryResult, bool, string, error) {
+		changed, _ := s.updateDispatchTakeoverState(ctx, parentRunID, taskTakeoverState{
+			Status:          takeoverStatusStopped,
+			Trigger:         req.effectiveTrigger(),
+			ReviewID:        req.reviewID,
+			Action:          r.Action,
+			Reason:          r.Reason,
+			StopReason:      r.StopReason,
+			EscalationLevel: r.EscalationLevel,
+			Counts:          r.Counts,
+		})
+		return r, changed, parentRec.WorkspacePath, nil
+	}
+
+	recordRetried := func(r taskRetryResult) (taskRetryResult, bool, string, error) {
+		childID := ""
+		if r.Record != nil {
+			childID = r.Record.RunID
+		}
+		changed, _ := s.updateDispatchTakeoverState(ctx, parentRunID, taskTakeoverState{
+			Status:          takeoverStatusRetried,
+			Trigger:         req.effectiveTrigger(),
+			ReviewID:        req.reviewID,
+			Action:          r.Action,
+			Reason:          r.Reason,
+			ChildRunID:      childID,
+			EscalationLevel: r.EscalationLevel,
+			Counts:          r.Counts,
+		})
+		return r, changed, parentRec.WorkspacePath, nil
+	}
+
+	// 1. 取消优先：用户主动取消的运行一律不自动重跑或接管。
 	if parentRec.Status == store.DispatchStatusCancelled {
 		res.Action = api.RetryActionAbort
 		res.Reason = api.AttributionCancelled
 		res.Stopped = true
 		res.StopReason = "父运行已取消，取消优先，不自动重试或接管"
 		res.CountsTowardSample = false
-		return res, nil
+		return recordStopped(res)
 	}
 
 	// 2. 只允许对终态记录发起新尝试。
@@ -180,14 +305,14 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 		res.Action = api.RetryActionNone
 		res.Stopped = true
 		res.StopReason = fmt.Sprintf("父运行仍处于活动状态（%s），只允许对终态记录发起接管", parentRec.Status)
-		return res, nil
+		return res, false, parentRec.WorkspacePath, nil
 	}
 
-	// 3. 同一终态重复通知至多触发一次接管：先按 parentRunId 检查既有子运行，再按请求键兜底。
+	// 3. 同一终态重复通知、并发手动重选与恢复至多产生一个子运行：先按 parentRunId 检查既有子运行，再按请求键兜底。
 	if childRec, childFrozen, exists, childErr := s.findExistingChildRun(ctx, parentRunID); childErr != nil {
-		return taskRetryResult{}, mapStoreError(childErr)
+		return taskRetryResult{}, false, "", mapStoreError(childErr)
 	} else if exists {
-		return s.reuseExistingTakeover(ctx, res, childRec, childFrozen), nil
+		return recordRetried(s.reuseExistingTakeover(ctx, res, childRec, childFrozen))
 	}
 	effectiveRequestID := req.RequestID
 	if effectiveRequestID == "" {
@@ -197,14 +322,22 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 		existingFrozen, _ := s.readSelection(ctx, existing.RunID)
 		existingMeta := parseRetryMeta(existing.Metadata)
 		if existingFrozen.ParentRunID != parentRunID && existingMeta.ParentRunID != parentRunID {
-			return taskRetryResult{}, rpc.Conflict(fmt.Sprintf("请求键 %s 已用于其他运行 %s", effectiveRequestID, existing.RunID))
+			return taskRetryResult{}, false, "", rpc.Conflict(fmt.Sprintf("请求键 %s 已用于其他运行 %s", effectiveRequestID, existing.RunID))
 		}
-		return s.reuseExistingTakeover(ctx, res, existing, existingFrozen), nil
+		return recordRetried(s.reuseExistingTakeover(ctx, res, existing, existingFrozen))
 	} else if !errors.Is(findErr, store.ErrNotFound) {
-		return taskRetryResult{}, mapStoreError(findErr)
+		return taskRetryResult{}, false, "", mapStoreError(findErr)
 	}
 
-	// 4. 读取父运行有效评价（未评价时为 nil）。
+	// 4. 历史回填/缺少选型快照的旧记录不得在自动或恢复路径启动任务。
+	if req.isAutomatic() && (parentFrozen.SelectionMode == api.SelectionModeLegacy || parentFrozen.Selected == nil) {
+		res.Action = api.RetryActionNone
+		res.Stopped = true
+		res.StopReason = "历史回填记录缺少有效选型快照，不自动接管"
+		return recordStopped(res)
+	}
+
+	// 5. 读取父运行有效评价（未评价或已撤回时为 nil）。
 	var review *store.TaskReview
 	if rv, rvErr := s.d.db.TaskReviews().Effective(ctx, parentRunID); rvErr == nil {
 		if !rv.Voided {
@@ -212,32 +345,60 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 			review = &rvCopy
 		}
 	} else if !errors.Is(rvErr, store.ErrNotFound) {
-		return taskRetryResult{}, mapStoreError(rvErr)
+		return taskRetryResult{}, false, "", mapStoreError(rvErr)
 	}
 
-	// 5. 归组任务历史，避免与尚存活动运行重复执行，并统计返工/换渠道/升档/总次数。
+	// 评价触发的自动返工须核对触发评价仍为当前有效主 Agent 评价，防止已被撤回或纠正后误触发。
+	if req.trigger == retryTriggerAutoReview {
+		if review == nil {
+			res.Action = api.RetryActionNone
+			res.Stopped = true
+			res.StopReason = "触发返工的验收评价已撤回或不存在，停止自动接管"
+			return recordStopped(res)
+		}
+		if review.IsUserCorrection || review.ReviewerKind != api.ReviewerKindMainAgent {
+			res.Action = api.RetryActionNone
+			res.Stopped = true
+			res.StopReason = "当前有效评价为用户纠正或系统记录，不自动触发返工"
+			return recordStopped(res)
+		}
+		if req.reviewID != "" && review.ReviewID != req.reviewID {
+			res.Action = api.RetryActionNone
+			res.Stopped = true
+			res.StopReason = "触发返工的评价已被新修订替换，停止自动接管"
+			return recordStopped(res)
+		}
+	}
+
+	// 6. 归组任务历史，避免与尚存活动运行或更新运行重复执行，并汇总返工/换渠道/升档/总次数、运行链与已改内容。
 	lineage, err := s.loadRetryLineage(ctx, parentRec, parentFrozen)
 	if err != nil {
-		return taskRetryResult{}, mapStoreError(err)
+		return taskRetryResult{}, false, "", mapStoreError(err)
 	}
 	res.TaskUID = lineage.TaskUID
 	res.Counts = lineage.Counts
+	if lineage.ExistingChildRunID != "" {
+		childRec, childErr := s.d.dispatches.Get(ctx, lineage.ExistingChildRunID)
+		if childErr != nil {
+			return taskRetryResult{}, false, "", mapDispatchGetError(childErr, lineage.ExistingChildRunID)
+		}
+		childFrozen, _ := s.readSelection(ctx, childRec.RunID)
+		return recordRetried(s.reuseExistingTakeover(ctx, res, childRec, childFrozen))
+	}
 	if lineage.ActiveSiblingRunID != "" {
 		res.Action = api.RetryActionNone
 		res.Stopped = true
 		res.StopReason = fmt.Sprintf("同一任务仍有尚存的活动运行（%s），避免重复执行", lineage.ActiveSiblingRunID)
-		return res, nil
+		return recordStopped(res)
 	}
-	if lineage.ExistingChildRunID != "" {
-		childRec, childErr := s.d.dispatches.Get(ctx, lineage.ExistingChildRunID)
-		if childErr != nil {
-			return taskRetryResult{}, mapDispatchGetError(childErr, lineage.ExistingChildRunID)
-		}
-		childFrozen, _ := s.readSelection(ctx, childRec.RunID)
-		return s.reuseExistingTakeover(ctx, res, childRec, childFrozen), nil
+	if req.isAutomatic() && lineage.LatestRunID != "" && lineage.LatestRunID != parentRunID {
+		res.Action = api.RetryActionNone
+		res.Stopped = true
+		res.StopReason = fmt.Sprintf("同一任务已有更新的运行（%s），不再对旧运行自动接管", lineage.LatestRunID)
+		return recordStopped(res)
 	}
 
-	// 6. 按实际原因判定补救动作与是否计入能力样本。
+	// 7. 按实际原因判定补救动作与是否计入能力样本。
 	cls := classifyRetryCause(parentRec, review, req)
 	res.Action = cls.action
 	res.Reason = cls.responsibility
@@ -252,29 +413,40 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 	if cls.stopped {
 		res.Stopped = true
 		res.StopReason = cls.stopReason
-		return res, nil
+		return recordStopped(res)
 	}
 
-	// 7. 读取当前选型策略并校验总次数、原档返工、换渠道与升档上限。
+	// 8. 读取当前选型策略并校验策略开关、总次数、原档返工、换渠道与升档上限。
 	policy, err := s.loadCurrentSelectionPolicy(ctx)
 	if err != nil {
-		return taskRetryResult{}, err
+		return taskRetryResult{}, false, "", err
+	}
+	if req.manual == nil && !policy.Enabled {
+		res.Action = api.RetryActionAbort
+		res.Stopped = true
+		res.StopReason = "自动选型策略已禁用，停止自动重选"
+		return recordStopped(res)
 	}
 	if stopReason := checkRetryCaps(policy.Retry, lineage.Counts, cls.action); stopReason != "" {
 		res.Action = api.RetryActionAbort
 		res.Stopped = true
 		res.StopReason = stopReason
-		return res, nil
+		return recordStopped(res)
 	}
 
-	// 8. 构造携带前次结果、未完成项与修改范围的接力请求与提示词。
-	prompt := buildRetryPrompt(parentRec, parentFrozen, review, req, cls)
+	// 9. 汇总接力上下文（运行链、已改内容、最新评价与原因）并构造提示词。
+	handoffReview := review
+	if handoffReview == nil {
+		handoffReview = lineage.LatestReview
+	}
+	unfinished, modifiedFiles := extractUnfinishedAndFiles(parentRec, handoffReview, lineage, req)
+	prompt := buildRetryPrompt(parentRec, parentFrozen, handoffReview, lineage, unfinished, modifiedFiles, req, cls)
 	if utf8.RuneCountInString(prompt) > api.TaskMaxPromptLen {
 		prompt = truncateRunes(prompt, api.TaskMaxPromptLen)
 	}
 	contract, err := taskExecutorContract(parentRec)
 	if err != nil {
-		return taskRetryResult{}, err
+		return taskRetryResult{}, false, "", err
 	}
 	timeout := time.Duration(api.DefaultDispatchTimeoutSec) * time.Second
 	timeoutSet := false
@@ -288,7 +460,11 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 	}
 	origin := strings.TrimSpace(req.Origin)
 	if origin == "" {
-		origin = store.DispatchOriginRPC
+		if parentRec.Origin == store.DispatchOriginTool && taskSourceSessionID(parentRec.Metadata) != "" {
+			origin = store.DispatchOriginTool
+		} else {
+			origin = store.DispatchOriginRPC
+		}
 	}
 
 	plan := dispatchPlan{
@@ -305,12 +481,12 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 		resultSchema: contractResultSchema(contract),
 	}
 
-	// 9. 按原因执行重选（限流换渠道不升档，轻微缺陷原档返工，能力不足按上限升档）。
+	// 10. 按原因执行重选（限流/渠道错误换路不升档，轻修原档，能力不足才按上限升档）。
 	snap, escLevel, excludedKeys, excludedPools, stopReason, err := s.selectRetryTask(
 		ctx, &plan, policy, parentRec, parentFrozen, lineage, cls, req.manual,
 	)
 	if err != nil {
-		return taskRetryResult{}, err
+		return taskRetryResult{}, false, "", err
 	}
 	res.EscalationLevel = escLevel
 	res.ExcludedKeys = excludedKeys
@@ -320,12 +496,20 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 		res.Action = api.RetryActionAbort
 		res.Stopped = true
 		res.StopReason = stopReason
-		return res, nil
+		return recordStopped(res)
 	}
 
-	metaJSON, err := buildRetryMetadata(parentRunID, cls.action, cls.responsibility, escLevel, cls.countsTowardSample, excludedKeys, excludedPools)
+	reviewRefID := ""
+	if handoffReview != nil {
+		reviewRefID = handoffReview.ReviewID
+	}
+	metaJSON, err := buildRetryMetadata(
+		parentRec.Metadata, parentRunID, cls.action, cls.responsibility,
+		escLevel, cls.countsTowardSample, excludedKeys, excludedPools,
+		lineage.RunChain, modifiedFiles, reviewRefID, req.effectiveTrigger(),
+	)
 	if err != nil {
-		return taskRetryResult{}, rpc.InternalError(err.Error())
+		return taskRetryResult{}, false, "", rpc.InternalError(err.Error())
 	}
 	plan.metadata = metaJSON
 
@@ -364,20 +548,47 @@ func (s *dispatchService) retryTask(ctx context.Context, req taskRetryRequest) (
 	}
 	fingerprint, err := requestFingerprint(dreq)
 	if err != nil {
-		return taskRetryResult{}, rpc.InvalidParams(err.Error())
+		return taskRetryResult{}, false, "", rpc.InvalidParams(err.Error())
 	}
 
 	rec, created, err := s.reserveAndStart(ctx, plan, dreq, fingerprint)
 	if err != nil {
-		return taskRetryResult{}, err
+		// 若子运行已在预留阶段持久化但启动失败，父运行指向该子运行以免滞留 pending。
+		if childRec, childFrozen, exists, findErr := s.findExistingChildRun(ctx, parentRunID); findErr == nil && exists {
+			reused := s.reuseExistingTakeover(ctx, res, childRec, childFrozen)
+			reused.Reused = false
+			_, _ = s.updateDispatchTakeoverState(ctx, parentRunID, taskTakeoverState{
+				Status:          takeoverStatusRetried,
+				Trigger:         req.effectiveTrigger(),
+				ReviewID:        req.reviewID,
+				Action:          reused.Action,
+				Reason:          reused.Reason,
+				ChildRunID:      childRec.RunID,
+				EscalationLevel: reused.EscalationLevel,
+				Counts:          res.Counts,
+			})
+		} else {
+			_, _ = s.updateDispatchTakeoverState(ctx, parentRunID, taskTakeoverState{
+				Status:          takeoverStatusStopped,
+				Trigger:         req.effectiveTrigger(),
+				ReviewID:        req.reviewID,
+				Action:          api.RetryActionAbort,
+				Reason:          cls.responsibility,
+				StopReason:      "启动接管运行失败：" + err.Error(),
+				EscalationLevel: escLevel,
+				Counts:          res.Counts,
+			})
+		}
+		return taskRetryResult{}, false, parentRec.WorkspacePath, err
 	}
 	taskRec := dispatchToTaskRecord(rec, !created)
+	s.attachTaskReview(ctx, &taskRec)
 	res.Retried = true
 	res.Reused = !created
 	res.Attempt = rec.Attempt
 	res.Record = &taskRec
 	res.Decision = rec.Decision
-	return res, nil
+	return recordRetried(res)
 }
 
 func (s *dispatchService) reuseExistingTakeover(ctx context.Context, res taskRetryResult, childRec store.Dispatch, childFrozen frozenSelection) taskRetryResult {
@@ -393,6 +604,7 @@ func (s *dispatchService) reuseExistingTakeover(ctx context.Context, res taskRet
 		taskRec.ModelFamily = childFrozen.Selected.ModelFamily
 		taskRec.ModelVersion = childFrozen.Selected.Version
 	}
+	s.attachTaskReview(ctx, &taskRec)
 	if meta := parseRetryMeta(childRec.Metadata); meta.Action != "" {
 		res.Action = meta.Action
 		res.Reason = meta.Reason
@@ -408,6 +620,170 @@ func (s *dispatchService) reuseExistingTakeover(ctx context.Context, res taskRet
 	res.Record = &taskRec
 	res.Decision = taskRec.Decision
 	return res
+}
+
+// attachTaskReview 为 TaskRecord 补充当前有效评价摘要，保留最新评价与交付状态。
+func (s *dispatchService) attachTaskReview(ctx context.Context, item *api.TaskRecord) {
+	if s.d == nil || s.d.db == nil || item == nil || item.RunID == "" {
+		return
+	}
+	rv, err := s.d.db.TaskReviews().Effective(ctx, item.RunID)
+	if err != nil {
+		return
+	}
+	rec := toReviewRecord(rv)
+	item.DeliveryStatus = rec.DeliveryStatus
+	item.ReviewStatus = rec.ReviewStatus
+	item.ReviewGrade = rec.Grade
+	item.LatestReview = &rec
+}
+
+// attachDispatchReview 为 DispatchRecord 补充当前有效评价摘要。
+func (s *dispatchService) attachDispatchReview(ctx context.Context, item *api.DispatchRecord) {
+	if s.d == nil || s.d.db == nil || item == nil || item.RunID == "" {
+		return
+	}
+	rv, err := s.d.db.TaskReviews().Effective(ctx, item.RunID)
+	if err != nil {
+		return
+	}
+	rec := toReviewRecord(rv)
+	item.DeliveryStatus = rec.DeliveryStatus
+	item.ReviewStatus = rec.ReviewStatus
+	item.ReviewGrade = rec.Grade
+	item.LatestReview = &rec
+}
+
+// publishDecisionChanged 在自动接管、恢复或手动重选产生新运行后发布决策与档案变更事件。
+func (s *dispatchService) publishDecisionChanged(runID, taskUID, workspacePath, action string, snap *api.SelectionDecisionSnapshot) {
+	if s.d == nil || s.d.bus == nil || strings.TrimSpace(runID) == "" {
+		return
+	}
+	event := api.SelectionDecisionChangedEvent{
+		RunID: runID, TaskUID: taskUID, WorkspacePath: workspacePath, Action: action,
+	}
+	if snap != nil {
+		event.SelectionMode = snap.SelectionMode
+		event.PolicyVersion = snap.PolicyVersion
+		event.Reason = snap.Reason
+		event.ManualOverride = snap.ManualOverride
+		event.DecidedAt = snap.DecidedAt
+	}
+	s.d.bus.Publish(api.TopicSelectionDecisionChanged, event)
+	s.d.bus.Publish(api.TopicSelectionArchiveChanged, api.SelectionArchiveChangedEvent{
+		TaskUID: taskUID, RunID: runID, WorkspacePath: workspacePath,
+		Kind: action, RecordedAt: time.Now().UnixMilli(),
+	})
+}
+
+func (s *dispatchService) isStopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+func (s *dispatchService) isTakeoverInFlight(parentRunID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.takeoverInFlight[parentRunID]
+	return ok
+}
+
+// prepareTerminalTakeover 在失败终态事务提交后、唤醒等待方前评估是否应进入自动接管：
+// 排除用户主动取消、历史回填、服务关闭与已有子运行，记录 pending 状态确保重启可续跑、等待方不提前返回。
+func (s *dispatchService) prepareTerminalTakeover(ctx context.Context, rec store.Dispatch, trigger string) bool {
+	if s.d == nil || s.selectionDB == nil || s.isStopping() {
+		return false
+	}
+	if rec.Status != store.DispatchStatusFailed && rec.Status != store.DispatchStatusTimeout {
+		return false
+	}
+	frozen, err := s.readSelection(ctx, rec.RunID)
+	if err != nil || frozen.SelectionMode == api.SelectionModeLegacy || frozen.Selected == nil {
+		return false
+	}
+	if _, _, exists, findErr := s.findExistingChildRun(ctx, rec.RunID); findErr == nil && exists {
+		return false
+	}
+	if cur := parseTakeoverState(rec.Metadata); (cur.Status == takeoverStatusRetried && cur.ChildRunID != "") ||
+		(cur.Status == takeoverStatusStopped && cur.Trigger == trigger) {
+		return false
+	}
+	changed, err := s.updateDispatchTakeoverState(ctx, rec.RunID, taskTakeoverState{
+		Status:      takeoverStatusPending,
+		Trigger:     trigger,
+		RequestedAt: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		s.logger.Warn("记录待接管状态失败", "run", rec.RunID, "trigger", trigger, "err", err)
+		return false
+	}
+	return changed || parseTakeoverState(rec.Metadata).Status == takeoverStatusPending
+}
+
+// launchAutoTakeover 异步执行自动接管：按 parentRunId 去重并发协程并纳入 Stop 等待组。
+func (s *dispatchService) launchAutoTakeover(req taskRetryRequest) {
+	parentRunID := strings.TrimSpace(req.ParentRunID)
+	if parentRunID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	if s.takeoverInFlight == nil {
+		s.takeoverInFlight = make(map[string]struct{})
+	}
+	if _, busy := s.takeoverInFlight[parentRunID]; busy {
+		s.mu.Unlock()
+		return
+	}
+	s.takeoverInFlight[parentRunID] = struct{}{}
+	s.takeoverWG.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.takeoverWG.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.takeoverInFlight, parentRunID)
+			s.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), autoTakeoverTimeout)
+		defer cancel()
+		if _, err := s.executeAutoTakeover(ctx, req); err != nil {
+			s.logger.Warn("自动接管任务失败", "parentRunId", parentRunID, "trigger", req.trigger, "err", err)
+		}
+	}()
+}
+
+// executeAutoTakeover 同步执行一次受保护的自动接管（供评价提交后触发与重启恢复调用）：
+// 若发生未预期错误且服务未关闭，将父运行从 pending 置为 stopped 并唤醒等待方，避免挂死。
+func (s *dispatchService) executeAutoTakeover(ctx context.Context, req taskRetryRequest) (taskRetryResult, error) {
+	parentRunID := strings.TrimSpace(req.ParentRunID)
+	if parentRunID == "" || s.isStopping() {
+		return taskRetryResult{}, nil
+	}
+	res, err := s.retryTask(ctx, req)
+	if err != nil {
+		if !s.isStopping() {
+			if changed, _ := s.updateDispatchTakeoverState(context.WithoutCancel(ctx), parentRunID, taskTakeoverState{
+				Status:     takeoverStatusStopped,
+				Trigger:    req.effectiveTrigger(),
+				ReviewID:   req.reviewID,
+				Action:     api.RetryActionAbort,
+				StopReason: "自动接管失败：" + err.Error(),
+			}); changed {
+				if latest, getErr := s.d.dispatches.Get(context.WithoutCancel(ctx), parentRunID); getErr == nil {
+					s.publishTaskUpdated(latest)
+				}
+			}
+			s.notifyWaiters(parentRunID)
+		}
+		return taskRetryResult{}, err
+	}
+	return res, nil
 }
 
 func dispatchToTaskRecord(d api.DispatchRecord, reused bool) api.TaskRecord {
@@ -758,49 +1134,56 @@ func classifyRetryCause(parentRec store.Dispatch, review *store.TaskReview, req 
 	reviewResp := ""
 	reviewRem := ""
 	reviewGrade := ""
+	reviewDelivery := ""
+	reviewSummary := ""
 	if review != nil {
 		reviewResp = strings.ToLower(strings.TrimSpace(review.Responsibility))
 		reviewRem = strings.ToLower(strings.TrimSpace(review.Remediation))
 		reviewGrade = strings.ToUpper(strings.TrimSpace(review.Grade))
+		reviewDelivery = strings.ToLower(strings.TrimSpace(review.DeliveryStatus))
+		reviewSummary = strings.TrimSpace(review.Summary)
 	}
 
-	// 1. 取消优先。
+	// 1. 取消优先与显式终止/人工接管。
 	if reqResp == api.AttributionCancelled || reviewResp == api.AttributionCancelled || isCancelSignal(reqReason) {
 		return retryClassification{
 			action:             api.RetryActionAbort,
 			responsibility:     api.AttributionCancelled,
-			detail:             firstNonEmptyText(reqReason, "任务已取消"),
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, "任务已取消"),
 			stopReason:         "任务已取消，取消优先，不自动重试或接管",
 			stopped:            true,
 			countsTowardSample: false,
 		}
 	}
-	if reqAction == api.RetryActionAbort {
+	if reqAction == api.RetryActionAbort || (reqAction == "" && reviewRem == api.RetryActionAbort) {
+		detail := firstNonEmptyRetry(reqReason, reviewSummary, "已按要求终止重试")
 		return retryClassification{
 			action:             api.RetryActionAbort,
 			responsibility:     firstNonEmptyRetry(reqResp, reviewResp, api.AttributionUnknown),
-			detail:             firstNonEmptyText(reqReason, "请求终止重试"),
-			stopReason:         firstNonEmptyText(reqReason, "已按请求终止重试"),
+			detail:             detail,
+			stopReason:         detail,
 			stopped:            true,
 			countsTowardSample: false,
 		}
 	}
-	if reqAction == api.RetryActionManualTakeover {
+	if reqAction == api.RetryActionManualTakeover || (reqAction == "" && reviewRem == api.RetryActionManualTakeover) {
+		detail := firstNonEmptyRetry(reqReason, reviewSummary, "已停止自动重选，等待人工接管")
 		return retryClassification{
 			action:             api.RetryActionManualTakeover,
 			responsibility:     firstNonEmptyRetry(reqResp, reviewResp, api.AttributionUnknown),
-			detail:             firstNonEmptyText(reqReason, "转为人工接管"),
-			stopReason:         firstNonEmptyText(reqReason, "已停止自动重选，等待人工接管"),
+			detail:             detail,
+			stopReason:         detail,
 			stopped:            true,
 			countsTowardSample: false,
 		}
 	}
 
-	// 2. 委派不清或依赖异常退回明确原因。
+	// 2. 委派不清、需求问题或依赖异常：退回主 Agent，不启动新运行。
 	if reqResp == api.AttributionSpec || reqAction == api.RetryActionReturnSpec ||
-		reviewResp == api.AttributionSpec || reviewRem == api.RetryActionReturnSpec ||
-		isSpecOrDependencyError(reqReason) {
-		detail := firstNonEmptyRetry(reqReason, errText, "委派说明不清或依赖异常")
+		(reqAction == "" && (reviewResp == api.AttributionSpec || reviewRem == api.RetryActionReturnSpec)) ||
+		isSpecOrDependencyError(reqReason) ||
+		(reqAction == "" && review == nil && isSpecOrDependencyError(errText)) {
+		detail := firstNonEmptyRetry(reqReason, reviewSummary, errText, "委派说明不清或依赖异常")
 		return retryClassification{
 			action:             api.RetryActionReturnSpec,
 			responsibility:     api.AttributionSpec,
@@ -811,53 +1194,64 @@ func classifyRetryCause(parentRec store.Dispatch, review *store.TaskReview, req 
 		}
 	}
 
-	// 3. 限流、额度耗尽或上游渠道异常：换可用渠道，不提高能力要求，不减少原模型能力分。
+	// 3. 限流、额度耗尽、账号不可用或上游渠道异常：换路不升档，不减少原模型能力分。
 	if reqResp == api.AttributionRateLimit || reqResp == api.AttributionUpstream ||
 		reqAction == api.RetryActionSwitchChannel ||
-		reviewResp == api.AttributionRateLimit || reviewResp == api.AttributionUpstream ||
-		reviewRem == api.RetryActionSwitchChannel ||
-		isRateLimitOrChannelError(reqReason) {
+		(reqAction == "" && (reviewResp == api.AttributionRateLimit || reviewResp == api.AttributionUpstream || reviewRem == api.RetryActionSwitchChannel)) ||
+		isRateLimitOrChannelError(reqReason) ||
+		(reqAction == "" && review == nil && isRateLimitOrChannelError(errText)) {
 		resp := api.AttributionRateLimit
 		if reqResp == api.AttributionUpstream || (reqResp == "" && reviewResp == api.AttributionUpstream) ||
-			(reqResp == "" && reviewResp == "" && isUpstreamOnlyError(reqReason)) {
+			(reqResp == "" && reviewResp == "" && (isUpstreamOnlyError(reqReason) || isUpstreamOnlyError(errText))) {
 			resp = api.AttributionUpstream
 		}
 		return retryClassification{
 			action:             api.RetryActionSwitchChannel,
 			responsibility:     resp,
-			detail:             firstNonEmptyRetry(reqReason, errText, "限流或渠道异常"),
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, errText, "限流或渠道异常"),
 			countsTowardSample: false,
 		}
 	}
 
-	// 4. 能力不足方可升档。
+	// 4. 明确要求轻修/原档返工优先于能力升档（避免 partial 交付落 E 级时被误升档）。
+	if reqAction == api.RetryActionReworkSameTier || (reqAction == "" && reviewRem == api.RetryActionReworkSameTier) {
+		resp := firstNonEmptyRetry(reqResp, reviewResp, api.AttributionModel)
+		return retryClassification{
+			action:             api.RetryActionReworkSameTier,
+			responsibility:     resp,
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, "轻微缺陷或未完全交付，按策略原档返工"),
+			countsTowardSample: resp == api.AttributionModel,
+		}
+	}
+
+	// 5. 能力不足方可升档。
 	if reqAction == api.RetryActionEscalateTier ||
-		reviewRem == api.RetryActionEscalateTier ||
-		(reviewResp == api.AttributionModel && (reviewGrade == api.ReviewGradeD || reviewGrade == api.ReviewGradeE)) ||
-		isCapabilitySignal(reqReason) {
+		(reqAction == "" && reviewRem == api.RetryActionEscalateTier) ||
+		(reqAction == "" && reviewResp == api.AttributionModel && reviewDelivery != api.DeliveryOutcomePartial && (reviewGrade == api.ReviewGradeD || reviewGrade == api.ReviewGradeE)) ||
+		isCapabilitySignal(reqReason) ||
+		(reqAction == "" && review == nil && isCapabilitySignal(errText)) {
 		return retryClassification{
 			action:             api.RetryActionEscalateTier,
 			responsibility:     api.AttributionModel,
-			detail:             firstNonEmptyText(reqReason, "模型能力不足，需要升档重选"),
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, errText, "模型能力不足，需要升档重选"),
 			countsTowardSample: true,
 		}
 	}
 
-	// 5. 轻微缺陷或明确原档返工。
-	if reqAction == api.RetryActionReworkSameTier ||
-		reviewRem == api.RetryActionReworkSameTier ||
-		reviewGrade == api.ReviewGradeB || reviewGrade == api.ReviewGradeC ||
+	// 6. 轻微缺陷（B/C 级或部分交付）：原档返工。
+	if reviewGrade == api.ReviewGradeB || reviewGrade == api.ReviewGradeC ||
+		reviewDelivery == api.DeliveryOutcomePartial ||
 		parentRec.ResultStatus == api.DeliveryOutcomePartial {
 		resp := firstNonEmptyRetry(reqResp, reviewResp, api.AttributionModel)
 		return retryClassification{
 			action:             api.RetryActionReworkSameTier,
 			responsibility:     resp,
-			detail:             firstNonEmptyText(reqReason, "轻微缺陷或未完全交付，按策略原档返工"),
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, "轻微缺陷或未完全交付，按策略原档返工"),
 			countsTowardSample: resp == api.AttributionModel,
 		}
 	}
 
-	// 6. 工具故障或超时：不 penalize 模型能力，允许在返工额度内原档重试。
+	// 7. 工具故障、环境中断或超时：不 penalize 模型能力，允许在返工额度内原档重试。
 	if reqResp == api.AttributionTooling || reviewResp == api.AttributionTooling ||
 		reqResp == api.AttributionTimeout || reviewResp == api.AttributionTimeout ||
 		parentRec.Status == store.DispatchStatusTimeout || strings.Contains(errText, "服务中断") {
@@ -868,53 +1262,23 @@ func classifyRetryCause(parentRec store.Dispatch, review *store.TaskReview, req 
 		return retryClassification{
 			action:             api.RetryActionReworkSameTier,
 			responsibility:     resp,
-			detail:             firstNonEmptyRetry(reqReason, errText, "执行超时或环境中断"),
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, errText, "执行超时或环境中断"),
 			countsTowardSample: false,
 		}
 	}
 
-	// 7. 未显式分类的失败：从真实错误信息识别渠道/委派/能力信号，缺省不升档。
+	// 8. 未显式分类的失败：缺省原档重试，不擅自升档。
 	if parentRec.Status == store.DispatchStatusFailed {
-		if isRateLimitOrChannelError(errText) {
-			resp := api.AttributionRateLimit
-			if isUpstreamOnlyError(errText) {
-				resp = api.AttributionUpstream
-			}
-			return retryClassification{
-				action:             api.RetryActionSwitchChannel,
-				responsibility:     resp,
-				detail:             errText,
-				countsTowardSample: false,
-			}
-		}
-		if isSpecOrDependencyError(errText) {
-			return retryClassification{
-				action:             api.RetryActionReturnSpec,
-				responsibility:     api.AttributionSpec,
-				detail:             errText,
-				stopReason:         "委派不清或依赖异常，退回主 Agent 补齐：" + errText,
-				stopped:            true,
-				countsTowardSample: false,
-			}
-		}
-		if isCapabilitySignal(errText) {
-			return retryClassification{
-				action:             api.RetryActionEscalateTier,
-				responsibility:     api.AttributionModel,
-				detail:             errText,
-				countsTowardSample: true,
-			}
-		}
 		return retryClassification{
 			action:             api.RetryActionReworkSameTier,
 			responsibility:     firstNonEmptyRetry(reqResp, reviewResp, api.AttributionUnknown),
-			detail:             firstNonEmptyRetry(reqReason, errText, "执行失败，按原档重试"),
+			detail:             firstNonEmptyRetry(reqReason, reviewSummary, errText, "执行失败，按原档重试"),
 			countsTowardSample: false,
 		}
 	}
 
-	// 8. 已完成且无缺陷/返工信号。
-	if parentRec.Status == store.DispatchStatusDone && parentRec.ResultStatus == api.DeliveryOutcomeDone {
+	// 9. 已完成且无缺陷/返工信号。
+	if parentRec.Status == store.DispatchStatusDone && (parentRec.ResultStatus == api.DeliveryOutcomeDone || parentRec.ResultStatus == "") {
 		return retryClassification{
 			action:             api.RetryActionNone,
 			detail:             "任务已完成交付",
@@ -927,7 +1291,7 @@ func classifyRetryCause(parentRec store.Dispatch, review *store.TaskReview, req 
 	return retryClassification{
 		action:             api.RetryActionReworkSameTier,
 		responsibility:     firstNonEmptyRetry(reqResp, reviewResp, api.AttributionUnknown),
-		detail:             firstNonEmptyRetry(reqReason, errText, "按原档重试"),
+		detail:             firstNonEmptyRetry(reqReason, reviewSummary, errText, "按原档重试"),
 		countsTowardSample: false,
 	}
 }
@@ -978,6 +1342,13 @@ func (s *dispatchService) findExistingChildRun(ctx context.Context, parentRunID 
 		 ORDER BY recorded_at ASC, run_id ASC LIMIT 1`,
 		parentRunID).Scan(&childRunID)
 	if errors.Is(err, sql.ErrNoRows) {
+		err = s.selectionDB.QueryRowContext(ctx,
+			`SELECT run_id FROM dispatches
+			 WHERE json_extract(metadata, '$.retryParentRunId') = ?
+			 ORDER BY started_at ASC, run_id ASC LIMIT 1`,
+			parentRunID).Scan(&childRunID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		return store.Dispatch{}, frozenSelection{}, false, nil
 	}
 	if err != nil {
@@ -994,6 +1365,30 @@ func (s *dispatchService) findExistingChildRun(ctx context.Context, parentRunID 
 	return rec, frozen, true, nil
 }
 
+// resolveRunChainLeaf 沿 parentRunId -> childRunId 链追踪到最新末端运行，并返回途经的完整运行 ID 链。
+func (s *dispatchService) resolveRunChainLeaf(ctx context.Context, startRunID string) (store.Dispatch, []string, error) {
+	rec, err := s.d.dispatches.Get(ctx, startRunID)
+	if err != nil {
+		return store.Dispatch{}, nil, err
+	}
+	chain := []string{rec.RunID}
+	seen := map[string]struct{}{rec.RunID: {}}
+	cur := rec
+	for hop := 0; hop < retryMaxChainHops; hop++ {
+		childRec, _, exists, findErr := s.findExistingChildRun(ctx, cur.RunID)
+		if findErr != nil || !exists {
+			break
+		}
+		if _, dup := seen[childRec.RunID]; dup {
+			break
+		}
+		seen[childRec.RunID] = struct{}{}
+		chain = append(chain, childRec.RunID)
+		cur = childRec
+	}
+	return cur, chain, nil
+}
+
 func (s *dispatchService) loadRetryLineage(ctx context.Context, parentRec store.Dispatch, parentFrozen frozenSelection) (taskRetryLineage, error) {
 	out := taskRetryLineage{TaskUID: parentFrozen.TaskUID}
 	if out.TaskUID == "" {
@@ -1007,11 +1402,13 @@ func (s *dispatchService) loadRetryLineage(ctx context.Context, parentRec store.
 	}
 	if out.TaskUID == "" || s.selectionDB == nil {
 		out.Counts.TotalAttempts = 1
+		out.LatestRunID = parentRec.RunID
+		out.RunChain = []string{parentRec.RunID}
 		return out, nil
 	}
 
 	rows, err := s.selectionDB.QueryContext(ctx,
-		`SELECT d.run_id, d.status, d.metadata, COALESCE(ad.chosen_json, '')
+		`SELECT d.run_id, d.status, d.metadata, d.result_path, COALESCE(ad.chosen_json, '')
 		 FROM archive_runs ar
 		 JOIN dispatches d ON d.run_id = ar.run_id
 		 LEFT JOIN archive_decisions ad ON ad.run_id = ar.run_id AND ad.revision = 0 AND ad.policy_version <> ''
@@ -1024,15 +1421,29 @@ func (s *dispatchService) loadRetryLineage(ctx context.Context, parentRec store.
 	defer rows.Close()
 
 	for rows.Next() {
-		var runID, status, metadata, chosenJSON string
-		if scanErr := rows.Scan(&runID, &status, &metadata, &chosenJSON); scanErr != nil {
+		var runID, status, metadata, resultPath, chosenJSON string
+		if scanErr := rows.Scan(&runID, &status, &metadata, &resultPath, &chosenJSON); scanErr != nil {
 			return out, scanErr
 		}
 		out.Counts.TotalAttempts++
+		out.LatestRunID = runID
+		out.RunChain = appendUniqueStrings(out.RunChain, runID)
 		if runID != parentRec.RunID && api.TaskStatusActive(status) && out.ActiveSiblingRunID == "" {
 			out.ActiveSiblingRunID = runID
 		}
 		meta := parseRetryMeta(metadata)
+		out.ModifiedFiles = appendUniqueStrings(out.ModifiedFiles, meta.ModifiedFiles...)
+		if len(meta.Chain) > 0 {
+			out.RunChain = appendUniqueStrings(out.RunChain, meta.Chain...)
+		}
+		if raw := readResultJSON(resultPath); len(raw) > 0 {
+			var parsed struct {
+				FilesChanged []string `json:"files_changed"`
+			}
+			if json.Unmarshal(raw, &parsed) == nil {
+				out.ModifiedFiles = appendUniqueStrings(out.ModifiedFiles, parsed.FilesChanged...)
+			}
+		}
 		if meta.ParentRunID == parentRec.RunID && out.ExistingChildRunID == "" {
 			out.ExistingChildRunID = runID
 		}
@@ -1060,13 +1471,40 @@ func (s *dispatchService) loadRetryLineage(ctx context.Context, parentRec store.
 	if err := rows.Err(); err != nil {
 		return out, err
 	}
+	_ = rows.Close()
+
+	// 收集链上历次有效评价的已改文件，并保留最新一条非撤回评价供多跳接力（如换路后）承接上下文。
+	for i := len(out.RunChain) - 1; i >= 0; i-- {
+		rv, rvErr := s.d.db.TaskReviews().Effective(ctx, out.RunChain[i])
+		if rvErr != nil || rv.Voided {
+			continue
+		}
+		if rv.Evidence != nil {
+			out.ModifiedFiles = appendUniqueStrings(out.ModifiedFiles, rv.Evidence.FilesChanged...)
+		}
+		if out.LatestReview == nil {
+			rvCopy := rv
+			out.LatestReview = &rvCopy
+		}
+	}
 	if out.Counts.TotalAttempts == 0 {
 		out.Counts.TotalAttempts = 1
+	}
+	if len(out.RunChain) == 0 {
+		out.RunChain = []string{parentRec.RunID}
 	}
 	return out, nil
 }
 
-func buildRetryPrompt(parentRec store.Dispatch, parentFrozen frozenSelection, review *store.TaskReview, req taskRetryRequest, cls retryClassification) string {
+func buildRetryPrompt(
+	parentRec store.Dispatch,
+	parentFrozen frozenSelection,
+	review *store.TaskReview,
+	lineage taskRetryLineage,
+	unfinished, modified []string,
+	req taskRetryRequest,
+	cls retryClassification,
+) string {
 	base := parentRec.Prompt
 	if parentFrozen.Delegation != nil && strings.TrimSpace(parentFrozen.Delegation.Prompt) != "" {
 		base = parentFrozen.Delegation.Prompt
@@ -1075,12 +1513,14 @@ func buildRetryPrompt(parentRec store.Dispatch, parentFrozen frozenSelection, re
 		base = strings.TrimSpace(base[:idx])
 	}
 
-	unfinished, modified := extractUnfinishedAndFiles(parentRec, review, req)
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(base))
 	b.WriteString("\n\n")
 	b.WriteString(retryHandoffMarker)
 	b.WriteString("\n## 接力与返工上下文\n")
+	if len(lineage.RunChain) > 0 {
+		b.WriteString("- 运行链：" + strings.Join(lineage.RunChain, " -> ") + "\n")
+	}
 	b.WriteString(fmt.Sprintf("- 前序运行：%s（status=%s", parentRec.RunID, parentRec.Status))
 	if parentRec.ResultStatus != "" {
 		b.WriteString(", resultStatus=" + parentRec.ResultStatus)
@@ -1092,6 +1532,10 @@ func buildRetryPrompt(parentRec store.Dispatch, parentFrozen frozenSelection, re
 	b.WriteString(fmt.Sprintf("- 本次动作：%s（归因：%s）\n", retryActionLabel(cls.action), cls.responsibility))
 	if cls.detail != "" {
 		b.WriteString("- 原因说明：" + compactErrorText(cls.detail) + "\n")
+	}
+	if review != nil {
+		b.WriteString(fmt.Sprintf("- 最新评价：%s（runId=%s, grade=%s, delivery=%s, responsibility=%s, remediation=%s）\n",
+			review.ReviewID, review.RunID, review.Grade, review.DeliveryStatus, review.Responsibility, review.Remediation))
 	}
 
 	summary := strings.TrimSpace(req.Summary)
@@ -1111,7 +1555,7 @@ func buildRetryPrompt(parentRec store.Dispatch, parentFrozen frozenSelection, re
 		}
 	}
 	if len(modified) > 0 {
-		b.WriteString("- 前次已修改文件范围：\n")
+		b.WriteString("- 累计已修改文件范围：\n")
 		for _, f := range modified {
 			b.WriteString("  - " + f + "\n")
 		}
@@ -1122,9 +1566,10 @@ func buildRetryPrompt(parentRec store.Dispatch, parentFrozen frozenSelection, re
 	return b.String()
 }
 
-func extractUnfinishedAndFiles(parentRec store.Dispatch, review *store.TaskReview, req taskRetryRequest) ([]string, []string) {
+func extractUnfinishedAndFiles(parentRec store.Dispatch, review *store.TaskReview, lineage taskRetryLineage, req taskRetryRequest) ([]string, []string) {
 	unfinished := appendUniqueStrings(nil, req.Unfinished...)
-	files := appendUniqueStrings(nil, req.ModifiedFiles...)
+	files := appendUniqueStrings(nil, lineage.ModifiedFiles...)
+	files = appendUniqueStrings(files, req.ModifiedFiles...)
 
 	if review != nil {
 		for _, c := range review.Criteria {
@@ -1171,7 +1616,13 @@ func extractUnfinishedAndFiles(parentRec store.Dispatch, review *store.TaskRevie
 	return unfinished, files
 }
 
-func buildRetryMetadata(parentRunID, action, reason string, escalationLevel int, countsTowardSample bool, excludedKeys, excludedPools []string) (string, error) {
+func buildRetryMetadata(
+	parentMetadata, parentRunID, action, reason string,
+	escalationLevel int,
+	countsTowardSample bool,
+	excludedKeys, excludedPools, runChain, modifiedFiles []string,
+	reviewID, trigger string,
+) (string, error) {
 	obj := map[string]any{
 		retryMetaActionKey:             action,
 		retryMetaReasonKey:             reason,
@@ -1179,17 +1630,59 @@ func buildRetryMetadata(parentRunID, action, reason string, escalationLevel int,
 		retryMetaEscalationKey:         escalationLevel,
 		retryMetaCountsTowardSampleKey: countsTowardSample,
 	}
+	// 继承父运行的发起会话绑定，避免接管子运行脱离原交互会话的查询、等待与评价范围。
+	if sid := taskSourceSessionID(parentMetadata); sid != "" {
+		obj[taskMetaParentSessionKey] = sid
+	}
+	if trigger != "" {
+		obj[retryMetaTriggerKey] = trigger
+	}
+	if reviewID != "" {
+		obj[retryMetaReviewIDKey] = reviewID
+	}
 	if len(excludedKeys) > 0 {
 		obj[retryMetaExcludedKeysKey] = excludedKeys
 	}
 	if len(excludedPools) > 0 {
 		obj[retryMetaExcludedPoolsKey] = excludedPools
 	}
+	if len(runChain) > 0 {
+		obj[retryMetaChainKey] = runChain
+	}
+	if len(modifiedFiles) > 0 {
+		files := modifiedFiles
+		if len(files) > retryMaxMetaFiles {
+			files = files[:retryMaxMetaFiles]
+		}
+		obj[retryMetaModifiedFilesKey] = files
+	}
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return "", err
 	}
+	// 超出元数据大小上限时优先缩减文件列表，保留核心溯源与会话归属。
+	if len(raw) > api.TaskMaxMetadataBytes {
+		delete(obj, retryMetaModifiedFilesKey)
+		raw, err = json.Marshal(obj)
+		if err != nil {
+			return "", err
+		}
+	}
 	return string(raw), nil
+}
+
+func parseTakeoverState(raw string) taskTakeoverState {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return taskTakeoverState{}
+	}
+	var wrapper struct {
+		Takeover taskTakeoverState `json:"takeover"`
+	}
+	if json.Unmarshal([]byte(trimmed), &wrapper) != nil {
+		return taskTakeoverState{}
+	}
+	return wrapper.Takeover
 }
 
 func parseRetryMeta(raw string) taskRetryMeta {
@@ -1239,14 +1732,21 @@ func isRateLimitOrChannelError(text string) bool {
 	return containsAnyFold(text,
 		"rate_limit", "ratelimit", "rate limit", "too many requests", "429",
 		"quota", "insufficient_quota", "exhausted", "limit exceeded",
+		"cooldown", "冷却",
 		"限流", "额度耗尽", "额度不足", "配额耗尽", "配额不足",
 		"upstream", "502", "503", "504", "bad gateway", "service unavailable",
-		"渠道异常", "渠道不可用", "switch_channel",
+		"401", "403", "unauthorized", "token expired",
+		"渠道异常", "渠道不可用", "没有可用账号", "无可用账号", "账号不可用", "账号已禁用", "认证失败", "凭据失效",
+		"switch_channel",
 	)
 }
 
 func isUpstreamOnlyError(text string) bool {
-	return containsAnyFold(text, "upstream", "502", "503", "504", "bad gateway", "service unavailable", "上游")
+	return containsAnyFold(text,
+		"upstream", "502", "503", "504", "bad gateway", "service unavailable", "上游",
+		"401", "403", "unauthorized", "token expired",
+		"渠道异常", "渠道不可用", "没有可用账号", "无可用账号", "账号不可用", "账号已禁用", "认证失败", "凭据失效",
+	)
 }
 
 func isSpecOrDependencyError(text string) bool {

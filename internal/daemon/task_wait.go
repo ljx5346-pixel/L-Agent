@@ -24,9 +24,10 @@ const (
 
 // taskWaiter 表示一条挂起中的任务等待监听。
 // sig 使用容量 1 的缓冲通道：在状态落库后唤醒、在复查数据库前消费，
-// 保证多个任务近同时完成或刚进入等待时都不会丢信号。
+// 保证多个任务近同时完成或刚进入等待时都不会丢信号；watched 记录所有动态追踪的 runId。
 type taskWaiter struct {
-	sig chan struct{}
+	sig     chan struct{}
+	watched map[string]struct{}
 }
 
 func (w *taskWaiter) notify() {
@@ -44,29 +45,42 @@ type taskWaitScope struct {
 	sessionID string
 }
 
-// registerWaiter 为目标 runId 集合登记等待监听，返回释放函数（幂等可重复调用）。
-// 调用方必须在读取数据库终态之前先登记，并在函数退出时释放监听。
-func (s *dispatchService) registerWaiter(runIDs []string) (*taskWaiter, func()) {
-	w := &taskWaiter{sig: make(chan struct{}, 1)}
-	s.waitMu.Lock()
-	if s.waiters == nil {
-		s.waiters = make(map[string]map[*taskWaiter]struct{})
+// registerWaiter 为目标 runId 集合登记等待监听，返回动态追加监听与幂等释放函数。
+// 调用方必须在读取数据库终态之前先登记，并在发现接管子运行后调用 watchRun 追加监听再复查。
+func (s *dispatchService) registerWaiter(runIDs []string) (*taskWaiter, func(string), func()) {
+	w := &taskWaiter{
+		sig:     make(chan struct{}, 1),
+		watched: make(map[string]struct{}, len(runIDs)),
+	}
+	watchRun := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		s.waitMu.Lock()
+		if s.waiters == nil {
+			s.waiters = make(map[string]map[*taskWaiter]struct{})
+		}
+		if _, exists := w.watched[id]; !exists {
+			w.watched[id] = struct{}{}
+			group := s.waiters[id]
+			if group == nil {
+				group = make(map[*taskWaiter]struct{})
+				s.waiters[id] = group
+			}
+			group[w] = struct{}{}
+		}
+		s.waitMu.Unlock()
 	}
 	for _, id := range runIDs {
-		group := s.waiters[id]
-		if group == nil {
-			group = make(map[*taskWaiter]struct{})
-			s.waiters[id] = group
-		}
-		group[w] = struct{}{}
+		watchRun(id)
 	}
-	s.waitMu.Unlock()
 
 	var once sync.Once
 	unregister := func() {
 		once.Do(func() {
 			s.waitMu.Lock()
-			for _, id := range runIDs {
+			for id := range w.watched {
 				group := s.waiters[id]
 				if group == nil {
 					continue
@@ -79,7 +93,7 @@ func (s *dispatchService) registerWaiter(runIDs []string) (*taskWaiter, func()) 
 			s.waitMu.Unlock()
 		})
 	}
-	return w, unregister
+	return w, watchRun, unregister
 }
 
 // notifyWaiters 在某条任务终态写回存储后唤醒全部等待该 runId 的监听者。
@@ -133,37 +147,89 @@ func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, s
 
 	// 先登记监听，再读取持久化状态，消除「读后完成」的竞态窗口；
 	// 任意路径返回（完成、超时、取消或错误）都通过 defer 释放监听。
-	waiter, unregister := s.registerWaiter(ids)
+	waiter, watchRun, unregister := s.registerWaiter(ids)
 	defer unregister()
 
 	inspect := func(qctx context.Context) ([]api.TaskRecord, []api.TaskRecord, error) {
 		completed := make([]api.TaskRecord, 0, len(ids))
 		pending := make([]api.TaskRecord, 0, len(ids))
+		seenLeaf := make(map[string]struct{}, len(ids))
 		for _, id := range ids {
-			rec, getErr := s.d.dispatches.Get(qctx, id)
+			origRec, getErr := s.d.dispatches.Get(qctx, id)
 			if getErr != nil {
 				return nil, nil, mapDispatchGetError(getErr, id)
 			}
 			if workspacePath != "" {
-				if wsErr := checkWorkspaceScope(workspacePath, rec.WorkspacePath); wsErr != nil {
+				if wsErr := checkWorkspaceScope(workspacePath, origRec.WorkspacePath); wsErr != nil {
 					return nil, nil, wsErr
 				}
 			}
 			if scope.sessionID != "" {
-				if sessErr := checkTaskSessionScope(scope.sessionID, rec); sessErr != nil {
+				if sessErr := checkTaskSessionScope(scope.sessionID, origRec); sessErr != nil {
 					return nil, nil, sessErr
 				}
 			}
-			if !api.TaskStatusActive(rec.Status) {
+			// 沿父运行 -> 接管子运行链追踪末端运行；发现新子运行后先补登记监听再复查，避免丢信号。
+			leafRec, chain, chainErr := s.resolveRunChainLeaf(qctx, origRec.RunID)
+			if chainErr != nil {
+				return nil, nil, mapDispatchGetError(chainErr, origRec.RunID)
+			}
+			if leafRec.RunID != origRec.RunID {
+				for _, cid := range chain {
+					watchRun(cid)
+				}
+				// 补登记后再复查一次末端运行，消除「发现子运行后立即完成」的竞态窗口。
+				if refreshedLeaf, refreshedChain, refErr := s.resolveRunChainLeaf(qctx, leafRec.RunID); refErr == nil {
+					for _, cid := range refreshedChain {
+						watchRun(cid)
+					}
+					leafRec = refreshedLeaf
+				}
+				if workspacePath != "" {
+					if wsErr := checkWorkspaceScope(workspacePath, leafRec.WorkspacePath); wsErr != nil {
+						return nil, nil, wsErr
+					}
+				}
+				if scope.sessionID != "" {
+					if sessErr := checkTaskSessionScope(scope.sessionID, leafRec); sessErr != nil {
+						return nil, nil, sessErr
+					}
+				}
+			}
+			if _, dup := seenLeaf[leafRec.RunID]; dup {
+				continue
+			}
+			seenLeaf[leafRec.RunID] = struct{}{}
+
+			takeover := parseTakeoverState(leafRec.Metadata)
+			pendingTakeover := !api.TaskStatusActive(leafRec.Status) && takeover.Status == takeoverStatusPending
+			if pendingTakeover && !s.isTakeoverInFlight(leafRec.RunID) && !s.isStopping() &&
+				takeover.RequestedAt > 0 && time.Now().UnixMilli()-takeover.RequestedAt >= 2000 {
+				// 兜底自愈：若待接管状态滞留且内存中无在途协程，触发一次幂等接管以免等待方挂死。
+				req := taskRetryRequest{
+					WorkspacePath: leafRec.WorkspacePath,
+					ParentRunID:   leafRec.RunID,
+					trigger:       takeover.Trigger,
+					reviewID:      takeover.ReviewID,
+				}
+				if req.trigger == "" {
+					req.trigger = retryTriggerRecovery
+				}
+				s.launchAutoTakeover(req)
+			}
+
+			if !api.TaskStatusActive(leafRec.Status) && !pendingTakeover {
 				var resultJSON json.RawMessage
 				if includeResult {
-					resultJSON = readResultJSON(rec.ResultPath)
+					resultJSON = readResultJSON(leafRec.ResultPath)
 				}
-				item := toTaskRecord(rec, resultJSON, false)
+				item := toTaskRecord(leafRec, resultJSON, false)
 				s.attachTaskLineage(qctx, &item)
 				completed = append(completed, item)
 			} else {
-				pending = append(pending, toTaskRecord(rec, nil, false))
+				item := toTaskRecord(leafRec, nil, false)
+				s.attachTaskLineage(qctx, &item)
+				pending = append(pending, item)
 			}
 		}
 		return completed, pending, nil
@@ -300,7 +366,7 @@ func (s *dispatchService) runStatus(ctx context.Context, runID string, wait bool
 		}, nil
 	}
 
-	_, err := s.waitTasks(ctx, api.TaskWaitParams{
+	waitRes, err := s.waitTasks(ctx, api.TaskWaitParams{
 		RunID: id,
 		Mode:  api.TaskWaitModeAll,
 	}, taskWaitScope{requireWorkspace: false})
@@ -308,13 +374,29 @@ func (s *dispatchService) runStatus(ctx context.Context, runID string, wait bool
 		return dispatchStatusResult{}, err
 	}
 
-	rec, getErr := s.d.dispatches.Get(context.Background(), id)
-	if getErr != nil {
-		return dispatchStatusResult{}, mapDispatchGetError(getErr, id)
+	targetID := id
+	if len(waitRes.Completed) > 0 {
+		targetID = waitRes.Completed[0].RunID
+	} else if len(waitRes.Pending) > 0 {
+		targetID = waitRes.Pending[0].RunID
+	} else if leaf, _, leafErr := s.resolveRunChainLeaf(context.Background(), id); leafErr == nil {
+		targetID = leaf.RunID
 	}
+
+	rec, getErr := s.d.dispatches.Get(context.Background(), targetID)
+	if getErr != nil {
+		return dispatchStatusResult{}, mapDispatchGetError(getErr, targetID)
+	}
+	out, decErr := s.dispatchWithDecision(context.Background(), rec)
+	if decErr != nil {
+		out = toDispatchRecord(rec, readResultJSON(rec.ResultPath))
+	} else {
+		s.attachDispatchReview(context.Background(), &out)
+	}
+	takeover := parseTakeoverState(rec.Metadata)
 	return dispatchStatusResult{
-		Record: toDispatchRecord(rec, readResultJSON(rec.ResultPath)),
-		Final:  !api.TaskStatusActive(rec.Status),
+		Record: out,
+		Final:  !api.TaskStatusActive(rec.Status) && takeover.Status != takeoverStatusPending,
 	}, nil
 }
 
@@ -420,6 +502,13 @@ func (s *dispatchService) attachHealthSnapshots(pending []api.TaskRecord) {
 }
 
 func (s *dispatchService) probeSingleTask(ctx context.Context, rec api.TaskRecord, stallTimeout time.Duration) api.TaskHealth {
+	if !api.TaskStatusActive(rec.Status) && parseTakeoverState(string(rec.Metadata)).Status == takeoverStatusPending {
+		return api.TaskHealth{
+			State:  api.TaskHealthQueued,
+			Phase:  "takeover_pending",
+			Detail: "前序运行已结束，正在按策略执行自动接管与重选",
+		}
+	}
 	if rec.Status == store.DispatchStatusQueued {
 		return api.TaskHealth{
 			State:  api.TaskHealthQueued,
@@ -620,23 +709,23 @@ func resolveWaitWorkspace(requested string, scope taskWaitScope) (string, error)
 	return normReq, nil
 }
 
-// attachTaskLineage 为 task.wait 返回的终态记录补充任务归属与接力链信息，便于下游判定是否需重试/重选。
+// attachTaskLineage 为 task.wait 返回的记录补充任务归属、接力链、选型快照与最新有效评价。
 func (s *dispatchService) attachTaskLineage(ctx context.Context, item *api.TaskRecord) {
 	if s.d == nil || s.d.db == nil || item == nil || item.RunID == "" {
 		return
 	}
-	frozen, err := s.readSelection(ctx, item.RunID)
-	if err != nil {
-		return
+	if frozen, err := s.readSelection(ctx, item.RunID); err == nil {
+		item.TaskUID = frozen.TaskUID
+		item.TaskKind = frozen.TaskKind
+		item.TaskID = item.SliceID
+		item.ParentRunID = frozen.ParentRunID
+		item.Attempt = frozen.Attempt
+		item.SelectionMode = frozen.SelectionMode
+		if frozen.Selected != nil {
+			item.Decision = &frozen.SelectionDecisionSnapshot
+			item.ModelFamily = frozen.Selected.ModelFamily
+			item.ModelVersion = frozen.Selected.Version
+		}
 	}
-	item.TaskUID = frozen.TaskUID
-	item.TaskKind = frozen.TaskKind
-	item.TaskID = item.SliceID
-	item.ParentRunID = frozen.ParentRunID
-	item.Attempt = frozen.Attempt
-	item.SelectionMode = frozen.SelectionMode
-	if frozen.Selected != nil {
-		item.ModelFamily = frozen.Selected.ModelFamily
-		item.ModelVersion = frozen.Selected.Version
-	}
+	s.attachTaskReview(ctx, item)
 }

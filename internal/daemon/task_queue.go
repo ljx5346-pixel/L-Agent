@@ -46,7 +46,8 @@ func (s *dispatchService) advanceQueue(workspacePath string) {
 }
 
 // failReserved 启动失败时还没有执行句柄负责收尾，必须先终结预留记录才能释放队列名额。
-func (s *dispatchService) failReserved(rec store.Dispatch, cause error) error {
+// 对已受理排队的异步启动失败（allowTakeover=true），原终态提交后再异步触发统一自动接管入口。
+func (s *dispatchService) failReserved(rec store.Dispatch, cause error, allowTakeover bool) error {
 	finish := store.DispatchFinish{Status: store.DispatchStatusFailed, ExitCode: dispatchExitAbnormal, ErrorMessage: cause.Error(), FinishedAt: time.Now().UnixMilli()}
 	failed, updated, err := s.d.dispatches.FinishIfActive(context.Background(), rec.RunID, finish)
 	if err != nil {
@@ -54,8 +55,22 @@ func (s *dispatchService) failReserved(rec store.Dispatch, cause error) error {
 		return mapStoreError(err)
 	}
 	if updated {
+		s.archiveFinished(failed.RunID)
+		shouldTakeover := allowTakeover && s.prepareTerminalTakeover(context.Background(), failed, retryTriggerAutoTerminal)
+		if shouldTakeover {
+			if refreshed, getErr := s.d.dispatches.Get(context.Background(), failed.RunID); getErr == nil {
+				failed = refreshed
+			}
+		}
 		s.publishTaskUpdated(failed)
 		s.publishTaskFinished(failed, finish)
+		if shouldTakeover {
+			s.launchAutoTakeover(taskRetryRequest{
+				WorkspacePath: failed.WorkspacePath,
+				ParentRunID:   failed.RunID,
+				trigger:       retryTriggerAutoTerminal,
+			})
+		}
 		s.triggerQueued(failed.WorkspacePath)
 		s.notifyStatus()
 	}

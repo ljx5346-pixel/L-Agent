@@ -11,8 +11,11 @@ import (
 	"github.com/ljx5346-pixel/L-Agent/internal/store"
 )
 
-// recoverInterrupted 在服务启动时把无句柄遗留的活动运行标为中断，不重跑；
-// 遗留的排队项在确认没有尚存同任务活动句柄后按先后顺序继续推进。
+// recoverInterrupted 在服务启动时核对活动句柄：
+// 1. 仍在进程内持有句柄的运行保持不变；
+// 2. 无句柄的遗留 running 运行先落失败终态并同步档案，若尚无子运行且符合策略则登记待接管；
+// 3. 扫描并恢复重启前未完成的 pending 接管（与自动、手动重选共用同一父运行幂等入口）；
+// 4. 对无尚存活动句柄冲突的排队项按先后顺序继续推进。
 func (s *dispatchService) recoverInterrupted() {
 	ctx := context.Background()
 	active, err := s.d.dispatches.ListRunningAll(ctx)
@@ -22,23 +25,30 @@ func (s *dispatchService) recoverInterrupted() {
 	}
 	liveTaskKeys := make(map[string]struct{})
 	queuedByWS := make(map[string]int)
+	var pendingTakeovers []string
+	pendingSeen := make(map[string]struct{})
+	addPending := func(runID string) {
+		id := strings.TrimSpace(runID)
+		if id == "" {
+			return
+		}
+		if _, dup := pendingSeen[id]; dup {
+			return
+		}
+		pendingSeen[id] = struct{}{}
+		pendingTakeovers = append(pendingTakeovers, id)
+	}
 	now := time.Now().UnixMilli()
 
 	// 先收集仍在进程内持有执行句柄的活动运行，避免恢复或推进队列时与尚存运行重复执行。
 	for _, rec := range active {
-		s.mu.Lock()
-		_, hasHandle := s.runs[rec.RunID]
-		s.mu.Unlock()
-		if hasHandle {
+		if s.hasActiveHandle(rec.RunID) {
 			liveTaskKeys[rec.TaskKey] = struct{}{}
 		}
 	}
 
 	for _, rec := range active {
-		s.mu.Lock()
-		_, hasHandle := s.runs[rec.RunID]
-		s.mu.Unlock()
-		if hasHandle {
+		if s.hasActiveHandle(rec.RunID) {
 			continue
 		}
 		if rec.Status == store.DispatchStatusQueued {
@@ -50,7 +60,7 @@ func (s *dispatchService) recoverInterrupted() {
 		interrupted, ok, finishErr := s.d.dispatches.FinishIfActive(ctx, rec.RunID, store.DispatchFinish{
 			Status:       store.DispatchStatusFailed,
 			ExitCode:     dispatchExitAbnormal,
-			ErrorMessage: "服务中断：重启时任务已无执行句柄，标记为失败且不自动重跑",
+			ErrorMessage: "服务中断：重启时任务已无执行句柄",
 			FinishedAt:   now,
 		})
 		if finishErr != nil {
@@ -58,6 +68,22 @@ func (s *dispatchService) recoverInterrupted() {
 			continue
 		}
 		if ok {
+			s.archiveFinished(interrupted.RunID)
+			// 若崩溃前已产出接管子运行，直接把父运行对齐为 retried，不再产生第二个子运行。
+			if childRec, _, exists, findErr := s.findExistingChildRun(ctx, interrupted.RunID); findErr == nil && exists {
+				_, _ = s.updateDispatchTakeoverState(ctx, interrupted.RunID, taskTakeoverState{
+					Status:     takeoverStatusRetried,
+					Trigger:    retryTriggerRecovery,
+					ChildRunID: childRec.RunID,
+				})
+			} else if _, busy := liveTaskKeys[interrupted.TaskKey]; !busy {
+				if s.prepareTerminalTakeover(ctx, interrupted, retryTriggerRecovery) {
+					addPending(interrupted.RunID)
+				}
+			}
+			if refreshed, getErr := s.d.dispatches.Get(ctx, interrupted.RunID); getErr == nil {
+				interrupted = refreshed
+			}
 			s.publishTaskUpdated(interrupted)
 			s.publishTaskFinished(interrupted, store.DispatchFinish{
 				Status:       interrupted.ResultStatus,
@@ -66,6 +92,51 @@ func (s *dispatchService) recoverInterrupted() {
 			})
 		}
 	}
+
+	// 恢复重启前已写入 pending 但尚未完成接管决策的运行（不触碰历史终态或回填记录）。
+	if persistedPending, listErr := s.listPendingTakeoverRunIDs(ctx); listErr != nil {
+		s.logger.Warn("查询未完成接管任务失败", "err", listErr)
+	} else {
+		for _, id := range persistedPending {
+			addPending(id)
+		}
+	}
+
+	for _, runID := range pendingTakeovers {
+		if s.isStopping() {
+			break
+		}
+		if s.hasActiveHandle(runID) {
+			continue
+		}
+		rec, getErr := s.d.dispatches.Get(ctx, runID)
+		if getErr != nil {
+			s.logger.Warn("读取待恢复接管运行失败", "run", runID, "err", getErr)
+			continue
+		}
+		takeover := parseTakeoverState(rec.Metadata)
+		req := taskRetryRequest{
+			WorkspacePath: rec.WorkspacePath,
+			ParentRunID:   rec.RunID,
+			Origin:        store.DispatchOriginRecovered,
+			trigger:       retryTriggerRecovery,
+		}
+		if takeover.Trigger == retryTriggerAutoReview {
+			req.trigger = retryTriggerAutoReview
+			req.reviewID = takeover.ReviewID
+		}
+		recCtx, cancel := context.WithTimeout(ctx, autoTakeoverTimeout)
+		res, recErr := s.executeAutoTakeover(recCtx, req)
+		cancel()
+		if recErr != nil {
+			s.logger.Warn("重启恢复接管失败", "run", runID, "err", recErr)
+			continue
+		}
+		if res.Retried && res.Record != nil && res.Record.Status == store.DispatchStatusQueued {
+			queuedByWS[rec.WorkspacePath]++
+		}
+	}
+
 	for ws, n := range queuedByWS {
 		if n > 0 {
 			s.triggerQueued(ws)
@@ -76,7 +147,7 @@ func (s *dispatchService) recoverInterrupted() {
 
 // recoverTask 对一条无执行句柄的中断/失联运行执行受控恢复与接力：
 // 若进程内仍存在执行句柄或同任务已有活动运行，则拒绝重复执行；
-// 已终结为取消的任务遵守取消优先原则，不发起新尝试。
+// 已终结为取消的任务遵守取消优先原则，不发起新尝试；与自动/手动重选共用父运行幂等检查。
 func (s *dispatchService) recoverTask(ctx context.Context, workspacePath, runID string) (taskRetryResult, error) {
 	rec, err := s.d.dispatches.Get(ctx, runID)
 	if err != nil {
@@ -86,10 +157,7 @@ func (s *dispatchService) recoverTask(ctx context.Context, workspacePath, runID 
 		return taskRetryResult{}, err
 	}
 
-	s.mu.Lock()
-	_, hasHandle := s.runs[runID]
-	s.mu.Unlock()
-	if hasHandle {
+	if s.hasActiveHandle(runID) {
 		return taskRetryResult{
 			ParentRunID: runID,
 			Action:      api.RetryActionNone,
@@ -107,7 +175,8 @@ func (s *dispatchService) recoverTask(ctx context.Context, workspacePath, runID 
 		}, nil
 	}
 
-	if rec.Status == store.DispatchStatusRunning {
+	wasRunning := rec.Status == store.DispatchStatusRunning
+	if wasRunning {
 		if _, hasLive, liveErr := s.hasLiveRunForTask(ctx, rec.WorkspacePath, rec.TaskKey, runID); liveErr != nil {
 			return taskRetryResult{}, rpc.InternalError(liveErr.Error())
 		} else if hasLive {
@@ -128,6 +197,7 @@ func (s *dispatchService) recoverTask(ctx context.Context, workspacePath, runID 
 			return taskRetryResult{}, mapStoreError(finishErr)
 		}
 		if ok {
+			s.archiveFinished(interrupted.RunID)
 			s.publishTaskUpdated(interrupted)
 			s.publishTaskFinished(interrupted, store.DispatchFinish{
 				Status:       interrupted.ResultStatus,
@@ -135,17 +205,30 @@ func (s *dispatchService) recoverTask(ctx context.Context, workspacePath, runID 
 				ErrorMessage: interrupted.ErrorMessage,
 			})
 			s.notifyStatus()
+			rec = interrupted
 		}
 	}
 
-	return s.retryTask(ctx, taskRetryRequest{
-		WorkspacePath:  rec.WorkspacePath,
-		ParentRunID:    runID,
-		Action:         api.RetryActionReworkSameTier,
-		Responsibility: api.AttributionTooling,
-		Reason:         "服务中断恢复接力",
-		Origin:         store.DispatchOriginRecovered,
-	})
+	req := taskRetryRequest{
+		WorkspacePath: rec.WorkspacePath,
+		ParentRunID:   runID,
+		Origin:        store.DispatchOriginRecovered,
+		trigger:       retryTriggerRecovery,
+	}
+	if wasRunning {
+		req.Reason = "服务中断恢复接力"
+	} else if takeover := parseTakeoverState(rec.Metadata); takeover.Trigger == retryTriggerAutoReview {
+		req.trigger = retryTriggerAutoReview
+		req.reviewID = takeover.ReviewID
+	}
+	return s.retryTask(ctx, req)
+}
+
+func (s *dispatchService) hasActiveHandle(runID string) bool {
+	s.mu.Lock()
+	_, ok := s.runs[runID]
+	s.mu.Unlock()
+	return ok
 }
 
 func (s *dispatchService) hasLiveRunForTask(ctx context.Context, workspacePath, taskKey, excludeRunID string) (string, bool, error) {

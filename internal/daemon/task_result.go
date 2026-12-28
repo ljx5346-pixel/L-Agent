@@ -138,12 +138,36 @@ type selectionEvidence struct {
 	Corrections map[string]*api.ScoreCorrectionDetail `json:"corrections"`
 }
 
+var errChildRunExists = fmt.Errorf("%w: 父运行已存在接管子运行", store.ErrConflict)
+
 func bindArchiveTask(ctx context.Context, tx *sql.Tx, rec *store.Dispatch, f *frozenSelection) error {
 	standalone := f.TaskKind == api.TaskKindStandalone
 	no, tag := rec.SliceID, "list"
 	if standalone {
 		// 无清单且未指定任务身份时，即使正文完全相同也按独立任务归档。
 		tag, no = "task", "run-"+rec.RunID
+	}
+	if f.ParentRunID != "" {
+		// 事务内做父运行单子运行兜底检查，确保并发自动、手动重选或恢复至多产生一个子运行。
+		var existingChild string
+		childErr := tx.QueryRowContext(ctx, `SELECT run_id FROM archive_decisions
+			WHERE revision=0 AND policy_version<>'' AND json_extract(chosen_json,'$.parentRunId')=?
+			ORDER BY recorded_at ASC, run_id ASC LIMIT 1`, f.ParentRunID).Scan(&existingChild)
+		if childErr == nil && existingChild != "" {
+			return fmt.Errorf("%w: 父运行 %s 已有子运行 %s", errChildRunExists, f.ParentRunID, existingChild)
+		}
+		if childErr != nil && !errors.Is(childErr, sql.ErrNoRows) {
+			return childErr
+		}
+		childErr = tx.QueryRowContext(ctx, `SELECT run_id FROM dispatches
+			WHERE json_extract(metadata,'$.retryParentRunId')=?
+			ORDER BY started_at ASC, run_id ASC LIMIT 1`, f.ParentRunID).Scan(&existingChild)
+		if childErr == nil && existingChild != "" {
+			return fmt.Errorf("%w: 父运行 %s 已有子运行 %s", errChildRunExists, f.ParentRunID, existingChild)
+		}
+		if childErr != nil && !errors.Is(childErr, sql.ErrNoRows) {
+			return childErr
+		}
 	}
 	if f.ParentRunID != "" || standalone && f.TaskUID != "" {
 		var uid string
@@ -163,14 +187,21 @@ func bindArchiveTask(ctx context.Context, tx *sql.Tx, rec *store.Dispatch, f *fr
 	}
 	// 与 store 的历史回填使用相同的任务键算法，工作区大小写差异由唯一索引合并。
 	sum := sha256.Sum256([]byte(strings.Join([]string{tag, rec.WorkspacePath, rec.ListID, no}, "\n")))
-	facts := f.TaskFactsSnapshot
+	var category, stack, version string
+	if f.TaskFactsSnapshot != nil {
+		category = f.TaskFactsSnapshot.Category
+		stack = strings.Join(f.TaskFactsSnapshot.TechStack, ",")
+	}
+	if f.Selected != nil {
+		version = f.Selected.Version
+	}
 	var id string
 	err := tx.QueryRowContext(ctx, `INSERT INTO archive_tasks
 		(task_id,workspace_path,list_id,task_no,title,standalone,category,stack,version,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET title=excluded.title,
 		category=excluded.category,stack=excluded.stack,version=excluded.version,updated_at=excluded.updated_at
 		RETURNING task_id`, "tk-"+hex.EncodeToString(sum[:12]), rec.WorkspacePath, rec.ListID, no, rec.Title, standalone,
-		facts.Category, strings.Join(facts.TechStack, ","), f.Selected.Version, rec.StartedAt, rec.StartedAt).Scan(&id)
+		category, stack, version, rec.StartedAt, rec.StartedAt).Scan(&id)
 	if err != nil {
 		return err
 	}
@@ -199,4 +230,117 @@ func (s *dispatchService) archiveFinished(runID string) {
 	if err := s.syncArchiveStatus(context.Background(), runID); err != nil {
 		s.logger.Error("同步任务档案终态失败", "run", runID, "err", err)
 	}
+}
+
+// updateDispatchTakeoverState 在不覆盖已有元数据键（含 parentSessionId 与重试溯源键）的前提下，
+// 原子更新指定运行的 metadata.takeover 状态；已产生子运行的 retried 状态不会被 pending 或 stopped 覆盖。
+func (s *dispatchService) updateDispatchTakeoverState(ctx context.Context, runID string, state taskTakeoverState) (bool, error) {
+	if s.selectionDB == nil || strings.TrimSpace(runID) == "" {
+		return false, nil
+	}
+	tx, err := s.selectionDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var rawMeta string
+	if err := tx.QueryRowContext(ctx, `SELECT metadata FROM dispatches WHERE run_id=?`, runID).Scan(&rawMeta); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	obj := make(map[string]json.RawMessage)
+	if trimmed := strings.TrimSpace(rawMeta); trimmed != "" && trimmed != "{}" {
+		if json.Unmarshal([]byte(trimmed), &obj) != nil {
+			obj = make(map[string]json.RawMessage)
+		}
+	}
+
+	var existing taskTakeoverState
+	if rawCur, ok := obj[retryMetaTakeoverKey]; ok {
+		_ = json.Unmarshal(rawCur, &existing)
+	}
+	// 单调状态保护：已产生子运行的 retried 状态不得退回 pending 或被覆盖为 stopped。
+	if existing.Status == takeoverStatusRetried && existing.ChildRunID != "" {
+		if state.Status == takeoverStatusPending || state.Status == takeoverStatusStopped {
+			return false, nil
+		}
+		if state.Status == takeoverStatusRetried && state.ChildRunID == existing.ChildRunID {
+			return false, nil
+		}
+	}
+	if state.Status == takeoverStatusPending {
+		if existing.Status == takeoverStatusPending {
+			if existing.RequestedAt > 0 && state.RequestedAt == 0 {
+				state.RequestedAt = existing.RequestedAt
+			}
+			if existing.Trigger == state.Trigger && existing.ReviewID == state.ReviewID {
+				return false, nil
+			}
+		}
+		// 同一触发源已判定停机时，重复通知不得将其重新置回 pending。
+		if existing.Status == takeoverStatusStopped && existing.Trigger == state.Trigger && existing.ReviewID == state.ReviewID {
+			return false, nil
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	if state.RequestedAt == 0 {
+		if existing.RequestedAt > 0 {
+			state.RequestedAt = existing.RequestedAt
+		} else {
+			state.RequestedAt = now
+		}
+	}
+	if state.UpdatedAt == 0 {
+		state.UpdatedAt = now
+	}
+	if state.StopReason != "" {
+		state.StopReason = compactErrorText(state.StopReason)
+	}
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		return false, err
+	}
+	obj[retryMetaTakeoverKey] = encoded
+	updatedMeta, err := json.Marshal(obj)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE dispatches SET metadata=? WHERE run_id=?`, string(updatedMeta), runID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// listPendingTakeoverRunIDs 查询所有仍处于 pending 接管状态的运行标识，供重启恢复未完成的接管。
+func (s *dispatchService) listPendingTakeoverRunIDs(ctx context.Context) ([]string, error) {
+	if s.selectionDB == nil {
+		return nil, nil
+	}
+	rows, err := s.selectionDB.QueryContext(ctx,
+		`SELECT run_id FROM dispatches
+		 WHERE json_extract(metadata, '$.takeover.status') = ?
+		 ORDER BY started_at ASC, run_id ASC`,
+		takeoverStatusPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			ids = append(ids, trimmed)
+		}
+	}
+	return ids, rows.Err()
 }

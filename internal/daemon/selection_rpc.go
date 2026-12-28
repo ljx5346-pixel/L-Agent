@@ -897,8 +897,167 @@ func (s *selectionService) submitReviewWithCaller(ctx context.Context, caller re
 			ReviewID: saved.ReviewID, Revision: saved.Revision, ReviewStatus: saved.ReviewStatus,
 			Grade: saved.Grade, ReviewerKind: saved.ReviewerKind, UpdatedAt: saved.UpdatedAt,
 		})
+		// 评价事务已提交后再触发合规返工/重选；自动接管失败不回滚或覆盖已提交的评价回执。
+		if s.shouldTriggerReviewTakeover(ctx, rec, saved, p) {
+			s.triggerReviewTakeover(ctx, rec, saved)
+		}
 	}
 	return out, nil
+}
+
+// shouldTriggerReviewTakeover 判定一条新建验收评价是否符合自动返工触发条件：
+// 排除用户纠正、撤回、纠正/修订旧评价、历史回填、已取消/活动运行与不可归责结果，防止误触发。
+func (s *selectionService) shouldTriggerReviewTakeover(ctx context.Context, rec store.Dispatch, saved store.TaskReview, p api.SelectionReviewSubmitParams) bool {
+	if s.dispatches == nil || s.dispatches.isStopping() {
+		return false
+	}
+	if strings.TrimSpace(p.CorrectsReviewID) != "" {
+		return false
+	}
+	if !isAttributableReworkReview(saved) {
+		return false
+	}
+	if rec.Status == store.DispatchStatusCancelled || api.TaskStatusActive(rec.Status) {
+		return false
+	}
+	frozen, err := s.dispatches.readSelection(ctx, rec.RunID)
+	if err != nil || frozen.SelectionMode == api.SelectionModeLegacy || frozen.Selected == nil {
+		return false
+	}
+	if _, _, exists, findErr := s.dispatches.findExistingChildRun(ctx, rec.RunID); findErr == nil && exists {
+		return false
+	}
+	// 若此前已存在非系统评价（如主 Agent 首评或用户纠正），本次属于修订旧评价，不自动启动任务。
+	history, err := s.d.db.TaskReviews().ListByRun(ctx, saved.RunID)
+	if err != nil {
+		return false
+	}
+	for _, prev := range history {
+		if prev.Revision < saved.Revision && prev.ReviewerKind != api.ReviewerKindSystem {
+			return false
+		}
+	}
+	return true
+}
+
+// isAttributableReworkReview 判定一条主 Agent 评价是否属于明确可归责的返工/换路/退回评价。
+func isAttributableReworkReview(rv store.TaskReview) bool {
+	if rv.Voided || rv.IsUserCorrection || rv.ReviewerKind != api.ReviewerKindMainAgent {
+		return false
+	}
+	delivery := strings.ToLower(strings.TrimSpace(rv.DeliveryStatus))
+	resp := strings.ToLower(strings.TrimSpace(rv.Responsibility))
+	rem := strings.ToLower(strings.TrimSpace(rv.Remediation))
+
+	if resp == api.AttributionCancelled {
+		return false
+	}
+	if rem == api.RetryActionAbort || rem == api.RetryActionManualTakeover {
+		return false
+	}
+	if resp == api.AttributionSpec || rem == api.RetryActionReturnSpec {
+		return true
+	}
+
+	// 交付已标记完成时，若主 Agent 已自行补救或评为 A 级，不得误触发后台返工。
+	if delivery == api.DeliveryOutcomeDone {
+		if rv.Grade == api.ReviewGradeA {
+			return false
+		}
+		if rv.RemediationRounds > 0 || rv.RemediationFilesChanged > 0 || rv.RemediationElapsedSec > 0 {
+			return false
+		}
+		switch rem {
+		case api.RetryActionReworkSameTier, api.RetryActionSwitchChannel, api.RetryActionEscalateTier:
+			return reviewHasFailureSignal(rv) && isAttributableResponsibility(resp)
+		default:
+			return false
+		}
+	}
+
+	// 交付未完成（partial / failed / blocked）或显式指定补救动作：仅在归责明确时触发。
+	switch rem {
+	case api.RetryActionReworkSameTier, api.RetryActionSwitchChannel, api.RetryActionEscalateTier:
+		return isAttributableResponsibility(resp)
+	}
+	if delivery == api.DeliveryOutcomePartial || delivery == api.DeliveryOutcomeFailed || delivery == api.DeliveryOutcomeBlocked {
+		return isAttributableResponsibility(resp)
+	}
+	return false
+}
+
+func isAttributableResponsibility(resp string) bool {
+	switch resp {
+	case api.AttributionModel, api.AttributionRateLimit, api.AttributionUpstream,
+		api.AttributionTooling, api.AttributionTimeout, api.AttributionSpec:
+		return true
+	default:
+		return false
+	}
+}
+
+func reviewHasFailureSignal(rv store.TaskReview) bool {
+	for _, c := range rv.Criteria {
+		if c.Passed != nil && !*c.Passed {
+			return true
+		}
+	}
+	if rv.Evidence != nil {
+		if rv.Evidence.BuildPassed != nil && !*rv.Evidence.BuildPassed {
+			return true
+		}
+		if rv.Evidence.TestsPassed != nil && !*rv.Evidence.TestsPassed {
+			return true
+		}
+	}
+	return false
+}
+
+// triggerReviewTakeover 在评价提交成功后登记 pending 并执行统一接管入口；
+// 纳入 takeoverWG 防止关闭竞态，出错时仅记日志并写入停止原因，不影响已提交评价的返回。
+func (s *selectionService) triggerReviewTakeover(ctx context.Context, rec store.Dispatch, saved store.TaskReview) {
+	if _, err := s.dispatches.updateDispatchTakeoverState(context.WithoutCancel(ctx), rec.RunID, taskTakeoverState{
+		Status:      takeoverStatusPending,
+		Trigger:     retryTriggerAutoReview,
+		ReviewID:    saved.ReviewID,
+		RequestedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		s.dispatches.logger.Warn("记录评价返工待接管状态失败", "run", rec.RunID, "review", saved.ReviewID, "err", err)
+		return
+	}
+	s.dispatches.mu.Lock()
+	if s.dispatches.stopped {
+		s.dispatches.mu.Unlock()
+		return
+	}
+	if s.dispatches.takeoverInFlight == nil {
+		s.dispatches.takeoverInFlight = make(map[string]struct{})
+	}
+	if _, busy := s.dispatches.takeoverInFlight[rec.RunID]; busy {
+		s.dispatches.mu.Unlock()
+		return
+	}
+	s.dispatches.takeoverInFlight[rec.RunID] = struct{}{}
+	s.dispatches.takeoverWG.Add(1)
+	s.dispatches.mu.Unlock()
+	defer s.dispatches.takeoverWG.Done()
+	defer func() {
+		s.dispatches.mu.Lock()
+		delete(s.dispatches.takeoverInFlight, rec.RunID)
+		s.dispatches.mu.Unlock()
+	}()
+
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoTakeoverTimeout)
+	defer cancel()
+	if _, err := s.dispatches.executeAutoTakeover(runCtx, taskRetryRequest{
+		WorkspacePath: rec.WorkspacePath,
+		ParentRunID:   rec.RunID,
+		Summary:       saved.Summary,
+		trigger:       retryTriggerAutoReview,
+		reviewID:      saved.ReviewID,
+	}); err != nil {
+		s.dispatches.logger.Warn("评价触发自动返工失败", "run", rec.RunID, "review", saved.ReviewID, "err", err)
+	}
 }
 
 // mapReviewStoreError 把评价仓库错误映射为明确的 RPC 错误。
@@ -925,6 +1084,7 @@ func (s *selectionService) reselect(ctx context.Context, c *rpc.Conn, p api.Task
 		Reason: p.Reason, Responsibility: p.Responsibility, Summary: p.Summary,
 		Unfinished: p.Unfinished, ModifiedFiles: p.ModifiedFiles, ExtraPrompt: p.ExtraPrompt,
 		RequestID: p.RequestID, Origin: store.DispatchOriginRPC, TimeoutSec: p.TimeoutSec,
+		trigger: retryTriggerManual,
 	}
 	if p.ManualCandidate != nil {
 		choice, err := s.desktopChoiceFor(ctx, c, p.WorkspacePath, *p.ManualCandidate, p.ManualReason)
@@ -947,9 +1107,6 @@ func (s *selectionService) reselect(ctx context.Context, c *rpc.Conn, p api.Task
 			TotalAttempts: res.Counts.TotalAttempts, ReworkSameTier: res.Counts.ReworkSameTier,
 			ChannelSwitches: res.Counts.ChannelSwitches, Escalations: res.Counts.Escalations,
 		},
-	}
-	if out.Retried && out.Record != nil {
-		s.publishDecisionChanged(out.Record.RunID, out.TaskUID, p.WorkspacePath, out.Action, out.Decision)
 	}
 	return out, nil
 }
@@ -1007,6 +1164,10 @@ func (s *selectionService) desktopChoiceFor(ctx context.Context, c *rpc.Conn, wo
 // publishDecisionChanged 在手动例外或重选产生新运行后发布决策变更事件，
 // 同时发布档案变更事件，供档案视图刷新历次运行。
 func (s *selectionService) publishDecisionChanged(runID, taskUID, workspacePath, action string, snap *api.SelectionDecisionSnapshot) {
+	if s.dispatches != nil {
+		s.dispatches.publishDecisionChanged(runID, taskUID, workspacePath, action, snap)
+		return
+	}
 	event := api.SelectionDecisionChangedEvent{
 		RunID: runID, TaskUID: taskUID, WorkspacePath: workspacePath, Action: action,
 	}
