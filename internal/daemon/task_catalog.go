@@ -6,22 +6,18 @@ import (
 	"strings"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
+	"github.com/ljx5346-pixel/L-Agent/internal/executor"
 	"github.com/ljx5346-pixel/L-Agent/internal/rpc"
+	"github.com/ljx5346-pixel/L-Agent/internal/selection"
 	"github.com/ljx5346-pixel/L-Agent/internal/store"
 )
 
-// taskModelBinding 是一次任务执行在启动前确定的模型坐标：显式模型保留来源、标识与推理强度，
-// 档位模式只保留档位名。
+// taskModelBinding 在档位模式下只传档位和推理强度，避免会话把校验用的模型标识当成显式路由。
 type taskModelBinding struct {
 	Tier        string
 	ModelSource string
 	ModelID     string
 	Reasoning   string
-}
-
-// explicit 表示绑定的是显式模型坐标而非档位。
-func (b taskModelBinding) explicit() bool {
-	return b.ModelSource != "" && b.ModelSource != store.ModelSourceTier
 }
 
 // normalizeModelCoordinate 校验显式模型坐标的格式与推理强度，返回规范化后的取值。
@@ -59,25 +55,23 @@ func normalizeModelCoordinate(source, modelID, reasoning string) (string, string
 	return src, id, r, nil
 }
 
-// resolveTaskModel 在启动前确定模型与推理强度：
-// 未给显式模型时按档位解析并校验默认档位；显式模型跳过默认档位校验，按会话模型规则解析，
-// 不可用时原样返回解析原因，不静默换档。
+// resolveTaskModel 仅解析已经受理的模型。新任务绑定具体档位，旧任务仍可携带显式模型。
 func (s *sessionService) resolveTaskModel(tier, source, modelID, reasoning string) (taskModelBinding, error) {
 	tier = strings.TrimSpace(tier)
 	src := strings.TrimSpace(source)
 	id := strings.TrimSpace(modelID)
-	if src == "" && id == "" {
-		// 档位模式：空档位取配置默认档位，默认档位缺失时明确失败。
+	if src == store.ModelSourceTier || src == "" && id == "" {
 		if tier == "" {
-			tier = strings.TrimSpace(s.d.cfg.Get().LLM.DefaultTier)
+			return taskModelBinding{}, rpc.TierUnavailable("任务缺少已受理档位")
 		}
-		if tier == "" {
-			return taskModelBinding{}, rpc.TierUnavailable("未指定模型档位，且配置缺少默认档位 llm.default_tier")
-		}
-		if _, _, err := s.resolveTier(tier); err != nil {
+		_, target, err := s.resolveTier(tier)
+		if err != nil {
 			return taskModelBinding{}, err
 		}
-		return taskModelBinding{Tier: tier, ModelSource: store.ModelSourceTier}, nil
+		if id != "" && id != target.Model {
+			return taskModelBinding{}, rpc.TierUnavailable("已受理档位的模型已发生变化")
+		}
+		return taskModelBinding{Tier: tier, ModelSource: store.ModelSourceTier, Reasoning: reasoning}, nil
 	}
 	if tier != "" {
 		return taskModelBinding{}, rpc.InvalidParams("tier 与 modelSource/modelId 只能二选一")
@@ -166,4 +160,70 @@ func (s *sessionService) verifyCatalogModel(source, modelID string) error {
 		return rpc.TierUnavailable(fmt.Sprintf("官方端点 %q 当前不可用：未启用、不存在或未配置 API Key", endpointID))
 	}
 	return rpc.TierUnavailable(fmt.Sprintf("模型来源 %q 不受支持", source))
+}
+
+// selectionCatalog 按策略版本取分数与成本，实时核对目录可用性。self 没有外部模板行。
+func (s *dispatchService) selectionCatalog(ctx context.Context, profiles []store.SelectionCostProfile, policy api.SelectionPolicyConfig) ([]selection.CandidateInput, map[string]executor.Template, error) {
+	rows, err := s.d.executors.ListTemplates(ctx)
+	if err != nil {
+		return nil, nil, mapStoreError(err)
+	}
+	templates := make(map[string]executor.Template, len(rows))
+	for _, row := range rows {
+		if row.HostKind == store.ExecutorHostExternalCLI {
+			templates[row.Name] = executor.TemplateFromStore(row)
+		}
+	}
+	scores, err := s.d.executors.ListScores(ctx, "")
+	if err != nil {
+		return nil, nil, mapStoreError(err)
+	}
+	availability := make(map[store.SelectionProfileKey]string, len(scores))
+	for _, score := range scores {
+		availability[store.SelectionProfileKey{TemplateName: score.TemplateName, TierName: score.TierName}] = score.Readiness
+	}
+	inputs := make([]selection.CandidateInput, 0, len(profiles))
+	for _, p := range profiles {
+		profile := api.SelectionCostProfile{
+			Executor: p.TemplateName, TierName: p.TierName, Provider: p.Provider, AccountID: p.AccountID,
+			ModelFamily: p.ModelFamily, ModelID: p.ModelID, Version: p.Version, Reasoning: p.Reasoning,
+			RelativeCost: api.RelativeCost{Amount: p.RelativeCost, Known: p.RelativeCost != nil, LegacyPrice: p.LegacyPrice, Source: p.CostSource},
+			Capabilities: p.Capabilities, Readiness: p.Readiness, MetricScores: make(map[string]api.MetricValue, len(p.MetricScores)),
+		}
+		for name, m := range p.MetricScores {
+			profile.MetricScores[name] = api.MetricValue{Known: m.Value != nil, Value: m.Value, Source: m.Source, SourceNote: m.SourceNote}
+		}
+		input := selection.CandidateFromCostProfile(profile, p.Coord, policy.LegacyPriceMap)
+		base := store.SelectionProfileKey{TemplateName: p.TemplateName, TierName: p.TierName}
+		if state := availability[base]; state != store.ScoreReadinessReady {
+			input.Readiness = state
+		}
+		input.Readiness = strings.ToLower(input.Readiness)
+		if input.Readiness == selection.ReadinessReady {
+			var unavailable error
+			switch {
+			case p.AccountID != "":
+				// 当前执行接口只绑定档位，无法固定账号，不能把结果记给未实际使用的账号。
+				unavailable = fmt.Errorf("执行器不支持绑定指定账号")
+			case p.TemplateName == dispatchExecutorSelf:
+				unavailable = s.sessions.bindSelfCandidate(&input.Key)
+			case p.Provider != "":
+				unavailable = fmt.Errorf("外部模板不支持单独绑定渠道")
+			default:
+				tpl, ok := templates[p.TemplateName]
+				if !ok {
+					unavailable = fmt.Errorf("执行器模板不存在")
+				} else {
+					unavailable = validateExternalCandidate(tpl, input.Key)
+				}
+			}
+			if unavailable != nil {
+				input.Readiness = api.ExclusionReasonNotReady
+				input.ExcludedByPolicy = true
+				input.ExcludedByPolicyNote = unavailable.Error()
+			}
+		}
+		inputs = append(inputs, input)
+	}
+	return inputs, templates, nil
 }

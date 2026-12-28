@@ -2,6 +2,9 @@ package daemon
 
 import (
 	"context"
+	"time"
+
+	"github.com/ljx5346-pixel/L-Agent/internal/store"
 )
 
 // queueMaxConcurrent 返回当前配置的队列上限；0 表示不排队。
@@ -15,6 +18,11 @@ func (s *dispatchService) advanceQueue(workspacePath string) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	for {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
 		if limit := s.queueMaxConcurrent(); limit > 0 {
 			active, err := s.d.dispatches.CountRunningExcluding(context.Background(), workspacePath, "")
 			if err != nil {
@@ -35,4 +43,21 @@ func (s *dispatchService) advanceQueue(workspacePath string) {
 			return
 		}
 	}
+}
+
+// failReserved 启动失败时还没有执行句柄负责收尾，必须先终结预留记录才能释放队列名额。
+func (s *dispatchService) failReserved(rec store.Dispatch, cause error) error {
+	finish := store.DispatchFinish{Status: store.DispatchStatusFailed, ExitCode: dispatchExitAbnormal, ErrorMessage: cause.Error(), FinishedAt: time.Now().UnixMilli()}
+	failed, updated, err := s.d.dispatches.FinishIfActive(context.Background(), rec.RunID, finish)
+	if err != nil {
+		s.notifyWaiters(rec.RunID)
+		return mapStoreError(err)
+	}
+	if updated {
+		s.publishTaskUpdated(failed)
+		s.publishTaskFinished(failed, finish)
+		s.triggerQueued(failed.WorkspacePath)
+		s.notifyStatus()
+	}
+	return cause
 }

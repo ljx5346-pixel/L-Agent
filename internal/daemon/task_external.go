@@ -1,79 +1,50 @@
 package daemon
 
 import (
-	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
 	"github.com/ljx5346-pixel/L-Agent/internal/executor"
 	"github.com/ljx5346-pixel/L-Agent/internal/rpc"
-	"github.com/ljx5346-pixel/L-Agent/internal/store"
 )
 
-// externalPlan 保存外部执行器在受理阶段独立解析后的模板与执行坐标。
-type externalPlan struct {
-	template  executor.Template
-	coord     string
-	tier      string
-	modelID   string
-	reasoning string
+func externalTemplateHash(tpl executor.Template) string {
+	raw, _ := json.Marshal(tpl)
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-// resolveExternalPlan 校验外部执行器模板并独立解析执行坐标：
-// 不要求本机 tiers 中存在同名档位，也不受默认档位缺失影响；
-// 优先使用请求中的 coord，其次回落到切片清单坐标或显式外部 modelId。
-// 模板从 executor_templates 表按名称查，每次直查库、不做内存缓存。
-func resolveExternalPlan(ctx context.Context, templates store.ExecutorRepo, executorName, project, listID, sliceID string, req dispatchRequest) (externalPlan, error) {
-	tpl, ok, lookupErr := executor.LookupTemplate(ctx, templates, executorName)
-	if lookupErr != nil {
-		return externalPlan{}, rpc.InternalError(fmt.Sprintf("查询执行器模板 %q 失败：%v", executorName, lookupErr))
+// externalArguments 目录坐标可以包含模板名。执行器已经提供命令，{coord} 处只展开剩余参数。
+func externalArguments(name, coord string) string {
+	coord = strings.TrimSpace(coord)
+	if len(coord) > 0 && strings.Fields(coord)[0] == name {
+		return strings.TrimSpace(coord[len(name):])
 	}
-	if !ok {
-		return externalPlan{}, rpc.NewError(api.ErrExecutorTemplateNotFound,
-			fmt.Sprintf("执行器模板 %q 未在 executor_templates 表中定义", executorName))
-	}
+	return coord
+}
 
-	coord := strings.TrimSpace(req.Coord)
-	if utf8.RuneCountInString(coord) > api.TaskMaxCoordLen {
-		return externalPlan{}, rpc.InvalidParams(fmt.Sprintf("coord 超过 %d 字上限", api.TaskMaxCoordLen))
+func validateExternalCandidate(tpl executor.Template, key api.ModelCandidateKey) error {
+	if _, err := exec.LookPath(tpl.Command); err != nil {
+		return fmt.Errorf("执行器命令不可用：%s", tpl.Command)
 	}
-	if coord == "" && listID != "" && sliceID != "" {
-		coord = findSliceCoord(project, listID, sliceID)
+	args := externalArguments(key.Executor, key.Coord)
+	if args == "" || utf8.RuneCountInString(args) > api.TaskMaxCoordLen {
+		return fmt.Errorf("目录执行坐标缺失或过长")
 	}
-
-	modelSource := strings.TrimSpace(req.ModelSource)
-	modelID := strings.TrimSpace(req.ModelID)
-	reasoning := strings.TrimSpace(req.Reasoning)
-	if modelSource != "" && !strings.EqualFold(modelSource, store.ModelSourceTier) {
-		return externalPlan{}, rpc.InvalidParams(fmt.Sprintf("外部执行器模板 %s 不使用 L 模型来源 %q，请通过 coord 指定执行坐标", executorName, modelSource))
+	usesCoord := func(args []string) bool {
+		return slices.Contains(args, "{coord}") || slices.Contains(args, "{{coord}}")
 	}
-	if coord == "" && modelID != "" {
-		if utf8.RuneCountInString(modelID) > api.TaskMaxCoordLen {
-			return externalPlan{}, rpc.InvalidParams(fmt.Sprintf("modelId 超过 %d 字上限", api.TaskMaxCoordLen))
-		}
-		if strings.ContainsAny(modelID, " \t\r\n\"") {
-			coord = fmt.Sprintf("--model %q", modelID)
-		} else {
-			coord = "--model " + modelID
-		}
+	if !usesCoord(tpl.Args) || len(tpl.StdinArgs) > 0 && !usesCoord(tpl.StdinArgs) {
+		return fmt.Errorf("模板未绑定档位坐标")
 	}
-
-	if err := executor.ValidateCoord(coord); err != nil {
-		return externalPlan{}, rpc.InvalidParams(err.Error())
-	}
-
-	return externalPlan{
-		template:  tpl,
-		coord:     coord,
-		tier:      strings.TrimSpace(req.Tier),
-		modelID:   modelID,
-		reasoning: reasoning,
-	}, nil
+	return executor.ValidateCoord(args)
 }
 
 // prepareExternalExecution 按模板与结果契约准备外部执行器的 schema 文件与提示词正文：

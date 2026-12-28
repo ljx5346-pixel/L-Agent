@@ -1382,6 +1382,9 @@ func (s *sessionService) setModel(ctx context.Context, p api.SessionSetModelPara
 	if err != nil {
 		return mapStoreError(err)
 	}
+	if row.Mode == store.SessionModeExecutor && row.TaskID != "" {
+		return rpc.InvalidParams("下发任务的模型已由受理决策绑定")
+	}
 	source := strings.ToLower(strings.TrimSpace(p.ModelSource))
 	modelID := strings.TrimSpace(p.ModelID)
 	reasoning := strings.TrimSpace(p.Reasoning)
@@ -2061,6 +2064,14 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 	if err != nil {
 		return nil, err
 	}
+	// 创建会话与实际装配之间可能热更新路由，不能把另一个模型的执行结果记入受理档位。
+	if task := run.dispatch; task != nil && task.selected != nil {
+		key := task.selected
+		if resolved.model != key.ModelID || resolved.reasoning != key.Reasoning ||
+			key.Provider != "" && key.Provider != resolved.provider {
+			return nil, rpc.TierUnavailable("执行模型、渠道或推理强度与受理决策不一致")
+		}
+	}
 	client := &sessionModelClient{
 		svc:       s,
 		sessionID: row.ID,
@@ -2168,9 +2179,8 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 		}
 	}
 
-	// 仅对 DeepSeek 模型暴露动态思考强度调节工具，供执行器（如 dev-ob）按当前步骤按需升降档；
-	// 其他模型不注册该工具，零打扰。
-	if isDeepSeekModelName(resolved.model) {
+	// 已按推理强度计分的下发不能在执行中改档，否则验收样本将归入错误的档位。
+	if isDeepSeekModelName(resolved.model) && (run.dispatch == nil || run.dispatch.selected == nil) {
 		reasoningTool := &setReasoningTool{run: run}
 		if toolAllowedByList(allowed, reasoningTool.Name()) {
 			if err := reg.Register(reasoningTool); err != nil {
@@ -2521,6 +2531,9 @@ func (s *sessionService) setTier(ctx context.Context, p api.SessionSetTierParams
 	row, err := s.d.sessions.Get(ctx, p.ID)
 	if err != nil {
 		return mapStoreError(err)
+	}
+	if row.Mode == store.SessionModeExecutor && row.TaskID != "" {
+		return rpc.InvalidParams("下发任务的模型已由受理决策绑定")
 	}
 	tier := strings.TrimSpace(p.Tier)
 	row.Tier = tier

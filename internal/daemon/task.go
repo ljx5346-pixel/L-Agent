@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
 	"github.com/ljx5346-pixel/L-Agent/internal/rpc"
@@ -17,50 +16,46 @@ import (
 // 通用任务 RPC 入口：复用 dispatch 服务的受理、查询、列表与取消，
 // runId 贯穿全部入口；所有操作限定到请求指定的工作区，拒绝跨工作区访问。
 
-// taskSubmit 实现 task.submit：校验 prompt 与 promptFile 二选一，文件路径按绑定工作区解析，
-// 其余受理与旧 dispatch.submit 走同一条链路，普通任务不要求清单与切片。
 func (s *dispatchService) taskSubmit(ctx context.Context, p api.TaskSubmitParams) (api.TaskRecord, error) {
-	workspace := strings.TrimSpace(p.WorkspacePath)
-	if workspace == "" {
+	return s.submitTask(ctx, p, nil)
+}
+
+// submitDesktopTask 仅供独立的桌面确认入口调用。握手类型由客户端声明，还须核对当前连接占用的工作区。
+func (s *dispatchService) submitDesktopTask(ctx context.Context, windows *windowService, conn *rpc.Conn, p api.TaskSubmitParams, key api.ModelCandidateKey, reason string) (api.TaskRecord, error) {
+	if windows == nil || conn == nil || conn.ClientInfo().Client != api.ClientDesktop {
+		return api.TaskRecord{}, rpc.InvalidParams("手动选型仅允许已绑定的桌面窗口")
+	}
+	windows.mu.Lock()
+	claim, ok := windows.byConn[conn]
+	ownsWorkspace := ok && windows.byWorkspace[claim.normKey] == conn
+	windows.mu.Unlock()
+	if !ownsWorkspace || checkWorkspaceScope(p.WorkspacePath, claim.workspacePath) != nil {
+		return api.TaskRecord{}, rpc.InvalidParams("当前窗口未绑定任务工作区")
+	}
+	if key.Executor == "" || key.TierName == "" || strings.TrimSpace(reason) == "" || strings.TrimSpace(p.RequestID) == "" {
+		return api.TaskRecord{}, rpc.InvalidParams("手动选型须提供请求键、目录档位和确认原因")
+	}
+	return s.submitTask(ctx, p, &desktopChoice{Candidate: key, Reason: reason, WindowID: claim.windowID})
+}
+
+func (s *dispatchService) submitTask(ctx context.Context, p api.TaskSubmitParams, manual *desktopChoice) (api.TaskRecord, error) {
+	if strings.TrimSpace(p.WorkspacePath) == "" {
 		return api.TaskRecord{}, rpc.InvalidParams("workspacePath 不能为空")
 	}
-	project, err := normalizeWorkspace(workspace)
-	if err != nil {
-		return api.TaskRecord{}, err
-	}
-	prompt, err := resolveTaskPrompt(project, p.Prompt, p.PromptFile)
-	if err != nil {
-		return api.TaskRecord{}, err
-	}
-	rec, created, submitErr := s.submitRequest(ctx, dispatchRequest{
-		Tier:         p.Tier,
-		Executor:     p.Executor,
-		Coord:        p.Coord,
-		ListID:       p.ListID,
-		SliceID:      p.SliceID,
-		Project:      project,
-		Scratchpad:   p.Scratchpad,
-		Prompt:       prompt,
-		Title:        p.Title,
-		TimeoutSec:   p.TimeoutSec,
-		RequestID:    p.RequestID,
-		Origin:       store.DispatchOriginRPC,
-		Metadata:     string(p.Metadata),
-		ResultMode:   p.ResultMode,
-		ResultSchema: p.ResultSchema,
-		ModelSource:  p.ModelSource,
-		ModelID:      p.ModelID,
-		Reasoning:    p.Reasoning,
+	rec, created, err := s.submitRequest(ctx, dispatchRequest{
+		Project: p.WorkspacePath, Prompt: p.Prompt, PromptFile: p.PromptFile, Title: p.Title,
+		Tier: p.Tier, Executor: p.Executor, Coord: p.Coord, ModelSource: p.ModelSource, ModelID: p.ModelID, Reasoning: p.Reasoning,
+		ListID: p.ListID, SliceID: p.SliceID, TaskID: p.TaskID, TaskUID: p.TaskUID, TaskKind: p.TaskKind, ParentRunID: p.ParentRunID,
+		Facts: p.Facts, Delegation: p.Delegation, manual: manual,
+		RequestID: p.RequestID, Origin: store.DispatchOriginRPC, Metadata: string(p.Metadata),
+		Scratchpad: p.Scratchpad, TimeoutSec: p.TimeoutSec, ResultMode: p.ResultMode, ResultSchema: p.ResultSchema,
 	})
-	if submitErr != nil {
-		return api.TaskRecord{}, submitErr
+	if err != nil {
+		return api.TaskRecord{}, err
 	}
-	// 按 runId 重新读取记录，确保返回的是当前持久化状态；未新建时标记命中回执。
-	latest, getErr := s.d.dispatches.Get(ctx, rec.RunID)
-	if getErr != nil {
-		return api.TaskRecord{}, mapDispatchGetError(getErr, rec.RunID)
-	}
-	return toTaskRecord(latest, nil, !created), nil
+	out, err := s.taskGet(ctx, api.TaskGetParams{RunID: rec.RunID, WorkspacePath: p.WorkspacePath, IncludeDecision: true, IncludeDelegation: true})
+	out.Reused = !created
+	return out, err
 }
 
 // resolveTaskPrompt 在 prompt 与 promptFile 之间二选一：同时提供或都为空均拒绝，
@@ -119,7 +114,26 @@ func (s *dispatchService) taskGet(ctx context.Context, p api.TaskGetParams) (api
 	if p.IncludeResult {
 		resultJSON = readResultJSON(rec.ResultPath)
 	}
-	return toTaskRecord(rec, resultJSON, false), nil
+	out := toTaskRecord(rec, resultJSON, false)
+	if p.IncludeDecision || p.IncludeDelegation {
+		frozen, err := s.readSelection(ctx, runID)
+		if err != nil {
+			return api.TaskRecord{}, err
+		}
+		out.TaskUID, out.TaskKind, out.TaskID = frozen.TaskUID, frozen.TaskKind, rec.SliceID
+		out.ParentRunID, out.Attempt, out.SelectionMode = frozen.ParentRunID, frozen.Attempt, frozen.SelectionMode
+		out.Facts = frozen.TaskFactsSnapshot
+		if frozen.Selected != nil {
+			out.ModelFamily, out.ModelVersion = frozen.Selected.ModelFamily, frozen.Selected.Version
+			if p.IncludeDecision {
+				out.Decision = &frozen.SelectionDecisionSnapshot
+			}
+		}
+		if p.IncludeDelegation {
+			out.Delegation = frozen.Delegation
+		}
+	}
+	return out, nil
 }
 
 // taskList 按工作区返回任务列表，支持状态、请求键过滤与分页；
@@ -190,26 +204,7 @@ func (s *dispatchService) taskCancel(ctx context.Context, p api.TaskCancelParams
 		return api.TaskRecord{}, err
 	}
 
-	// 排队项：条件更新为取消，后续队列推进不会再启动它。
-	if rec.Status == store.DispatchStatusQueued {
-		cancelled, ok, cancelErr := s.d.dispatches.FinishIfActive(ctx, runID, store.DispatchFinish{
-			Status:       store.DispatchStatusCancelled,
-			ExitCode:     dispatchExitAbnormal,
-			ErrorMessage: "排队任务被取消",
-			FinishedAt:   time.Now().UnixMilli(),
-		})
-		if cancelErr != nil {
-			return api.TaskRecord{}, mapStoreError(cancelErr)
-		}
-		if ok {
-			s.publishTaskUpdated(cancelled)
-			s.publishTaskFinished(cancelled, store.DispatchFinish{Status: cancelled.ResultStatus, ErrorMessage: cancelled.ErrorMessage})
-			s.notifyStatus()
-		}
-		return toTaskRecord(cancelled, nil, false), nil
-	}
-
-	// 运行项：交由既有取消路径处理，终态由执行器收尾写回，WIP 只释放一次。
+	// 工作区校验期间队列可能已推进，由统一取消入口在受理锁内判定最新状态。
 	_, cancelErr := s.cancel(ctx, api.DispatchCancelParams{RunID: runID})
 	if cancelErr != nil {
 		return api.TaskRecord{}, cancelErr

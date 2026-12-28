@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -125,14 +126,20 @@ const resultSchemaJSON = `{
   }
 }`
 
-// dispatchRequest 是一次下发的完整入参：Prompt 已是正文，不再经 prompt 文件读取。
-// 对外的 dispatch.submit 与包内 dispatch 原生工具都归一到本结构后走同一条提交流程。
+// dispatchRequest 保留调用方的原始正文或文件名，避免幂等重试依赖文件仍然存在。
 type dispatchRequest struct {
-	Tier     string
-	Executor string
-	Coord    string
-	ListID   string
-	SliceID  string
+	TaskID, TaskUID, TaskKind, ParentRunID string
+	Facts                                  *api.TaskFacts
+	Delegation                             *api.DelegationSnapshot
+	PromptFile                             string
+	// 仅由绑定窗口的独立确认入口填入，不参与请求解码。
+	manual       *desktopChoice
+	legacyPrompt bool
+	Tier         string
+	Executor     string
+	Coord        string
+	ListID       string
+	SliceID      string
 	// Project 是项目根绝对路径，同时作为任务的工作目录。
 	Project string
 	// Scratchpad 是日志与结果落盘目录；包内调用留空时取缺省目录。
@@ -152,7 +159,7 @@ type dispatchRequest struct {
 	ResultMode string
 	// ResultSchema 是 json_schema 模式下的自定义 JSON Schema 原文。
 	ResultSchema json.RawMessage
-	// ModelSource、ModelID 与 Reasoning 显式指定模型坐标；与 Tier 二选一。
+	// 保留旧协议字段以明确拒绝自动入口传入坐标。
 	ModelSource string
 	ModelID     string
 	Reasoning   string
@@ -168,23 +175,12 @@ func (r dispatchRequest) normalizeOrigin() string {
 	}
 }
 
-// executorName 返回实际使用的执行器模板名，空值按 self 处理。
-func (r dispatchRequest) executorName() string {
-	if name := strings.TrimSpace(r.Executor); name != "" {
-		return name
-	}
-	return dispatchExecutorSelf
-}
-
-// isExternal 判断本次下发是否交给外部执行器模板。
-func (r dispatchRequest) isExternal() bool {
-	return r.executorName() != dispatchExecutorSelf
-}
-
 // dispatchRun 是一条下发任务的运行期状态，由 dispatchService 独占管理。
 type dispatchRun struct {
-	runID      string
-	record     store.Dispatch
+	runID         string
+	workspacePath string
+	// 首轮可能在启动函数返回前就开始解析模型，登记后只读。旧运行没有选型快照。
+	selected   *api.ModelCandidateKey
 	timeout    time.Duration
 	logPath    string
 	resultPath string
@@ -365,7 +361,8 @@ type dispatchService struct {
 
 	// persistMu 串行化受理与队列推进：幂等键回执判定、序号分配、队列上限判定与运行记录写入
 	// 都在锁内完成，保证并发提交同键只产生一个 runId、排队按先后顺序。
-	persistMu sync.Mutex
+	persistMu   sync.Mutex
+	selectionDB *sql.DB
 
 	wg sync.WaitGroup
 }
@@ -388,7 +385,19 @@ func (*dispatchService) Name() string { return "dispatch" }
 
 // Start 把本服务登记为状态栏的数据源，WIP 项由运行中下发数填充；
 // 启动时先执行一次重启恢复，把无句柄遗留运行标为中断并推进队列。
-func (s *dispatchService) Start(context.Context) error {
+func (s *dispatchService) Start(ctx context.Context) error {
+	// 各仓库自行提交事务。受理必须在同一连接原子写入下发、档案和决策，复用 daemon 已迁移的本地库。
+	// 父运行校验可能先读后写，提前取得写锁，避免并发评价提交导致 WAL 读事务无法升级。
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(paths.StateDB())+"?mode=rw&_pragma=busy_timeout(5000)&_txlock=immediate")
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	s.selectionDB = db
+	if err := s.syncArchiveStatus(ctx, ""); err != nil {
+		db.Close()
+		return err
+	}
 	if s.status != nil {
 		s.status.RegisterSource(s)
 	}
@@ -416,6 +425,9 @@ func (s *dispatchService) Stop(ctx context.Context) error {
 		run.cancelHandle(dispatchReasonStopping)
 	}
 	s.waitRuns(ctx)
+	if s.selectionDB != nil {
+		return s.selectionDB.Close()
+	}
 	return nil
 }
 
@@ -496,28 +508,33 @@ func (s *dispatchService) RegisterRPC(r *rpc.Router) {
 	})
 }
 
-// submit 校验参数后立即返回运行中的下发记录，实际执行在后台完成。
+// submit 保留旧清单入口的正文契约，选型与排队统一交给受理流程。
 func (s *dispatchService) submit(ctx context.Context, p api.DispatchSubmitParams) (api.DispatchRecord, error) {
-	prompt, err := composePrompt(p.Project, p.PromptFile)
-	if err != nil {
-		return api.DispatchRecord{}, err
+	if strings.TrimSpace(p.PromptFile) == "" {
+		return api.DispatchRecord{}, rpc.InvalidParams("promptFile 不能为空")
 	}
 	// 旧 dispatch.submit 语义保持不变：清单与切片编号仍为必填。
-	if strings.TrimSpace(p.ListID) == "" || strings.TrimSpace(p.SliceID) == "" {
+	if strings.TrimSpace(p.ListID) == "" || (strings.TrimSpace(p.SliceID) == "" && strings.TrimSpace(p.TaskID) == "") {
 		return api.DispatchRecord{}, rpc.InvalidParams("listId 与 sliceId 不能为空")
 	}
 	rec, _, err := s.submitRequest(ctx, dispatchRequest{
-		Tier:       p.Tier,
-		Executor:   p.Executor,
-		Coord:      p.Coord,
-		ListID:     p.ListID,
-		SliceID:    p.SliceID,
-		Project:    p.Project,
-		Scratchpad: p.Scratchpad,
-		Prompt:     prompt,
-		Title:      p.Title,
-		TimeoutSec: p.TimeoutSec,
-		Origin:     store.DispatchOriginRPC,
+		Tier:         p.Tier,
+		Executor:     p.Executor,
+		Coord:        p.Coord,
+		ListID:       p.ListID,
+		SliceID:      p.SliceID,
+		Project:      p.Project,
+		Scratchpad:   p.Scratchpad,
+		legacyPrompt: true,
+		PromptFile:   p.PromptFile,
+		TaskID:       p.TaskID,
+		TaskUID:      p.TaskUID,
+		TaskKind:     p.TaskKind,
+		Facts:        p.Facts,
+		Delegation:   p.Delegation,
+		Title:        p.Title,
+		TimeoutSec:   p.TimeoutSec,
+		Origin:       store.DispatchOriginRPC,
 		// 旧 CLI 沿用 dev-pro 六字段结果契约，格式错误退出码保持为 3。
 		ResultMode: executor.ResultModeDevPro,
 	})
@@ -543,6 +560,7 @@ func normalizeTaskIDs(listID, sliceID string) (string, string, error) {
 
 // dispatchPlan 是校验通过的受理参数；预留与启动阶段只读它，不再重复解析请求。
 type dispatchPlan struct {
+	selection    *taskSelection
 	project      string
 	tier         string
 	modelSource  string
@@ -565,18 +583,55 @@ type dispatchPlan struct {
 	resultSchema string
 }
 
-// submitRequest 是包内统一的受理入口：校验参数、预留运行记录，并按队列上限决定
-// 立即启动还是排队。返回时任务已持久化，执行在后台进行。原样返回提交记录与是否新建。
+// submitRequest 在读取可变的清单、文件和选型依据之前查重。排队与立即执行共享一次受理。
 func (s *dispatchService) submitRequest(ctx context.Context, req dispatchRequest) (api.DispatchRecord, bool, error) {
+	req.RequestID = strings.TrimSpace(req.RequestID)
+	if req.RequestID != "" {
+		if err := validateRequestID(req.RequestID); err != nil {
+			return api.DispatchRecord{}, false, err
+		}
+	}
+	project, err := store.NormalizePath(strings.TrimSpace(req.Project))
+	if err != nil || strings.TrimSpace(req.Project) == "" {
+		return api.DispatchRecord{}, false, rpc.InvalidParams("工作区路径无效")
+	}
+	req.Project = project
+	req.Origin = req.normalizeOrigin()
+	req.Metadata, err = normalizeTaskMetadata(req.Metadata)
+	if err != nil {
+		return api.DispatchRecord{}, false, err
+	}
+	fingerprint, err := requestFingerprint(req)
+	if err != nil {
+		return api.DispatchRecord{}, false, rpc.InvalidParams(err.Error())
+	}
+	// 直至事务提交都持有受理锁，避免同键并发时重复求值或超出队列上限。
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if req.RequestID != "" {
+		prev, err := s.findByRequestKey(ctx, project, req.RequestID)
+		if err == nil {
+			return s.replayDispatch(ctx, prev, fingerprint)
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return api.DispatchRecord{}, false, mapStoreError(err)
+		}
+	}
 	plan, err := s.validateRequest(ctx, req)
 	if err != nil {
 		return api.DispatchRecord{}, false, err
 	}
-	return s.reserveAndStart(ctx, plan, req)
+	return s.reserveAndStart(ctx, plan, req, fingerprint)
 }
 
-// validateRequest 只做参数校验与规范化，不写任何持久化状态。
-// 校验通过返回受理计划，失败返回带 RPC 错误码的错误；普通任务不要求清单与切片。
+func (s *dispatchService) replayDispatch(ctx context.Context, prev store.Dispatch, fingerprint string) (api.DispatchRecord, bool, error) {
+	if prev.RequestFingerprint != fingerprint {
+		return api.DispatchRecord{}, false, rpc.Conflict(fmt.Sprintf("请求键 %s 已用于不同参数的下发", prev.RequestID))
+	}
+	out, err := s.dispatchWithDecision(ctx, prev)
+	return out, false, err
+}
+
 func (s *dispatchService) validateRequest(ctx context.Context, req dispatchRequest) (dispatchPlan, error) {
 	s.mu.Lock()
 	stopped := s.stopped
@@ -584,17 +639,30 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 	if stopped {
 		return dispatchPlan{}, rpc.InternalError("服务正在关闭，不接受新的下发")
 	}
-	if strings.TrimSpace(req.Project) == "" {
-		return dispatchPlan{}, rpc.InvalidParams("project 不能为空")
+	if err := validateSelectionRequest(req); err != nil {
+		return dispatchPlan{}, err
 	}
 	project, err := normalizeWorkspace(req.Project)
 	if err != nil {
 		return dispatchPlan{}, err
 	}
-
+	if id := strings.TrimSpace(req.TaskID); id != "" {
+		if old := strings.TrimSpace(req.SliceID); old != "" && old != id {
+			return dispatchPlan{}, rpc.InvalidParams("taskId 与 sliceId 不一致")
+		}
+		req.SliceID = id
+	}
 	prompt := req.Prompt
-	if strings.TrimSpace(prompt) == "" {
-		return dispatchPlan{}, rpc.InvalidParams("下发 prompt 不能为空")
+	if req.legacyPrompt {
+		prompt, err = composePrompt(project, req.PromptFile)
+		if err != nil {
+			return dispatchPlan{}, err
+		}
+	} else if req.PromptFile != "" || strings.TrimSpace(prompt) == "" {
+		prompt, err = resolveTaskPrompt(project, prompt, req.PromptFile)
+		if err != nil {
+			return dispatchPlan{}, err
+		}
 	}
 	if utf8.RuneCountInString(prompt) > api.TaskMaxPromptLen {
 		return dispatchPlan{}, rpc.InvalidParams(fmt.Sprintf("prompt 超过 %d 字上限", api.TaskMaxPromptLen))
@@ -613,77 +681,6 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 	if utf8.RuneCountInString(title) > api.TaskMaxTitleLen {
 		return dispatchPlan{}, rpc.InvalidParams(fmt.Sprintf("title 超过 %d 字上限", api.TaskMaxTitleLen))
 	}
-	if title == "" && listID != "" && sliceID != "" {
-		title = findSliceTitle(project, listID, sliceID)
-	}
-	if title == "" {
-		if sliceID != "" {
-			title = sliceID
-		} else {
-			title = defaultTaskTitle(prompt)
-		}
-	}
-
-	cfg := s.d.cfg.Get()
-	executorName := req.executorName()
-
-	var (
-		tier        string
-		modelSource string
-		modelID     string
-		reasoning   string
-		coord       string
-		tpl         executor.Template
-	)
-	if req.isExternal() {
-		// 外部执行器独立解析执行坐标，不要求本机 tiers 存在同名档位。
-		extPlan, extErr := resolveExternalPlan(ctx, s.d.executors, executorName, project, listID, sliceID, req)
-		if extErr != nil {
-			return dispatchPlan{}, extErr
-		}
-		tpl = extPlan.template
-		coord = extPlan.coord
-		tier = extPlan.tier
-		modelID = extPlan.modelID
-		reasoning = extPlan.reasoning
-	} else {
-		tier = strings.TrimSpace(req.Tier)
-		modelSource = strings.TrimSpace(req.ModelSource)
-		modelID = strings.TrimSpace(req.ModelID)
-		reasoning = strings.TrimSpace(req.Reasoning)
-		if modelSource == "" && modelID == "" {
-			if tier == "" {
-				tier = cfg.LLM.DefaultTier
-			}
-			if _, ok := cfg.Tiers[tier]; !ok {
-				return dispatchPlan{}, rpc.TierUnavailable(fmt.Sprintf("档位 %q 未在配置 tiers 中定义", tier))
-			}
-		} else {
-			if tier != "" {
-				return dispatchPlan{}, rpc.InvalidParams("tier 与 modelSource/modelId 只能二选一")
-			}
-			normalizedSource, normalizedID, normalizedReasoning, coordErr := normalizeModelCoordinate(modelSource, modelID, reasoning)
-			if coordErr != nil {
-				return dispatchPlan{}, coordErr
-			}
-			modelSource, modelID, reasoning = normalizedSource, normalizedID, normalizedReasoning
-		}
-
-		coord = strings.TrimSpace(req.Coord)
-		if utf8.RuneCountInString(coord) > api.TaskMaxCoordLen {
-			return dispatchPlan{}, rpc.InvalidParams(fmt.Sprintf("coord 超过 %d 字上限", api.TaskMaxCoordLen))
-		}
-		// 整段下发坐标为空时取切片清单中的执行坐标，与表 5-2 的约定一致；普通任务保持空串。
-		if coord == "" && listID != "" && sliceID != "" {
-			coord = findSliceCoord(project, listID, sliceID)
-		}
-
-		// self 执行器在受理前确认模型可用：无效模型不产生运行记录，也不静默换档。
-		if _, modelErr := s.sessions.resolveTaskModel(tier, modelSource, modelID, reasoning); modelErr != nil {
-			return dispatchPlan{}, modelErr
-		}
-	}
-
 	if req.TimeoutSec < 0 || req.TimeoutSec > api.TaskMaxTimeoutSec {
 		return dispatchPlan{}, rpc.InvalidParams(fmt.Sprintf("timeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxTimeoutSec, req.TimeoutSec))
 	}
@@ -693,11 +690,7 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 		timeout = time.Duration(req.TimeoutSec) * time.Second
 	}
 
-	metadata, err := normalizeTaskMetadata(req.Metadata)
-	if err != nil {
-		return dispatchPlan{}, err
-	}
-	metadata, err = attachSourceSessionMetadata(metadata, req.SourceSessionID)
+	metadata, err := attachSourceSessionMetadata(req.Metadata, req.SourceSessionID)
 	if err != nil {
 		return dispatchPlan{}, err
 	}
@@ -709,28 +702,19 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 		}
 	}
 
-	return dispatchPlan{
-		project:      project,
-		tier:         tier,
-		modelSource:  modelSource,
-		modelID:      modelID,
-		reasoning:    reasoning,
-		title:        title,
-		listID:       listID,
-		sliceID:      sliceID,
-		prompt:       prompt,
-		executor:     executorName,
-		origin:       req.normalizeOrigin(),
-		coord:        coord,
-		metadata:     metadata,
-		template:     tpl,
-		logFormat:    logFormatOf(tpl, req.isExternal()),
+	plan := dispatchPlan{
+		project: project, title: title, listID: listID, sliceID: sliceID, prompt: prompt,
+		origin: req.Origin, metadata: metadata,
 		timeout:      timeout,
 		timeoutSet:   timeoutExplicit,
 		contract:     contract,
 		resultMode:   contract.Mode(),
 		resultSchema: contractResultSchema(contract),
-	}, nil
+	}
+	if err := s.selectTask(ctx, &plan, req); err != nil {
+		return dispatchPlan{}, err
+	}
+	return plan, nil
 }
 
 // defaultTaskTitle 由提示词首行生成普通任务的缺省标题，超长截断。
@@ -770,6 +754,9 @@ func normalizeTaskMetadata(raw string) (string, error) {
 	if err := json.Unmarshal(buf.Bytes(), &obj); err != nil {
 		return "", rpc.InvalidParams("metadata 必须是 JSON 对象")
 	}
+	if err := rejectSelectionMetadata([]byte(text)); err != nil {
+		return "", err
+	}
 	for k := range obj {
 		if isReservedTaskMetadataKey(k) {
 			return "", rpc.InvalidParams(fmt.Sprintf("metadata 不允许包含受保护字段 %q", k))
@@ -778,37 +765,9 @@ func normalizeTaskMetadata(raw string) (string, error) {
 	return buf.String(), nil
 }
 
-// reserveAndStart 在持久化锁内完成幂等键判定、序号分配与运行记录写入，
-// 写入成功后才创建实际执行：同一请求键只产生一个 runId，同键异参返回冲突。
-func (s *dispatchService) reserveAndStart(ctx context.Context, plan dispatchPlan, req dispatchRequest) (api.DispatchRecord, bool, error) {
-	requestID := strings.TrimSpace(req.RequestID)
-	if requestID != "" {
-		if err := validateRequestID(requestID); err != nil {
-			return api.DispatchRecord{}, false, err
-		}
-	}
-	fingerprint, err := requestFingerprint(plan, requestID)
-	if err != nil {
-		return api.DispatchRecord{}, false, rpc.InternalError(err.Error())
-	}
-
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-
-	// 幂等键回执先查：同键同参返回已有运行，不新建也不重启。
-	if requestID != "" {
-		prev, getErr := s.findByRequestKey(ctx, plan.project, requestID)
-		switch {
-		case getErr == nil:
-			if prev.RequestFingerprint != fingerprint {
-				return api.DispatchRecord{}, false, rpc.Conflict(fmt.Sprintf("请求键 %s 已用于不同参数的下发", requestID))
-			}
-			return toDispatchRecord(prev, readResultJSON(prev.ResultPath)), false, nil
-		case !errors.Is(getErr, store.ErrNotFound):
-			return api.DispatchRecord{}, false, mapStoreError(getErr)
-		}
-	}
-
+// reserveAndStart 由持有 persistMu 的受理入口调用，事务提交后才能创建执行句柄。
+func (s *dispatchService) reserveAndStart(ctx context.Context, plan dispatchPlan, req dispatchRequest, fingerprint string) (api.DispatchRecord, bool, error) {
+	requestID := req.RequestID
 	// 队列上限只约束已受理未终结的运行；未配置上限时不排队，直接进入运行态。
 	maxConcurrent := s.d.cfg.Get().Dispatch.MaxConcurrent
 	initialStatus := store.DispatchStatusRunning
@@ -843,7 +802,7 @@ func (s *dispatchService) reserveAndStart(ctx context.Context, plan dispatchPlan
 	if plan.timeoutSet {
 		timeoutSec = int(plan.timeout / time.Second)
 	}
-	rec, created, createErr := s.d.dispatches.CreateTask(ctx, store.Dispatch{
+	rec := store.Dispatch{
 		RunID:              runID,
 		TaskKey:            taskKey,
 		WorkspacePath:      plan.project,
@@ -869,37 +828,30 @@ func (s *dispatchService) reserveAndStart(ctx context.Context, plan dispatchPlan
 		ModelSource:        plan.modelSource,
 		ModelID:            plan.modelID,
 		Reasoning:          plan.reasoning,
-	})
-	if createErr != nil {
-		if errors.Is(createErr, store.ErrConflict) {
-			// 事务内查重与唯一索引双保险：并发同键请求到这里时改走回执。
+	}
+	if err := s.persistSelection(ctx, &rec, plan.selection); err != nil {
+		if requestID != "" {
 			if prev, findErr := s.findByRequestKey(ctx, plan.project, requestID); findErr == nil {
-				if prev.RequestFingerprint != fingerprint {
-					return api.DispatchRecord{}, false, rpc.Conflict(fmt.Sprintf("请求键 %s 已用于不同参数的下发", requestID))
-				}
-				return toDispatchRecord(prev, readResultJSON(prev.ResultPath)), false, nil
+				return s.replayDispatch(ctx, prev, fingerprint)
 			}
-			return api.DispatchRecord{}, false, rpc.Conflict(createErr.Error())
 		}
-		return api.DispatchRecord{}, false, mapStoreError(createErr)
+		return api.DispatchRecord{}, false, mapStoreError(err)
 	}
-	if !created {
-		return toDispatchRecord(rec, readResultJSON(rec.ResultPath)), false, nil
-	}
-
+	out := toDispatchRecord(rec, nil)
+	plan.selection.frozen.attach(&out)
 	s.publishTaskUpdated(rec)
 	if rec.Status == store.DispatchStatusQueued {
 		// 排队项不创建执行，只计数并等待前序运行回收后推进。
 		s.notifyStatus()
-		return toDispatchRecord(rec, nil), true, nil
+		return out, true, nil
 	}
 
-	startErr := s.startReservedRun(ctx, rec, plan, req)
+	startErr := s.startReservedRun(ctx, rec, plan)
 	if startErr != nil {
 		return api.DispatchRecord{}, true, startErr
 	}
 	s.notifyStatus()
-	return toDispatchRecord(rec, nil), true, nil
+	return out, true, nil
 }
 
 // validateRequestID 按协议校验请求键：只接受约定字符集，拒绝重复参数绕过与非法值。
@@ -918,44 +870,13 @@ func (s *dispatchService) findByRequestKey(ctx context.Context, workspacePath, r
 	return s.d.dispatches.GetByRequestID(ctx, workspacePath, requestID)
 }
 
-// requestFingerprint 计算受理参数的稳定摘要：请求键本身不参与，其余影响执行的字段全部参与。
-func requestFingerprint(plan dispatchPlan, requestID string) (string, error) {
-	payload := struct {
-		WorkspacePath string `json:"workspacePath"`
-		ListID        string `json:"listId"`
-		SliceID       string `json:"sliceId"`
-		Title         string `json:"title"`
-		Tier          string `json:"tier"`
-		ModelSource   string `json:"modelSource"`
-		ModelID       string `json:"modelId"`
-		Reasoning     string `json:"reasoning"`
-		Executor      string `json:"executor"`
-		Coord         string `json:"coord"`
-		Prompt        string `json:"prompt"`
-		TimeoutSec    int64  `json:"timeoutSec"`
-		Metadata      string `json:"metadata"`
-		ResultMode    string `json:"resultMode"`
-		ResultSchema  string `json:"resultSchema"`
-		RequestID     string `json:"requestId"`
-	}{
-		WorkspacePath: strings.ToLower(plan.project),
-		ListID:        plan.listID,
-		SliceID:       plan.sliceID,
-		Title:         plan.title,
-		Tier:          plan.tier,
-		ModelSource:   plan.modelSource,
-		ModelID:       plan.modelID,
-		Reasoning:     plan.reasoning,
-		Executor:      plan.executor,
-		Coord:         plan.coord,
-		Prompt:        plan.prompt,
-		TimeoutSec:    int64(plan.timeout / time.Second),
-		Metadata:      plan.metadata,
-		ResultMode:    plan.resultMode,
-		ResultSchema:  plan.resultSchema,
-		RequestID:     requestID,
-	}
-	raw, err := json.Marshal(payload)
+// requestFingerprint 只使用提交时的输入。目录、文件内容和服务端推导值可能在重试前改变。
+func requestFingerprint(req dispatchRequest) (string, error) {
+	req.Project = strings.ToLower(req.Project)
+	raw, err := json.Marshal(struct {
+		dispatchRequest
+		Manual *desktopChoice
+	}{req, req.manual})
 	if err != nil {
 		return "", err
 	}
@@ -973,6 +894,7 @@ func dispatchFileStem(sliceID, runID string) string {
 
 // dispatchStartParams 是启动一次下发的内部参数集合，供 startRun 分流到 self 或外部执行器。
 type dispatchStartParams struct {
+	taskKey     string
 	project     string
 	tier        string
 	modelSource string
@@ -996,10 +918,11 @@ type dispatchStartParams struct {
 }
 
 // startReservedRun 在运行记录已持久化后创建实际执行：先登记运行态，再按执行器类型启动。
-func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispatch, plan dispatchPlan, req dispatchRequest) error {
+func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispatch, plan dispatchPlan) error {
 	now := time.Now()
 	run := &dispatchRun{
 		runID:          rec.RunID,
+		workspacePath:  rec.WorkspacePath,
 		timeout:        plan.timeout,
 		logPath:        rec.LogPath,
 		resultPath:     rec.ResultPath,
@@ -1009,18 +932,18 @@ func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispat
 	}
 	// 外部执行器由 RunExternal 自己打开日志文件并逐行追加，此处只给 self 路径预建句柄，
 	// 避免两个句柄同时写同一文件造成内容交错。
-	if !req.isExternal() {
+	if plan.executor == dispatchExecutorSelf {
+		if plan.selection != nil {
+			run.selected = plan.selection.frozen.Selected
+			tier, err := selfTierName(plan.tier, plan.coord)
+			if err != nil {
+				return s.failReserved(rec, err)
+			}
+			plan.tier = tier
+		}
 		logFile, openErr := os.OpenFile(rec.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			// 执行未能创建：把已预留的记录条件更新为失败，不让它永远停留在运行态。
-			_, _, _ = s.d.dispatches.FinishIfActive(context.Background(), rec.RunID, store.DispatchFinish{
-				Status:       store.DispatchStatusFailed,
-				ExitCode:     dispatchExitAbnormal,
-				ErrorMessage: fmt.Sprintf("创建下发日志失败：%v", openErr),
-				FinishedAt:   time.Now().UnixMilli(),
-			})
-			s.notifyWaiters(rec.RunID)
-			return rpc.InternalError(fmt.Sprintf("创建下发日志失败：%v", openErr))
+			return s.failReserved(rec, rpc.InternalError(fmt.Sprintf("创建下发日志失败：%v", openErr)))
 		}
 		run.logFile = logFile
 	}
@@ -1029,26 +952,19 @@ func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispat
 	// 取消原因由 attach 在运行句柄就绪后补发，不会丢失。
 	if err := s.registerRun(run); err != nil {
 		run.closeLog()
-		return err
+		return s.failReserved(rec, err)
 	}
 	fail := func(cause error) error {
-		s.releaseRun(rec.RunID)
+		defer s.releaseRun(rec.RunID)
 		s.logs.closeStream(run.currentStreamID())
 		run.closeLog()
 		close(run.done)
-		_, _, _ = s.d.dispatches.FinishIfActive(context.Background(), rec.RunID, store.DispatchFinish{
-			Status:       store.DispatchStatusFailed,
-			ExitCode:     dispatchExitAbnormal,
-			ErrorMessage: cause.Error(),
-			FinishedAt:   time.Now().UnixMilli(),
-		})
-		s.notifyWaiters(rec.RunID)
-		s.triggerQueued(rec.WorkspacePath)
-		return cause
+		return s.failReserved(rec, cause)
 	}
 
-	started, startErr := s.startRun(ctx, run, dispatchStartParams{
+	_, startErr := s.startRun(ctx, run, dispatchStartParams{
 		project:         plan.project,
+		taskKey:         rec.TaskKey,
 		tier:            plan.tier,
 		modelSource:     plan.modelSource,
 		modelID:         plan.modelID,
@@ -1070,9 +986,6 @@ func (s *dispatchService) startReservedRun(ctx context.Context, rec store.Dispat
 	if startErr != nil {
 		return fail(startErr)
 	}
-	run.mu.Lock()
-	run.record = started
-	run.mu.Unlock()
 	s.publishUpdated(rec.RunID)
 	return nil
 }
@@ -1104,37 +1017,47 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 		resultMode:   activated.ResultMode,
 		resultSchema: activated.ResultSchema,
 	}
-	if contract, contractErr := taskExecutorContract(activated); contractErr == nil {
-		plan.contract = contract
+	plan.contract, err = taskExecutorContract(activated)
+	if err != nil {
+		return s.failReserved(activated, err)
 	}
 	plan.timeout = time.Duration(api.DefaultDispatchTimeoutSec) * time.Second
 	plan.timeoutSet = activated.TimeoutSec > 0
-	if activated.TimeoutSec > 0 {
+	if plan.timeoutSet {
 		plan.timeout = time.Duration(activated.TimeoutSec) * time.Second
 	}
-	if activated.Executor != dispatchExecutorSelf && activated.Executor != "" {
-		found, foundOK, lookupErr := executor.LookupTemplate(ctx, s.d.executors, activated.Executor)
-		if lookupErr != nil {
-			s.logger.Warn("查询执行器模板失败", "executor", activated.Executor, "err", lookupErr)
-		}
-		if foundOK {
-			plan.template = found
-			plan.logFormat = logFormatOf(found, true)
-			if tplTimeout := externalIdleTimeout(found); tplTimeout > 0 && !plan.timeoutSet {
-				plan.timeout = tplTimeout
-			}
-		} else {
-			plan.logFormat = logwatch.FormatAuto
-		}
-	} else {
-		plan.logFormat = logwatch.FormatMyAgent
+	frozen, err := s.readSelection(ctx, activated.RunID)
+	if err != nil {
+		return s.failReserved(activated, err)
 	}
-	req := dispatchRequest{Executor: activated.Executor}
-	if err := s.startReservedRun(ctx, activated, plan, req); err != nil {
-		s.logger.Warn("推进排队任务失败", "run", rec.RunID, "err", err)
-		return err
+	if key := frozen.Selected; key != nil {
+		if key.Executor != plan.executor || key.TierName != plan.tier || key.Coord != plan.coord ||
+			key.ModelID != plan.modelID || key.Reasoning != plan.reasoning {
+			return s.failReserved(activated, rpc.InternalError("排队记录与受理决策不一致"))
+		}
+		plan.selection = &taskSelection{frozen: frozen}
+	} else if plan.executor == "" {
+		// 兼容未记录执行器名称的旧排队项。
+		plan.executor = dispatchExecutorSelf
+	}
+	if plan.executor != dispatchExecutorSelf {
+		tpl, found, err := executor.LookupTemplate(ctx, s.d.executors, plan.executor)
+		if err != nil || !found {
+			return s.failReserved(activated, rpc.TierUnavailable("排队任务的执行器模板不可用："+plan.executor))
+		}
+		if frozen.TemplateHash != "" && frozen.TemplateHash != externalTemplateHash(tpl) {
+			return s.failReserved(activated, rpc.TierUnavailable("排队任务的执行器模板已变更："+plan.executor))
+		}
+		plan.template = tpl
+	}
+	plan.logFormat = logFormatOf(plan.template, plan.executor != dispatchExecutorSelf)
+	if err := s.syncArchiveStatus(ctx, activated.RunID); err != nil {
+		return s.failReserved(activated, err)
 	}
 	s.publishTaskUpdated(activated)
+	if err := s.startReservedRun(ctx, activated, plan); err != nil {
+		return err
+	}
 	s.notifyStatus()
 	return nil
 }
@@ -1175,7 +1098,7 @@ func (s *dispatchService) startSelfRun(ctx context.Context, run *dispatchRun, p 
 		ModelID:       p.modelID,
 		Reasoning:     p.reasoning,
 		Title:         p.title,
-		TaskID:        dispatchTaskKey(p.project, p.listID, p.sliceID),
+		TaskID:        p.taskKey,
 		Prompt:        p.prompt,
 		Contract:      p.contract,
 		OnActivity: func(sig activitySignal) {
@@ -1274,9 +1197,11 @@ func (s *dispatchService) startExternalRun(ctx context.Context, run *dispatchRun
 		defer close(run.done)
 		defer cancel()
 		outcome, runErr := executor.RunExternal(runState, executor.ExternalRequest{
-			Kind:         executor.ExternalKind(p.executor),
+			Kind: executor.ExternalKind(p.executor),
+			// 使用准备提示词与结果契约时已核对的模板，仓库仍供 WSL 查找内层程序。
+			Template:     (*store.ExecutorTemplateConfig)(&p.template),
 			Templates:    s.d.executors,
-			Coord:        p.coord,
+			Coord:        externalArguments(p.executor, p.coord),
 			ProjectDir:   p.project,
 			Prompt:       preparedPrompt,
 			SchemaPath:   schemaPath,
@@ -1446,6 +1371,7 @@ func (s *dispatchService) cancelRun(ctx context.Context, runID string) (api.Disp
 
 // submitExternalOrSelf 提交一次下发（prompt 已就绪），供 dispatch 原生工具的后端适配使用。
 func (s *dispatchService) submitExternalOrSelf(ctx context.Context, req dispatchRequest) (api.DispatchRecord, error) {
+	req.manual = nil
 	rec, _, err := s.submitRequest(ctx, req)
 	return rec, err
 }
@@ -1483,6 +1409,9 @@ func (s *dispatchService) cancel(ctx context.Context, p api.DispatchCancelParams
 	if runID == "" {
 		return api.DispatchRecord{}, rpc.InvalidParams("runId 不能为空")
 	}
+	// 从排队转为运行到句柄登记之间不能按排队项取消，否则已终结的任务仍会启动。
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	run := s.runs[runID]
 	s.mu.Unlock()
@@ -1513,9 +1442,9 @@ func (s *dispatchService) cancel(ctx context.Context, p api.DispatchCancelParams
 				})
 				s.notifyStatus()
 			}
-			return toDispatchRecord(cancelled, readResultJSON(cancelled.ResultPath)), nil
+			return s.dispatchWithDecision(ctx, cancelled)
 		}
-		return toDispatchRecord(rec, readResultJSON(rec.ResultPath)), nil
+		return s.dispatchWithDecision(ctx, rec)
 	}
 
 	run.cancelHandle(dispatchReasonCancelled)
@@ -1523,7 +1452,7 @@ func (s *dispatchService) cancel(ctx context.Context, p api.DispatchCancelParams
 	if err != nil {
 		return api.DispatchRecord{}, mapDispatchGetError(err, runID)
 	}
-	return toDispatchRecord(rec, readResultJSON(rec.ResultPath)), nil
+	return s.dispatchWithDecision(ctx, rec)
 }
 
 // list 按工作目录倒序返回下发记录。
@@ -1556,7 +1485,7 @@ func (s *dispatchService) get(ctx context.Context, p api.DispatchGetParams) (api
 	if err != nil {
 		return api.DispatchRecord{}, mapDispatchGetError(err, runID)
 	}
-	return toDispatchRecord(rec, readResultJSON(rec.ResultPath)), nil
+	return s.dispatchWithDecision(ctx, rec)
 }
 
 // appendEvent 把一条会话事件写入下发日志并直推给日志跟随流。
@@ -1662,7 +1591,7 @@ func (s *dispatchService) finishRun(run *dispatchRun, finish store.DispatchFinis
 		run.closeLog()
 		s.releaseRun(run.runID)
 		s.notifyWaiters(run.runID)
-		s.triggerQueued(run.record.WorkspacePath)
+		s.triggerQueued(run.workspacePath)
 		s.notifyStatus()
 		return
 	}
@@ -1675,6 +1604,7 @@ func (s *dispatchService) finishRun(run *dispatchRun, finish store.DispatchFinis
 		s.notifyStatus()
 		return
 	}
+	s.publishTaskUpdated(rec)
 	// 日志流不随下发收尾关闭：内存直推流不启后台协程，保留登记可让日志窗口在任务结束后
 	// 继续 logwatch.tail 读完整缓冲；由客户端显式 logwatch.close 或服务 Stop 统一释放。
 	// 登记表在终态事件广播前撤销：WIP 计数与状态栏随之立刻回落。
@@ -1718,6 +1648,9 @@ func (s *dispatchService) publishTaskFinished(rec store.Dispatch, finish store.D
 
 // publishTaskUpdated 发布 task.updated，携带最新任务记录。
 func (s *dispatchService) publishTaskUpdated(rec store.Dispatch) {
+	if !api.TaskStatusActive(rec.Status) {
+		s.archiveFinished(rec.RunID)
+	}
 	s.d.bus.Publish(api.TopicTaskUpdated, api.TaskUpdatedEvent{
 		Record: toTaskRecord(rec, nil, false),
 	})
