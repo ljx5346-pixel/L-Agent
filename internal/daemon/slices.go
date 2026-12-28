@@ -28,7 +28,7 @@ const (
 	sliceTitleLimit = 24
 )
 
-// 切片清单表格与委派详情索引的列名，用于按表头定位列而非依赖固定列序。
+// 切片清单（旧格式）与任务清单（新格式）的表格与委派详情索引列名，按表头定位列而非依赖固定列序。
 const (
 	colSliceID      = "编号"
 	colOrder        = "执行序"
@@ -45,6 +45,20 @@ const (
 	colDetailFile   = "详情文件"
 	listIDPrefix    = "**切片清单编号：**"
 	statusPlacehold = "—"
+)
+
+// 新格式（任务清单）的列名与清单编号前缀，与旧格式并列支持。
+const (
+	colTaskID         = "任务编号"
+	colTaskDesc       = "任务描述"
+	colTaskDetailFile = "任务详情文件"
+	listIDPrefixTask  = "**任务清单编号：**"
+)
+
+// 清单文件前缀：旧格式为 切片清单-，新格式为 任务清单-。
+const (
+	sliceListPrefixOld = "切片清单-"
+	sliceListPrefixNew = "任务清单-"
 )
 
 // sliceRow 是切片流水表中的一行。
@@ -274,9 +288,17 @@ func addSliceSignature(out map[string]int64, dir, prefix string) {
 	}
 }
 
-// isSliceListName 判断文件名是否符合 切片清单-*.md。
+// isSliceListName 判断文件名是否符合 切片清单-*.md（旧格式）或 任务清单-*.md（新格式）。
 func isSliceListName(name string) bool {
-	return strings.HasPrefix(name, "切片清单-") && strings.HasSuffix(strings.ToLower(name), ".md")
+	if !strings.HasSuffix(strings.ToLower(name), ".md") {
+		return false
+	}
+	return strings.HasPrefix(name, sliceListPrefixOld) || strings.HasPrefix(name, sliceListPrefixNew)
+}
+
+// isNewSliceListName 判断文件名是否为新格式的任务清单。
+func isNewSliceListName(name string) bool {
+	return strings.HasPrefix(name, sliceListPrefixNew)
 }
 
 // loadSliceLists 读取并解析工作目录下的全部切片清单，按文件名排序返回。
@@ -308,7 +330,7 @@ func loadSliceLists(wsPath string) ([]sliceListDoc, error) {
 		}
 		docs = append(docs, parseSliceList(name, path, string(raw)))
 	}
-	return docs, nil
+	return dedupeSliceLists(docs), nil
 }
 
 // loadArchivedSliceLists 读取 Document/归档/<批次>/ 下的切片清单，按批次目录名（带时间戳）升序。
@@ -349,20 +371,56 @@ func loadArchivedSliceLists(wsPath string) []sliceListDoc {
 	return docs
 }
 
-// loadAllSliceLists 返回已归档清单（在前）与进行中清单（在后）。
+// loadAllSliceLists 返回已归档清单（在前）与进行中清单（在后），并按清单编号去重。
 func loadAllSliceLists(wsPath string) ([]sliceListDoc, error) {
 	active, err := loadSliceLists(wsPath)
-	return append(loadArchivedSliceLists(wsPath), active...), err
+	return dedupeSliceLists(append(loadArchivedSliceLists(wsPath), active...)), err
 }
 
-// parseSliceList 解析一份切片清单：清单编号、切片流水表与委派详情索引。
+// sliceListRank 返回清单的优先级档位：进行中高于已归档，同位置新格式高于旧格式。
+func sliceListRank(doc sliceListDoc) int {
+	rank := 0
+	if !doc.archived {
+		rank += 2
+	}
+	if isNewSliceListName(doc.fileName) {
+		rank += 1
+	}
+	return rank
+}
+
+// dedupeSliceLists 按清单编号去重：同一编号只保留最高优先档位内的清单，其余候选项丢弃。
+// 没有清单编号的清单无法判断是否重复，原样保留。
+func dedupeSliceLists(docs []sliceListDoc) []sliceListDoc {
+	best := make(map[string]int, len(docs))
+	for _, doc := range docs {
+		id := strings.TrimSpace(doc.listID)
+		if id == "" {
+			continue
+		}
+		if rank := sliceListRank(doc); rank > best[id] {
+			best[id] = rank
+		}
+	}
+	out := make([]sliceListDoc, 0, len(docs))
+	for _, doc := range docs {
+		id := strings.TrimSpace(doc.listID)
+		if id != "" && sliceListRank(doc) < best[id] {
+			continue
+		}
+		out = append(out, doc)
+	}
+	return out
+}
+
+// parseSliceList 解析一份清单：清单编号、流水表与委派详情索引，同时兼容旧切片清单与新任务清单的表头。
 func parseSliceList(fileName, filePath, content string) sliceListDoc {
 	doc := sliceListDoc{fileName: fileName, filePath: filePath, details: make(map[string]string)}
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 
 	for _, line := range lines {
-		if idx := strings.Index(line, listIDPrefix); idx >= 0 {
-			doc.listID = strings.Trim(strings.TrimSpace(line[idx+len(listIDPrefix):]), "`* ")
+		if id, ok := parseListID(line); ok {
+			doc.listID = id
 			break
 		}
 	}
@@ -370,12 +428,12 @@ func parseSliceList(fileName, filePath, content string) sliceListDoc {
 	baseDir := filepath.Dir(filePath)
 	for _, table := range parseTables(lines) {
 		switch {
-		case table.hasColumns(colSliceID, colDescription):
+		case table.taskIDColumn() >= 0 && table.taskDescColumn() >= 0:
 			doc.slices = append(doc.slices, table.sliceRows()...)
-		case table.hasColumns(colSliceID, colDetailFile):
+		case table.taskIDColumn() >= 0 && table.detailColumn() >= 0:
 			for _, row := range table.rows {
-				id := row[table.column(colSliceID)]
-				rel := row[table.column(colDetailFile)]
+				id := cellAt(row, table.taskIDColumn())
+				rel := cellAt(row, table.detailColumn())
 				if id == "" || rel == "" {
 					continue
 				}
@@ -386,25 +444,65 @@ func parseSliceList(fileName, filePath, content string) sliceListDoc {
 	return doc
 }
 
+// parseListID 从一行文本中取清单编号，兼容 切片清单编号 与 任务清单编号 两种前缀。
+func parseListID(line string) (string, bool) {
+	for _, prefix := range []string{listIDPrefix, listIDPrefixTask} {
+		if idx := strings.Index(line, prefix); idx >= 0 {
+			return strings.Trim(strings.TrimSpace(line[idx+len(prefix):]), "`* "), true
+		}
+	}
+	return "", false
+}
+
+// cellAt 取表格行中指定列的值，越界或列不存在时返回空串。
+func cellAt(row []string, i int) string {
+	if i < 0 || i >= len(row) {
+		return ""
+	}
+	return row[i]
+}
+
+// taskIDColumn 返回编号列的下标，兼容 编号 与 任务编号。
+func (t mdTable) taskIDColumn() int {
+	return firstColumn(t, colSliceID, colTaskID)
+}
+
+// taskDescColumn 返回描述列的下标，兼容 切片描述 与 任务描述。
+func (t mdTable) taskDescColumn() int {
+	return firstColumn(t, colDescription, colTaskDesc)
+}
+
+// detailColumn 返回详情文件列的下标，兼容 详情文件 与 任务详情文件。
+func (t mdTable) detailColumn() int {
+	return firstColumn(t, colDetailFile, colTaskDetailFile)
+}
+
+// firstColumn 按给定列名顺序返回首个存在的列下标，全部不存在时返回 -1。
+func firstColumn(t mdTable, names ...string) int {
+	for _, name := range names {
+		if i := t.column(name); i >= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
 // sliceRows 把表格数据行转换为切片行。
 func (t mdTable) sliceRows() []sliceRow {
 	out := make([]sliceRow, 0, len(t.rows))
+	idCol, descCol := t.taskIDColumn(), t.taskDescColumn()
 	for _, row := range t.rows {
 		get := func(col string) string {
-			i := t.column(col)
-			if i < 0 || i >= len(row) {
-				return ""
-			}
-			return row[i]
+			return cellAt(row, t.column(col))
 		}
-		id := get(colSliceID)
+		id := cellAt(row, idCol)
 		if id == "" {
 			continue
 		}
 		out = append(out, sliceRow{
 			id:          id,
 			order:       parseOrder(get(colOrder)),
-			description: get(colDescription),
+			description: cellAt(row, descCol),
 			dirStack:    get(colDirStack),
 			fileScope:   get(colFileScope),
 			agent:       get(colAgent),
@@ -446,16 +544,6 @@ func (t mdTable) column(name string) int {
 		}
 	}
 	return -1
-}
-
-// hasColumns 判断表头是否同时包含全部给定列名。
-func (t mdTable) hasColumns(names ...string) bool {
-	for _, name := range names {
-		if t.column(name) < 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // parseTables 从 Markdown 文本中提取全部表格，跳过表头下的分隔行。
