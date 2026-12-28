@@ -159,7 +159,9 @@ func (s *dispatchService) waitTasks(ctx context.Context, p api.TaskWaitParams, s
 				if includeResult {
 					resultJSON = readResultJSON(rec.ResultPath)
 				}
-				completed = append(completed, toTaskRecord(rec, resultJSON, false))
+				item := toTaskRecord(rec, resultJSON, false)
+				s.attachTaskLineage(qctx, &item)
+				completed = append(completed, item)
 			} else {
 				pending = append(pending, toTaskRecord(rec, nil, false))
 			}
@@ -430,10 +432,14 @@ func (s *dispatchService) probeSingleTask(ctx context.Context, rec api.TaskRecor
 	run := s.runs[rec.RunID]
 	s.mu.Unlock()
 	if run == nil {
+		detail := "数据库状态仍为运行中，但服务内存中已无执行句柄（可能已异常终止或写回失败）"
+		if childRec, _, exists, _ := s.findExistingChildRun(ctx, rec.RunID); exists {
+			detail += fmt.Sprintf("；已存在接管运行 %s（%s）", childRec.RunID, childRec.Status)
+		}
 		return api.TaskHealth{
 			State:  api.TaskHealthOrphaned,
 			Phase:  "orphaned",
-			Detail: "数据库状态仍为运行中，但服务内存中已无执行句柄（可能已异常终止或写回失败）",
+			Detail: detail,
 		}
 	}
 
@@ -528,13 +534,17 @@ func (s *dispatchService) probeSingleTask(ctx context.Context, rec api.TaskRecor
 			alive := res.Alive
 			cpuActive := res.CPUActive
 			if !res.Alive {
+				detail := "外部执行器进程树已退出但任务尚未收尾：" + res.Detail
+				if childRec, _, exists, _ := s.findExistingChildRun(ctx, rec.RunID); exists {
+					detail += fmt.Sprintf("；已存在接管运行 %s（%s）", childRec.RunID, childRec.Status)
+				}
 				return api.TaskHealth{
 					State:          api.TaskHealthOrphaned,
 					Phase:          "exited",
 					IdleSec:        idleSec,
 					ProcessAlive:   &alive,
 					LastLogSnippet: snippet,
-					Detail:         "外部执行器进程树已退出但任务尚未收尾：" + res.Detail,
+					Detail:         detail,
 				}
 			}
 			if res.CPUActive {
@@ -608,4 +618,25 @@ func resolveWaitWorkspace(requested string, scope taskWaitScope) (string, error)
 		return "", rpc.InvalidParams(err.Error())
 	}
 	return normReq, nil
+}
+
+// attachTaskLineage 为 task.wait 返回的终态记录补充任务归属与接力链信息，便于下游判定是否需重试/重选。
+func (s *dispatchService) attachTaskLineage(ctx context.Context, item *api.TaskRecord) {
+	if s.d == nil || s.d.db == nil || item == nil || item.RunID == "" {
+		return
+	}
+	frozen, err := s.readSelection(ctx, item.RunID)
+	if err != nil {
+		return
+	}
+	item.TaskUID = frozen.TaskUID
+	item.TaskKind = frozen.TaskKind
+	item.TaskID = item.SliceID
+	item.ParentRunID = frozen.ParentRunID
+	item.Attempt = frozen.Attempt
+	item.SelectionMode = frozen.SelectionMode
+	if frozen.Selected != nil {
+		item.ModelFamily = frozen.Selected.ModelFamily
+		item.ModelVersion = frozen.Selected.Version
+	}
 }
