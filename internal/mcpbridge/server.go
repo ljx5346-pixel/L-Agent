@@ -28,7 +28,7 @@ func Connect() (*rpc.Client, error) {
 	dial := func() (*rpc.Client, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 		defer cancel()
-		return rpc.Dial(ctx, "", api.ClientCLI, 0)
+		return rpc.Dial(ctx, "", api.ClientMCP, 0)
 	}
 	if c, err := dial(); err == nil {
 		return c, nil

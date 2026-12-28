@@ -517,6 +517,41 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	// 同步读取 review_status 与 voided，避免撤回版本在反馈分类时被误标为 reviewed。
+	reviewIDs := make([]string, len(samples))
+	for i, sample := range samples {
+		reviewIDs[i] = sample.ReviewID
+	}
+	rawReviewIDs, err := json.Marshal(reviewIDs)
+	if err != nil {
+		return nil, err
+	}
+	metaRows, err := s.selectionDB.QueryContext(ctx,
+		`SELECT review_id, review_status, voided FROM task_reviews WHERE review_id IN (SELECT value FROM json_each(?))`,
+		string(rawReviewIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer metaRows.Close()
+	type reviewMeta struct {
+		status string
+		voided bool
+	}
+	metas := make(map[string]reviewMeta, len(samples))
+	for metaRows.Next() {
+		var rid, status string
+		var voided int
+		if err := metaRows.Scan(&rid, &status, &voided); err != nil {
+			return nil, err
+		}
+		metas[rid] = reviewMeta{status: status, voided: voided != 0}
+	}
+	if err := metaRows.Err(); err != nil {
+		return nil, err
+	}
 	records := make([]selection.FeedbackRecord, 0, len(samples))
 	for _, sample := range samples {
 		item, found := history[sample.RunID]
@@ -536,13 +571,21 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 		if sample.IsUserCorrection {
 			status = api.ReviewStatusCorrected
 		}
+		voided := false
+		if m, ok := metas[sample.ReviewID]; ok {
+			if m.status != "" {
+				status = m.status
+			}
+			voided = m.voided
+		}
 		item.RunID, item.TaskUID, item.Attempt = sample.RunID, sample.TaskID, sample.Attempt
 		item.RemediationRounds, item.RemediationFilesChanged = sample.RemediationRounds, sample.RemediationFilesChanged
 		item.Review = api.TaskReviewRecord{
 			RunID: sample.RunID, TaskUID: sample.TaskID, ReviewID: sample.ReviewID, Revision: sample.Revision,
 			ReviewStatus: status, Grade: sample.Grade, CountsTowardSample: &sample.CountsTowardSample,
 			ExecutionStatus: sample.ExecutionStatus, DeliveryStatus: sample.DeliveryStatus, Responsibility: sample.Responsibility,
-			Remediation: sample.Remediation, IsUserCorrection: sample.IsUserCorrection, CreatedAt: sample.CreatedAt, SupersededAt: sample.SupersededAt,
+			Remediation: sample.Remediation, IsUserCorrection: sample.IsUserCorrection,
+			Voided: voided, CreatedAt: sample.CreatedAt, SupersededAt: sample.SupersededAt,
 		}
 		// 半衰期按完整天计算，防止同日第三条满权样本因毫秒级衰减被向下取整到两条。修订有效区间仍精确到毫秒。
 		const day = int64(24 * time.Hour / time.Millisecond)

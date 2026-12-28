@@ -76,12 +76,12 @@ type taskReviewInput struct {
 	IdempotencyKey string `json:"idempotencyKey,omitempty" jsonschema:"幂等键；重复回报同一键返回既有记录且不重复加分"`
 	DeliveryStatus string `json:"deliveryStatus,omitempty" jsonschema:"交付状态：done、partial、blocked 或 failed，与执行状态、评价状态相互独立"`
 	// Responsibility 与 Remediation 决定等级推导与是否计入模型能力样本。
-	Responsibility          string                `json:"responsibility,omitempty" jsonschema:"责任归因：model、spec、rate_limit、upstream、cancelled、timeout、tooling 或 unknown"`
+	Responsibility          string                `json:"responsibility,omitempty" jsonschema:"责任归因：model、spec、rate_limit、upstream、cancelled、timeout、tooling 或 unknown；无补救且明确直接验收通过时可省略，明确传 unknown 不计分"`
 	Remediation             string                `json:"remediation,omitempty" jsonschema:"补救动作：none、rework_same_tier、switch_channel、escalate_tier、return_spec、manual_takeover 或 abort"`
-	RemediationRounds       int                   `json:"remediationRounds,omitempty" jsonschema:"主 Agent 补救轮次"`
-	RemediationFilesChanged int                   `json:"remediationFilesChanged,omitempty" jsonschema:"主 Agent 补救改动文件数"`
-	RemediationElapsedSec   float64               `json:"remediationElapsedSec,omitempty" jsonschema:"主 Agent 补救耗时秒数"`
-	ReviewerKind            string                `json:"reviewerKind,omitempty" jsonschema:"评价者类别，省略按 main_agent 处理；user 仅允许用户经桌面或命令行提交，委派会话传入即被拒绝"`
+	RemediationRounds       int                   `json:"remediationRounds,omitempty" jsonschema:"主 Agent 补救轮次（非负整数）"`
+	RemediationFilesChanged int                   `json:"remediationFilesChanged,omitempty" jsonschema:"主 Agent 补救改动文件数（非负整数）"`
+	RemediationElapsedSec   float64               `json:"remediationElapsedSec,omitempty" jsonschema:"主 Agent 补救耗时秒数（非负）"`
+	ReviewerKind            string                `json:"reviewerKind,omitempty" jsonschema:"评价者类别，省略按 main_agent 处理；user 仅允许用户经桌面端提交，MCP 与委派会话传入即被拒绝"`
 	Criteria                []taskReviewCriterion `json:"criteria,omitempty" jsonschema:"验收条目数组，每项含 criterion、passed、evidence、note"`
 	Evidence                *taskReviewEvidence   `json:"evidence,omitempty" jsonschema:"客观验收证据对象，含 buildPassed、testsPassed、verifyCommands、filesChanged、exitCode、elapsedSec、logExcerpt、artifactRefs"`
 	Summary                 string                `json:"summary,omitempty" jsonschema:"验收总结"`
@@ -249,7 +249,7 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_review",
-		Description: "按 runId 提交当前绑定工作区内一次运行的结构化验收评价、修订或撤回，返回含 reviewId、revision、grade、reviewStatus 与 countsTowardSample 的记录。幂等键 idempotencyKey 重复提交返回既有记录且不重复加分；交付状态 deliveryStatus 与执行状态、评价状态相互独立；责任归因 responsibility 与补救动作 remediation 决定等级推导与是否计入模型能力样本；criteria 为验收条目数组、evidence 为客观验收证据对象；void 为 true 时撤回有效评价。委派会话只能提交 main_agent 评价，用户纠正请经桌面或命令行提交。",
+		Description: "按 runId 提交当前绑定工作区内一次运行的结构化验收评价、修订或撤回，返回含 reviewId、revision、grade、reviewStatus 与 countsTowardSample 的记录。幂等键 idempotencyKey 重复提交返回既有记录且不重复加分；交付状态 deliveryStatus 与执行状态、评价状态相互独立；责任归因 responsibility 与补救动作 remediation 决定等级推导与是否计入模型能力样本（无补救且明确直接验收通过时可省略 responsibility，明确传 unknown 不计分）；criteria 为验收条目数组、evidence 为客观验收证据对象；void 为 true 时撤回有效评价。MCP 与委派会话只能提交 main_agent 评价且不可跨会话评价原生会话任务，用户纠正请经桌面端提交。",
 	}, func(ctx context.Context, in taskReviewInput) (any, error) {
 		return handleTaskReview(ctx, c, workspace, in)
 	})
@@ -592,8 +592,11 @@ func handleTaskReview(ctx context.Context, c *rpc.Client, workspace string, in t
 	if len(in.Criteria) > api.TaskMaxReviewCriteria {
 		return nil, rpc.InvalidParams(fmt.Sprintf("criteria 条目超过 %d 条上限", api.TaskMaxReviewCriteria))
 	}
+	if in.RemediationRounds < 0 || in.RemediationFilesChanged < 0 || in.RemediationElapsedSec < 0 {
+		return nil, rpc.InvalidParams("补救轮次、补救改动文件数与补救耗时均不能为负")
+	}
 	// 委派会话与 MCP 连接不得伪造用户纠正：用户纠正只能经桌面端独立入口提交。
-	kind := strings.TrimSpace(in.ReviewerKind)
+	kind := strings.ToLower(strings.TrimSpace(in.ReviewerKind))
 	if kind == "" {
 		kind = api.ReviewerKindMainAgent
 	}

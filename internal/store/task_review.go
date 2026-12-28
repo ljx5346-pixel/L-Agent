@@ -278,8 +278,8 @@ func reviewValueJSON(v any, emptyDefault string) string {
 }
 
 // deriveReviewGrade 按交付状态、补救量与责任归因推导评价等级。
-// 未评价、已撤回、交付状态未知与不计入能力的责任一律落 N；不计入能力的责任包括取消、
-// 限流、上游错误、超时、工具故障、需求不清与原因不明。
+// 未评价、已撤回、交付状态未知、退回澄清需求与不计入能力的责任一律落 N；
+// 不计入能力的责任包括取消、限流、上游错误、超时、工具故障、需求不清与原因不明。
 func deriveReviewGrade(delivery, remediation, responsibility string, rounds, files int, voided bool) string {
 	if voided {
 		return ReviewGradeN
@@ -291,6 +291,9 @@ func deriveReviewGrade(delivery, remediation, responsibility string, rounds, fil
 	}
 	switch delivery {
 	case DeliveryStatusPartial, DeliveryStatusBlocked, DeliveryStatusFailed:
+		if remediation == RemediationReturnSpec {
+			return ReviewGradeN
+		}
 		return ReviewGradeE
 	case DeliveryStatusDone:
 	default:
@@ -305,7 +308,10 @@ func deriveReviewGrade(delivery, remediation, responsibility string, rounds, fil
 		if rounds == 0 && files == 0 {
 			return ReviewGradeA
 		}
-	case RemediationReturnSpec, RemediationAbort:
+	case RemediationReturnSpec:
+		// 退回澄清需求不归责模型能力，落 N 不计入能力样本，与选型反馈分类保持一致。
+		return ReviewGradeN
+	case RemediationAbort:
 		return ReviewGradeE
 	case RemediationSwitchChannel, RemediationEscalateTier, RemediationManualTakeover:
 		return ReviewGradeD
@@ -322,6 +328,67 @@ func deriveReviewGrade(delivery, remediation, responsibility string, rounds, fil
 		return ReviewGradeB
 	}
 	return ReviewGradeC
+}
+
+// isDirectPass 判断是否为无补救且无矛盾证据的明确直接验收通过。
+// 仅在调用方省略 responsibility 时作为正向入口，显式传 unknown 仍不计分。
+func isDirectPass(in TaskReviewInput, delivery, remediation string) bool {
+	if in.Void || delivery != DeliveryStatusDone {
+		return false
+	}
+	if remediation != RemediationNone || in.RemediationRounds != 0 || in.RemediationFilesChanged != 0 {
+		return false
+	}
+	for _, c := range in.Criteria {
+		if c.Passed != nil && !*c.Passed {
+			return false
+		}
+	}
+	if in.Evidence != nil {
+		if in.Evidence.BuildPassed != nil && !*in.Evidence.BuildPassed {
+			return false
+		}
+		if in.Evidence.TestsPassed != nil && !*in.Evidence.TestsPassed {
+			return false
+		}
+	}
+	return true
+}
+
+// validateReviewEnums 校验评价字段枚举与补救量非负性，避免非法输入静默落入错误等级。
+func validateReviewEnums(in TaskReviewInput, delivery, responsibility, remediation, reviewerKind string) error {
+	if in.RemediationRounds < 0 || in.RemediationFilesChanged < 0 || in.RemediationElapsedSec < 0 {
+		return fmt.Errorf("%w: 补救轮次、补救改动文件数与补救耗时不能为负", ErrInvalidConfig)
+	}
+	switch delivery {
+	case DeliveryStatusUnknown, DeliveryStatusDone, DeliveryStatusPartial, DeliveryStatusBlocked, DeliveryStatusFailed:
+	default:
+		if !in.Void {
+			return fmt.Errorf("%w: 非法交付状态 %q", ErrInvalidConfig, in.DeliveryStatus)
+		}
+	}
+	switch responsibility {
+	case AttributionNone, AttributionUnknown, AttributionModel, AttributionSpec,
+		AttributionRateLimit, AttributionUpstream, AttributionCancelled, AttributionTimeout, AttributionTooling:
+	default:
+		if !in.Void {
+			return fmt.Errorf("%w: 非法责任归因 %q", ErrInvalidConfig, in.Responsibility)
+		}
+	}
+	switch remediation {
+	case "", RemediationNone, RemediationReworkSameTier, RemediationSwitchChannel,
+		RemediationEscalateTier, RemediationReturnSpec, RemediationManualTakeover, RemediationAbort:
+	default:
+		if !in.Void {
+			return fmt.Errorf("%w: 非法补救动作 %q", ErrInvalidConfig, in.Remediation)
+		}
+	}
+	switch reviewerKind {
+	case "", ReviewerKindMainAgent, ReviewerKindUser, ReviewerKindSystem, ReviewerKindAutomated:
+	default:
+		return fmt.Errorf("%w: 非法评价者类别 %q", ErrInvalidConfig, in.ReviewerKind)
+	}
+	return nil
 }
 
 // reviewCountsTowardSample 返回该等级与责任是否计入模型能力样本。
@@ -348,6 +415,7 @@ func sameReviewContent(a, b TaskReview) bool {
 		a.ReviewerVersion != b.ReviewerVersion || a.Voided != b.Voided ||
 		a.VoidReason != b.VoidReason || a.Summary != b.Summary || a.Notes != b.Notes ||
 		a.ReviewStatus != b.ReviewStatus || a.Grade != b.Grade ||
+		a.CountsTowardSample != b.CountsTowardSample ||
 		a.Candidate() != b.Candidate() {
 		return false
 	}
@@ -413,8 +481,15 @@ func (r *taskReviewRepo) Submit(ctx context.Context, in TaskReviewInput) (TaskRe
 	if in.Void && !hasCurrent {
 		return TaskReview{}, false, fmt.Errorf("%w: 运行 %s 尚无有效评价可撤回", ErrNotFound, in.RunID)
 	}
-	// 用户纠正优先：已有用户纠正时，迟到的主 Agent 评价不覆盖有效版本。
-	if hasCurrent && current.IsUserCorrection && in.ReviewerKind != ReviewerKindUser {
+	delivery := strings.ToLower(strings.TrimSpace(in.DeliveryStatus))
+	responsibility := strings.ToLower(strings.TrimSpace(in.Responsibility))
+	remediation := strings.ToLower(strings.TrimSpace(in.Remediation))
+	reviewerKind := strings.ToLower(strings.TrimSpace(in.ReviewerKind))
+	if err := validateReviewEnums(in, delivery, responsibility, remediation, reviewerKind); err != nil {
+		return TaskReview{}, false, err
+	}
+	// 用户纠正优先：已有用户纠正时，迟到的非用户评价（含撤回）不覆盖有效版本。
+	if hasCurrent && current.IsUserCorrection && reviewerKind != ReviewerKindUser {
 		if err := tx.Commit(); err != nil {
 			return TaskReview{}, false, fmt.Errorf("提交评价事务: %w", err)
 		}
@@ -434,21 +509,23 @@ func (r *taskReviewRepo) Submit(ctx context.Context, in TaskReviewInput) (TaskRe
 	if in.Candidate != nil {
 		candidate = *in.Candidate
 	}
-	responsibility := in.Responsibility
-	if responsibility == "" {
-		responsibility = AttributionUnknown
-	}
-	remediation := in.Remediation
 	if remediation == "" {
-		remediation = RemediationNone
+		if in.RemediationRounds > 0 || in.RemediationFilesChanged > 0 {
+			remediation = RemediationReworkSameTier
+		} else {
+			remediation = RemediationNone
+		}
+	}
+	if responsibility == "" && !isDirectPass(in, delivery, remediation) {
+		responsibility = AttributionUnknown
 	}
 	reviewStatus := ReviewStatusReviewed
 	if in.Void {
 		reviewStatus = ReviewStatusVoided
-	} else if in.ReviewerKind == ReviewerKindUser {
+	} else if reviewerKind == ReviewerKindUser {
 		reviewStatus = ReviewStatusCorrected
 	}
-	grade := deriveReviewGrade(in.DeliveryStatus, remediation, responsibility,
+	grade := deriveReviewGrade(delivery, remediation, responsibility,
 		in.RemediationRounds, in.RemediationFilesChanged, in.Void)
 
 	next := TaskReview{
@@ -456,7 +533,7 @@ func (r *taskReviewRepo) Submit(ctx context.Context, in TaskReviewInput) (TaskRe
 		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
 		Executor:       candidate.Executor, Tier: candidate.Tier, Coord: candidate.Coord,
 		ModelSource: candidate.ModelSource, ModelID: candidate.ModelID, Reasoning: candidate.Reasoning,
-		ExecutionStatus: run.Status, DeliveryStatus: in.DeliveryStatus,
+		ExecutionStatus: run.Status, DeliveryStatus: delivery,
 		ReviewStatus: reviewStatus, Grade: grade,
 		CountsTowardSample:      reviewCountsTowardSample(grade, responsibility),
 		Responsibility:          responsibility,
@@ -464,9 +541,9 @@ func (r *taskReviewRepo) Submit(ctx context.Context, in TaskReviewInput) (TaskRe
 		RemediationRounds:       in.RemediationRounds,
 		RemediationFilesChanged: in.RemediationFilesChanged,
 		RemediationElapsedSec:   in.RemediationElapsedSec,
-		ReviewerKind:            in.ReviewerKind, ReviewerID: in.ReviewerID,
+		ReviewerKind:            reviewerKind, ReviewerID: in.ReviewerID,
 		ReviewerVersion:  in.ReviewerVersion,
-		IsUserCorrection: in.ReviewerKind == ReviewerKindUser,
+		IsUserCorrection: reviewerKind == ReviewerKindUser,
 		Voided:           in.Void, VoidReason: in.VoidReason,
 		Criteria: in.Criteria, Evidence: in.Evidence, Summary: in.Summary, Notes: in.Notes,
 		CreatedAt: now, UpdatedAt: now, Effective: true,

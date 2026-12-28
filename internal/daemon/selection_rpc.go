@@ -47,8 +47,8 @@ func (s *selectionService) registerRPC(r *rpc.Router) {
 	rpc.Register(r, api.SelectionArchiveGet, func(ctx context.Context, _ *rpc.Conn, p api.SelectionArchiveGetParams) (api.SelectionArchiveDetail, error) {
 		return s.getArchive(ctx, p)
 	})
-	rpc.Register(r, api.SelectionDecisionGet, func(ctx context.Context, _ *rpc.Conn, p api.SelectionDecisionGetParams) (api.SelectionDecisionDetail, error) {
-		return s.getDecision(ctx, p)
+	rpc.Register(r, api.SelectionDecisionGet, func(ctx context.Context, c *rpc.Conn, p api.SelectionDecisionGetParams) (api.SelectionDecisionDetail, error) {
+		return s.getDecision(ctx, c, p)
 	})
 	rpc.Register(r, api.SelectionRanks, func(ctx context.Context, _ *rpc.Conn, p api.SelectionRanksParams) (api.SelectionRanksResult, error) {
 		return s.ranks(ctx, p)
@@ -67,26 +67,89 @@ func (s *selectionService) registerRPC(r *rpc.Router) {
 	})
 }
 
-// requireUserWrite 校验写入权限：只有已握手的桌面或 CLI 连接可以保存策略、修订评价与发起重选。
-// 委派会话（执行器/子会话）只能查询与评价所属运行，请求体中的任何权限声明都不被采信。
+// requireUserWrite 校验写入权限：只有已握手的桌面连接可以保存策略、修订评价与发起重选。
+// 命令行、MCP 桥接与委派会话均不得被直接当作用户授权，请求体中的任何权限声明都不被采信。
 func requireUserWrite(c *rpc.Conn, what string) error {
-	if c == nil {
-		return rpc.InvalidParams(what + "仅允许用户经桌面或命令行发起")
+	if c == nil || c.ClientInfo().Client != api.ClientDesktop {
+		return rpc.InvalidParams(what + "仅允许用户经桌面端发起")
 	}
-	switch c.ClientInfo().Client {
-	case api.ClientDesktop, api.ClientCLI:
-		return nil
-	default:
-		return rpc.InvalidParams(what + "仅允许用户经桌面或命令行发起")
-	}
+	return nil
 }
 
-// selectionAuthSource 返回写入鉴权来源：仅由服务端按连接类型判定。
+// selectionAuthSource 返回写入鉴权来源：仅由服务端按已验证的桌面连接判定。
 func selectionAuthSource(c *rpc.Conn) string {
-	if c != nil && c.ClientInfo().Client == api.ClientCLI {
-		return api.SelectionAuthUserCLI
+	if c != nil && c.ClientInfo().Client == api.ClientDesktop {
+		return api.SelectionAuthUserDesktop
 	}
-	return api.SelectionAuthUserDesktop
+	return api.SelectionAuthNone
+}
+
+// reviewCaller 描述由服务端可信连接或已绑定委派上下文解析出的调用方身份，绝不采信请求自报值。
+type reviewCaller struct {
+	boundSessionID  string
+	connClient      string
+	desktopWindowID string
+}
+
+func (s *selectionService) callerFromConn(c *rpc.Conn, workspacePath string) (reviewCaller, error) {
+	if c == nil {
+		return reviewCaller{}, rpc.InvalidParams("缺少可信连接身份")
+	}
+	client := strings.TrimSpace(c.ClientInfo().Client)
+	switch client {
+	case api.ClientDesktop, api.ClientCLI, api.ClientMCP:
+	default:
+		return reviewCaller{}, rpc.InvalidParams("未识别的客户端连接类型，拒绝访问")
+	}
+	caller := reviewCaller{connClient: client}
+	if client == api.ClientDesktop && s.windows != nil && strings.TrimSpace(workspacePath) != "" {
+		s.windows.mu.Lock()
+		claim, ok := s.windows.byConn[c]
+		owns := ok && s.windows.byWorkspace[claim.normKey] == c
+		s.windows.mu.Unlock()
+		if owns && checkWorkspaceScope(workspacePath, claim.workspacePath) == nil {
+			caller.desktopWindowID = claim.windowID
+		}
+	}
+	return caller, nil
+}
+
+// reviewerID 返回由服务端可信来源生成的评价者标识，忽略请求体自报的 reviewerId。
+func (rc reviewCaller) reviewerID(kind string) string {
+	if rc.boundSessionID != "" {
+		return rc.boundSessionID
+	}
+	if kind == api.ReviewerKindUser {
+		if rc.desktopWindowID != "" {
+			return rc.desktopWindowID
+		}
+		return api.SelectionAuthUserDesktop
+	}
+	return rc.connClient
+}
+
+// checkTaskCallerScope 校验调用方对目标运行是否有查询或主 Agent 评价权限。
+// 原生会话严格核对服务端绑定的发起会话；MCP 与 CLI 连接禁止访问任何归属原生会话或缺少绑定的 tool 来源运行，
+// 但保留对工作区内非会话任务（如 MCP 下发任务重连后回收）的合法访问。
+func checkTaskCallerScope(caller reviewCaller, rec store.Dispatch, action string) error {
+	if caller.boundSessionID != "" {
+		return checkTaskSessionScope(caller.boundSessionID, rec)
+	}
+	switch caller.connClient {
+	case api.ClientDesktop:
+		return nil
+	case api.ClientCLI, api.ClientMCP:
+		owner := taskSourceSessionID(rec.Metadata)
+		if owner != "" {
+			return rpc.InvalidParams("任务归属于指定发起会话，当前连接缺少匹配的会话绑定，拒绝跨会话" + action)
+		}
+		if rec.Origin == store.DispatchOriginTool {
+			return rpc.InvalidParams("任务缺少发起会话绑定，拒绝给予跨会话" + action + "权限")
+		}
+		return nil
+	default:
+		return rpc.InvalidParams("缺少可信连接身份，拒绝" + action)
+	}
 }
 
 // validateQueryText 校验过滤词的码点长度上限，避免超长输入进入查询。
@@ -416,8 +479,16 @@ func toReviewRecord(rv store.TaskReview) api.TaskReviewRecord {
 	return rec
 }
 
-// getDecision 返回一次运行的决策快照、委派与评价证据；按请求工作区限定访问范围。
-func (s *selectionService) getDecision(ctx context.Context, p api.SelectionDecisionGetParams) (api.SelectionDecisionDetail, error) {
+// getDecision 返回一次运行的决策快照、委派与评价证据；按可信连接与工作区限定访问范围。
+func (s *selectionService) getDecision(ctx context.Context, c *rpc.Conn, p api.SelectionDecisionGetParams) (api.SelectionDecisionDetail, error) {
+	caller, err := s.callerFromConn(c, p.WorkspacePath)
+	if err != nil {
+		return api.SelectionDecisionDetail{}, err
+	}
+	return s.getDecisionWithCaller(ctx, caller, p)
+}
+
+func (s *selectionService) getDecisionWithCaller(ctx context.Context, caller reviewCaller, p api.SelectionDecisionGetParams) (api.SelectionDecisionDetail, error) {
 	runID := strings.TrimSpace(p.RunID)
 	if runID == "" {
 		return api.SelectionDecisionDetail{}, rpc.InvalidParams("runId 不能为空")
@@ -427,6 +498,9 @@ func (s *selectionService) getDecision(ctx context.Context, p api.SelectionDecis
 		return api.SelectionDecisionDetail{}, mapDispatchGetError(err, runID)
 	}
 	if err := checkWorkspaceScope(p.WorkspacePath, rec.WorkspacePath); err != nil {
+		return api.SelectionDecisionDetail{}, err
+	}
+	if err := checkTaskCallerScope(caller, rec, "查询"); err != nil {
 		return api.SelectionDecisionDetail{}, err
 	}
 	frozen, err := s.dispatches.readSelection(ctx, runID)
@@ -717,8 +791,16 @@ func sortRankRows(rows []api.ModelRankRow, board string) {
 func sameFloat(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 // submitReview 提交验收评价、修订、用户纠正或撤回。
-// 主 Agent 评价与用户纠正均按连接身份判定：委派会话只能评价其所属运行。
+// 主 Agent 评价与用户纠正均按可信连接身份与服务端绑定上下文判定，忽略请求自报 reviewerId。
 func (s *selectionService) submitReview(ctx context.Context, c *rpc.Conn, p api.SelectionReviewSubmitParams) (api.TaskReviewRecord, error) {
+	caller, err := s.callerFromConn(c, p.WorkspacePath)
+	if err != nil {
+		return api.TaskReviewRecord{}, err
+	}
+	return s.submitReviewWithCaller(ctx, caller, p)
+}
+
+func (s *selectionService) submitReviewWithCaller(ctx context.Context, caller reviewCaller, p api.SelectionReviewSubmitParams) (api.TaskReviewRecord, error) {
 	runID := strings.TrimSpace(p.RunID)
 	if runID == "" {
 		return api.TaskReviewRecord{}, rpc.InvalidParams("runId 不能为空")
@@ -729,13 +811,16 @@ func (s *selectionService) submitReview(ctx context.Context, c *rpc.Conn, p api.
 			return api.TaskReviewRecord{}, err
 		}
 	}
+	if p.RemediationRounds < 0 || p.RemediationFilesChanged < 0 || p.RemediationElapsedSec < 0 {
+		return api.TaskReviewRecord{}, rpc.InvalidParams("补救轮次、补救改动文件数与补救耗时不能为负")
+	}
 	if utf8.RuneCountInString(p.Notes) > api.TaskMaxReviewNotesLen || utf8.RuneCountInString(p.Summary) > api.TaskMaxReviewNotesLen {
 		return api.TaskReviewRecord{}, rpc.InvalidParams(fmt.Sprintf("评价备注超过 %d 字上限", api.TaskMaxReviewNotesLen))
 	}
 	if len(p.Criteria) > api.TaskMaxReviewCriteria {
 		return api.TaskReviewRecord{}, rpc.InvalidParams(fmt.Sprintf("验收条目超过 %d 条上限", api.TaskMaxReviewCriteria))
 	}
-	kind := strings.TrimSpace(p.ReviewerKind)
+	kind := strings.ToLower(strings.TrimSpace(p.ReviewerKind))
 	if kind == "" {
 		// 未指定评价者类别时按主 Agent 评价处理，不推定为用户纠正。
 		kind = api.ReviewerKindMainAgent
@@ -746,9 +831,11 @@ func (s *selectionService) submitReview(ctx context.Context, c *rpc.Conn, p api.
 		return api.TaskReviewRecord{}, rpc.InvalidParams(fmt.Sprintf("reviewerKind 只接受 main_agent 或 user，实际为 %q", p.ReviewerKind))
 	}
 	if kind == api.ReviewerKindUser {
-		if err := requireUserWrite(c, "用户纠正评价"); err != nil {
-			return api.TaskReviewRecord{}, err
+		if caller.boundSessionID != "" || caller.connClient != api.ClientDesktop {
+			return api.TaskReviewRecord{}, rpc.InvalidParams("用户纠正评价仅允许用户经桌面端发起")
 		}
+	} else if caller.boundSessionID == "" && caller.connClient == api.ClientDesktop {
+		return api.TaskReviewRecord{}, rpc.InvalidParams("桌面端请以 user 评价者类别提交用户纠正")
 	}
 	rec, err := s.dispatches.d.dispatches.Get(ctx, runID)
 	if err != nil {
@@ -757,9 +844,9 @@ func (s *selectionService) submitReview(ctx context.Context, c *rpc.Conn, p api.
 	if err := checkWorkspaceScope(p.WorkspacePath, rec.WorkspacePath); err != nil {
 		return api.TaskReviewRecord{}, err
 	}
-	// 会话工具提交主 Agent 评价时须核对运行归属，避免跨会话评价他人运行。
-	if kind == api.ReviewerKindMainAgent && p.ReviewerID != "" {
-		if err := checkTaskSessionScope(p.ReviewerID, rec); err != nil {
+	// 主 Agent 评价一律按可信调用方校验运行归属，禁止通过省略或伪造 reviewerId 绕过检查。
+	if kind == api.ReviewerKindMainAgent {
+		if err := checkTaskCallerScope(caller, rec, "评价"); err != nil {
 			return api.TaskReviewRecord{}, err
 		}
 	}
@@ -769,7 +856,7 @@ func (s *selectionService) submitReview(ctx context.Context, c *rpc.Conn, p api.
 		Remediation:       strings.TrimSpace(p.Remediation),
 		RemediationRounds: p.RemediationRounds, RemediationFilesChanged: p.RemediationFilesChanged,
 		RemediationElapsedSec: p.RemediationElapsedSec,
-		ReviewerKind:          kind, ReviewerID: strings.TrimSpace(p.ReviewerID), ReviewerVersion: strings.TrimSpace(p.ReviewerVersion),
+		ReviewerKind:          kind, ReviewerID: caller.reviewerID(kind), ReviewerVersion: strings.TrimSpace(p.ReviewerVersion),
 		Summary: strings.TrimSpace(p.Summary), Notes: p.Notes,
 		CorrectsReviewID: strings.TrimSpace(p.CorrectsReviewID),
 		Void:             p.Void, VoidReason: strings.TrimSpace(p.VoidReason),

@@ -815,7 +815,7 @@ func (b *dispatchBackend) GetDecision(ctx context.Context, req tools.DispatchDec
 	if sessErr := checkTaskSessionScope(sessionID, rec); sessErr != nil {
 		return tools.DispatchDecision{}, sessErr
 	}
-	detail, err := b.selectionService().getDecision(ctx, api.SelectionDecisionGetParams{
+	detail, err := b.selectionService().getDecisionWithCaller(ctx, reviewCaller{boundSessionID: sessionID}, api.SelectionDecisionGetParams{
 		WorkspacePath: wsPath,
 		RunID:         runID,
 	})
@@ -842,13 +842,13 @@ func (b *dispatchBackend) SubmitReview(ctx context.Context, req tools.DispatchRe
 	if runID == "" {
 		return tools.DispatchReviewRecord{}, rpc.InvalidParams("runId 不能为空")
 	}
-	// 工具入口只能提交主 Agent 评价；用户纠正必须经桌面或命令行，不能由委派会话伪造。
-	kind := strings.TrimSpace(req.ReviewerKind)
+	// 工具入口只能提交主 Agent 评价；用户纠正必须经桌面端，不能由委派会话伪造。
+	kind := strings.ToLower(strings.TrimSpace(req.ReviewerKind))
 	if kind == "" {
 		kind = api.ReviewerKindMainAgent
 	}
 	if kind != api.ReviewerKindMainAgent {
-		return tools.DispatchReviewRecord{}, rpc.InvalidParams("委派会话只能提交主 Agent 评价，用户纠正请经桌面或命令行提交")
+		return tools.DispatchReviewRecord{}, rpc.InvalidParams("委派会话只能提交主 Agent 评价，用户纠正请经桌面端提交")
 	}
 	rec, getErr := b.svc.d.dispatches.Get(ctx, runID)
 	if getErr != nil {
@@ -860,7 +860,7 @@ func (b *dispatchBackend) SubmitReview(ctx context.Context, req tools.DispatchRe
 	if sessErr := checkTaskSessionScope(sessionID, rec); sessErr != nil {
 		return tools.DispatchReviewRecord{}, sessErr
 	}
-	saved, err := b.selectionService().submitReview(ctx, nil, api.SelectionReviewSubmitParams{
+	saved, err := b.selectionService().submitReviewWithCaller(ctx, reviewCaller{boundSessionID: sessionID}, api.SelectionReviewSubmitParams{
 		WorkspacePath:           wsPath,
 		RunID:                   runID,
 		IdempotencyKey:          strings.TrimSpace(req.IdempotencyKey),
@@ -871,7 +871,6 @@ func (b *dispatchBackend) SubmitReview(ctx context.Context, req tools.DispatchRe
 		RemediationFilesChanged: req.RemediationFilesChanged,
 		RemediationElapsedSec:   req.RemediationElapsedSec,
 		ReviewerKind:            kind,
-		ReviewerID:              sessionID,
 		Criteria:                toAPICriteria(req.Criteria),
 		Evidence:                toAPIEvidence(req.Evidence),
 		Summary:                 req.Summary,
@@ -964,11 +963,13 @@ func toToolDispatchDecision(d api.SelectionDecisionDetail) tools.DispatchDecisio
 // toToolDispatchReview 把服务端评价记录转换为工具侧结构。
 func toToolDispatchReview(rec api.TaskReviewRecord) tools.DispatchReviewRecord {
 	out := tools.DispatchReviewRecord{
-		ReviewID: rec.ReviewID, Revision: rec.Revision, RunID: rec.RunID, TaskUID: rec.TaskUID,
+		ReviewID: rec.ReviewID, Revision: rec.Revision, PreviousReviewID: rec.PreviousReviewID,
+		RunID: rec.RunID, TaskUID: rec.TaskUID,
 		ExecutionStatus: rec.ExecutionStatus, DeliveryStatus: rec.DeliveryStatus,
 		ReviewStatus: rec.ReviewStatus, Grade: rec.Grade, CountsTowardSample: rec.CountsTowardSample,
 		Responsibility: rec.Responsibility, Remediation: rec.Remediation,
 		ReviewerKind: rec.ReviewerKind, ReviewerID: rec.ReviewerID,
+		IsUserCorrection: rec.IsUserCorrection, Voided: rec.Voided, VoidReason: rec.VoidReason,
 		Summary: rec.Summary, Notes: rec.Notes, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
 	}
 	for _, c := range rec.Criteria {

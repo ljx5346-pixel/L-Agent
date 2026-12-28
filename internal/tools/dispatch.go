@@ -271,6 +271,7 @@ type DispatchVerifyCommand struct {
 type DispatchReviewRecord struct {
 	ReviewID           string
 	Revision           int
+	PreviousReviewID   string
 	RunID              string
 	TaskUID            string
 	ExecutionStatus    string
@@ -282,6 +283,9 @@ type DispatchReviewRecord struct {
 	Remediation        string
 	ReviewerKind       string
 	ReviewerID         string
+	IsUserCorrection   bool
+	Voided             bool
+	VoidReason         string
 	Summary            string
 	Notes              string
 	CreatedAt          int64
@@ -402,12 +406,12 @@ func (t *dispatchTool) Parameters() json.RawMessage {
     "offset": { "type": "integer", "description": "list 分页偏移" },
     "limit": { "type": "integer", "description": "list 分页条数上限" },
     "delivery_status": { "type": "string", "enum": ["done", "partial", "blocked", "failed"], "description": "review：交付状态，与执行状态、评价状态相互独立" },
-    "responsibility": { "type": "string", "description": "review：责任归因，取 model、spec、rate_limit、upstream、cancelled、timeout、tooling 或 unknown" },
-    "remediation": { "type": "string", "description": "review：补救动作，取 none、rework_same_tier、switch_channel、escalate_tier、return_spec、manual_takeover 或 abort" },
-    "remediation_rounds": { "type": "integer", "description": "review：主 Agent 补救轮次" },
-    "remediation_files_changed": { "type": "integer", "description": "review：主 Agent 补救改动文件数" },
-    "remediation_elapsed_sec": { "type": "number", "description": "review：主 Agent 补救耗时秒数" },
-    "reviewer_kind": { "type": "string", "enum": ["main_agent", "user"], "description": "review：评价者类别，省略按 main_agent 处理；user 仅允许用户经桌面或命令行提交" },
+    "responsibility": { "type": "string", "enum": ["model", "spec", "rate_limit", "upstream", "cancelled", "timeout", "tooling", "unknown"], "description": "review：责任归因；无补救且明确直接验收通过时可省略，明确传 unknown 不计分" },
+    "remediation": { "type": "string", "enum": ["none", "rework_same_tier", "switch_channel", "escalate_tier", "return_spec", "manual_takeover", "abort"], "description": "review：补救动作" },
+    "remediation_rounds": { "type": "integer", "description": "review：主 Agent 补救轮次（非负整数）" },
+    "remediation_files_changed": { "type": "integer", "description": "review：主 Agent 补救改动文件数（非负整数）" },
+    "remediation_elapsed_sec": { "type": "number", "description": "review：主 Agent 补救耗时秒数（非负）" },
+    "reviewer_kind": { "type": "string", "enum": ["main_agent", "user"], "description": "review：评价者类别，省略按 main_agent 处理；user 仅允许用户经桌面端提交，命令行与委派会话无权提交" },
     "summary": { "type": "string", "description": "review：验收总结" },
     "notes": { "type": "string", "description": "review：验收备注" },
     "criteria": { "type": "array", "items": { "type": "object" }, "description": "review：验收条目数组，每项含 criterion、passed、evidence、note" },
@@ -738,6 +742,16 @@ func runDispatchReview(ctx context.Context, backend DispatchBackend, args dispat
 	if err := requireText("run_id", args.RunID); err != nil {
 		return "", err
 	}
+	if args.RemediationRounds < 0 || args.RemediationFilesChanged < 0 || args.RemediationElapsedSec < 0 {
+		return "", fmt.Errorf("参数 remediation_rounds、remediation_files_changed 与 remediation_elapsed_sec 均不能为负")
+	}
+	kind := strings.ToLower(strings.TrimSpace(args.ReviewerKind))
+	if kind == "" {
+		kind = "main_agent"
+	}
+	if kind != "main_agent" {
+		return "", fmt.Errorf("委派会话只能提交 main_agent 评价，用户纠正请经桌面端提交")
+	}
 	req := DispatchReviewRequest{
 		RunID:                   strings.TrimSpace(args.RunID),
 		IdempotencyKey:          strings.TrimSpace(args.Idempotency),
@@ -747,7 +761,7 @@ func runDispatchReview(ctx context.Context, backend DispatchBackend, args dispat
 		RemediationRounds:       args.RemediationRounds,
 		RemediationFilesChanged: args.RemediationFilesChanged,
 		RemediationElapsedSec:   args.RemediationElapsedSec,
-		ReviewerKind:            strings.TrimSpace(args.ReviewerKind),
+		ReviewerKind:            kind,
 		Summary:                 strings.TrimSpace(args.Summary),
 		Notes:                   args.Notes,
 		CorrectsReviewID:        strings.TrimSpace(args.CorrectsReviewID),
@@ -876,6 +890,18 @@ func formatDispatchReview(rec DispatchReviewRecord) string {
 	}
 	if rec.ReviewerKind != "" {
 		fmt.Fprintf(&b, " 评价者=%s", rec.ReviewerKind)
+	}
+	if rec.IsUserCorrection {
+		b.WriteString(" 用户纠正=true")
+	}
+	if rec.Voided {
+		b.WriteString(" 已撤回=true")
+		if rec.VoidReason != "" {
+			fmt.Fprintf(&b, " 撤回原因=%s", rec.VoidReason)
+		}
+	}
+	if rec.PreviousReviewID != "" {
+		fmt.Fprintf(&b, " 前序修订=%s", rec.PreviousReviewID)
 	}
 	if rec.Summary != "" {
 		fmt.Fprintf(&b, "\n总结：%s", rec.Summary)

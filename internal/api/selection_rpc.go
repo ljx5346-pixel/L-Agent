@@ -5,6 +5,9 @@ import "encoding/json"
 // 选型策略版本、任务档案检索、榜单、评价修订、手动例外、重选与只读模拟的 RPC 方法与载体。
 // 本文件只描述契约与参数边界，权限校验与取样时点判定一律由服务端按连接身份与历史数据完成。
 const (
+	// ClientMCP 是 MCP 桥接进程的命名管道客户端类型，仅允许工作区内的查询与受限主 Agent 评价，
+	// 不得被当作桌面端用户授权。
+	ClientMCP = "mcp"
 	// SelectionMaxRankLimit 是榜单单次可返回的最大行数，超过即拒绝而非截断。
 	SelectionMaxRankLimit = 200
 	// SelectionMaxReplayLimit 是只读模拟单次复算的最大运行数。
@@ -291,6 +294,7 @@ type SelectionReviewSubmitParams struct {
 	RemediationFilesChanged int                     `json:"remediationFilesChanged,omitempty"`
 	RemediationElapsedSec   float64                 `json:"remediationElapsedSec,omitempty"`
 	ReviewerKind            string                  `json:"reviewerKind,omitempty"`
+	// ReviewerID 仅保留字段兼容；服务端一律从可信连接或已绑定会话推导，忽略请求自报值。
 	ReviewerID              string                  `json:"reviewerId,omitempty"`
 	ReviewerVersion         string                  `json:"reviewerVersion,omitempty"`
 	Criteria                []ReviewCriterionResult `json:"criteria,omitempty"`
