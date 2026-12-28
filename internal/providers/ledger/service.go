@@ -37,6 +37,10 @@ const defaultCreditSampleInterval = 2 * time.Minute
 // creditSnapshotBudget 是单次余额快照的时间预算；超时只让本次采样缺席，不影响任务本身。
 const creditSnapshotBudget = 8 * time.Second
 
+// creditWriteBudget 是收尾对账结果写库的时间预算；收尾采样可能超过调用方自身的短超时，
+// 写库必须脱离调用方 ctx 的取消信号独立计时，否则采到了余额却写不进 task_runs。
+const creditWriteBudget = 5 * time.Second
+
 // creditExpiryMargin 是包到期前后补采的提前量与推后量（对照 JetHub 的
 // DISPATCH_CREDIT_EXPIRY_MARGIN_MS）：采样间隔是 2 分钟，到期前后各补采一次才能
 // 把「到期前最后一笔余额」与「到期后余额」分到两次采样上。
@@ -177,8 +181,14 @@ type Service struct {
 	commBuf   []CommEntry
 	commSeq   int64
 	commLimit int
-	// creditRuns 是进行中的任务对账器：任务 ID → 对账器。任务结束时取结果并删除。
-	creditRuns map[string]*Reconciler
+	// creditRuns 是进行中的任务对账器：任务 ID → 对账运行态。任务结束时取结果并删除。
+	creditRuns map[string]*creditRun
+}
+
+// creditRun 保存单次任务运行中的对账器与基线完成信号（对照 JetHub session-credits.ts 的 round.before）。
+type creditRun struct {
+	rec          *Reconciler
+	baselineDone chan struct{}
 }
 
 // New 创建账本服务；Repo 必填。
@@ -210,7 +220,7 @@ func New(opts Options) (*Service, error) {
 		creditInterval: interval,
 		onWarn:         opts.OnWarn,
 		commLimit:      defaultCommLimit,
-		creditRuns:     make(map[string]*Reconciler),
+		creditRuns:     make(map[string]*creditRun),
 	}, nil
 }
 
@@ -544,7 +554,9 @@ func (s *Service) TodayTotal(ctx context.Context) (Usage, error) {
 }
 
 // 估算积分口径：按每百万 token 折算的简化基准倍率，仅用于任务中心排序与展示估算，不是上游账单。
-// 输入 1、缓存命中 0.1、缓存写入 1.25、输出 2 倍；思考 token 已含在输出内，不重复计。
+// 未命中输入 1、缓存命中 0.1、缓存写入 1.25、输出 2 倍；思考 token 已含在输出内，不重复计。
+// OpenAI/DeepSeek 及各账号池渠道的 InputTokens 均已包含缓存命中部分，估算前先扣除缓存 token，
+// 避免缓存命中被同时按 1.0 与 0.1 重复计费。
 const (
 	creditInputRate      = 1.0
 	creditCacheReadRate  = 0.1
@@ -555,7 +567,8 @@ const (
 
 // estimateCredits 按固定基准倍率估算一次请求的积分消耗。
 func estimateCredits(u llm.Usage) float64 {
-	total := float64(u.InputTokens)*creditInputRate +
+	uncachedInput := max(0, u.InputTokens-u.CacheReadTokens-u.CacheWriteTokens)
+	total := float64(uncachedInput)*creditInputRate +
 		float64(u.CacheReadTokens)*creditCacheReadRate +
 		float64(u.CacheWriteTokens)*creditCacheWriteRate +
 		float64(u.OutputTokens)*creditOutputRate
@@ -634,10 +647,16 @@ func (s *Service) registerCreditReconcile(taskID string) {
 	if _, running := s.creditRuns[taskID]; running {
 		return
 	}
-	rec := NewReconciler(s.now)
-	s.creditRuns[taskID] = rec
-	go s.sampleCredits(taskID, rec)
-	go s.sampleCreditsLoop(taskID, rec)
+	run := &creditRun{
+		rec:          NewReconciler(s.now),
+		baselineDone: make(chan struct{}),
+	}
+	s.creditRuns[taskID] = run
+	go func() {
+		defer close(run.baselineDone)
+		s.sampleCredits(taskID, run.rec, s.creditProvidersOf(taskID))
+	}()
+	go s.sampleCreditsLoop(taskID, run)
 }
 
 // sampleCreditsLoop 按采样间隔在任务运行中持续喂快照，直到任务结束摘掉对账器。
@@ -648,7 +667,11 @@ func (s *Service) registerCreditReconcile(taskID string) {
 //  3. 到期时刻**之后**补一次（与上一次配对，把作废与消耗分到两个区间）。
 //
 // 不补这两次，作废与消耗会落在同一个 2 分钟区间里无法区分（旧口径会把作废算成消耗）。
-func (s *Service) sampleCreditsLoop(taskID string, rec *Reconciler) {
+func (s *Service) sampleCreditsLoop(taskID string, run *creditRun) {
+	rec := run.rec
+	// 等待基线采样落地后再开始定时/到期采样，避免与基线并发乱序。
+	<-run.baselineDone
+
 	ticker := time.NewTicker(s.creditInterval)
 	defer ticker.Stop()
 	// 到期补采用独立定时器，按「下一个到期时刻」重设，不是固定间隔。
@@ -665,7 +688,7 @@ func (s *Service) sampleCreditsLoop(taskID string, rec *Reconciler) {
 	awaitingAfter := false
 	// armExpiryTimer 按对账器已知的下一个到期时刻重设定时器；没有已知到期时不再触发。
 	armExpiryTimer := func() {
-		at, ok := rec.NextExpiryAt(s.creditProvidersOf(taskID))
+		at, ok := rec.NextExpiryAt(s.activeCreditProviders(taskID))
 		if !ok {
 			return
 		}
@@ -691,7 +714,7 @@ func (s *Service) sampleCreditsLoop(taskID string, rec *Reconciler) {
 			if !running() {
 				return
 			}
-			s.sampleCredits(taskID, rec)
+			s.sampleCredits(taskID, rec, s.activeCreditProviders(taskID))
 			if !awaitingAfter {
 				armExpiryTimer()
 			}
@@ -699,7 +722,7 @@ func (s *Service) sampleCreditsLoop(taskID string, rec *Reconciler) {
 			if !running() {
 				return
 			}
-			s.sampleCredits(taskID, rec)
+			s.sampleCredits(taskID, rec, s.activeCreditProviders(taskID))
 			if !awaitingAfter {
 				// 已采到「到期前」那一次：把定时器推到「到期 + 推后量」，再采配对的这一次。
 				awaitingAfter = true
@@ -714,8 +737,7 @@ func (s *Service) sampleCreditsLoop(taskID string, rec *Reconciler) {
 }
 
 // sampleCredits 取一次余额快照喂给对账器；取数失败只让本次采样缺席，绝不反噬任务本身。
-func (s *Service) sampleCredits(taskID string, rec *Reconciler) {
-	providers := s.creditProvidersOf(taskID)
+func (s *Service) sampleCredits(taskID string, rec *Reconciler, providers []string) {
 	if len(providers) == 0 {
 		return
 	}
@@ -728,7 +750,40 @@ func (s *Service) sampleCredits(taskID string, rec *Reconciler) {
 	rec.Sample(snapshot)
 }
 
-// creditProvidersOf 返回这次运行要盯哪些渠道：上层注入的优先，否则按任务分项里出现过的渠道。
+// usedCreditProviders 返回任务分项表里实际用过的真实渠道集合。
+func (s *Service) usedCreditProviders(taskID string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), creditSnapshotBudget)
+	defer cancel()
+	rows, err := s.repo.TaskRunBreakdowns(ctx, taskID)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		provider := strings.TrimSpace(row.Provider)
+		if provider == "" || provider == store.ModelSourceAggregate {
+			continue
+		}
+		if _, dup := seen[provider]; dup {
+			continue
+		}
+		seen[provider] = struct{}{}
+		out = append(out, provider)
+	}
+	return out
+}
+
+// activeCreditProviders 返回运行中/收尾时应采样的渠道：已记录到实际用过的渠道时收窄到它们
+// （对照 JetHub session-credits.ts 的 usedProviders），否则退回启动时的候选清单。
+func (s *Service) activeCreditProviders(taskID string) []string {
+	if used := s.usedCreditProviders(taskID); len(used) > 0 {
+		return used
+	}
+	return s.creditProvidersOf(taskID)
+}
+
+// creditProvidersOf 返回这次运行启动时要盯哪些渠道：上层注入的优先，否则按任务分项里出现过的渠道。
 //
 // ⚠️ **分项是运行后才写入的**：任务刚启动时 task_run_breakdowns 还是空的，此时
 // 回落到它会让**基线采样一个账号都采不到** ⇒ 对账器只剩收尾快照 ⇒ 首尾求差失真
@@ -741,26 +796,7 @@ func (s *Service) creditProvidersOf(taskID string) []string {
 			return providers
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), creditSnapshotBudget)
-	defer cancel()
-	rows, err := s.repo.TaskRunBreakdowns(ctx, taskID)
-	if err != nil {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(rows))
-	out := make([]string, 0, len(rows))
-	for _, row := range rows {
-		provider := strings.TrimSpace(row.Provider)
-		if provider == "" {
-			continue
-		}
-		if _, dup := seen[provider]; dup {
-			continue
-		}
-		seen[provider] = struct{}{}
-		out = append(out, provider)
-	}
-	return out
+	return s.usedCreditProviders(taskID)
 }
 
 // finishCreditReconcile 收尾采样并把对账结果写入 task_runs；从未采到快照时只标 reconciled=false。
@@ -769,17 +805,28 @@ func (s *Service) finishCreditReconcile(ctx context.Context, taskID string) {
 		return
 	}
 	s.mu.Lock()
-	rec := s.creditRuns[taskID]
+	run := s.creditRuns[taskID]
 	delete(s.creditRuns, taskID)
 	s.mu.Unlock()
-	if rec == nil {
+	if run == nil {
 		return
 	}
-	s.sampleCredits(taskID, rec)
-	used, expired := rec.Totals()
+	// 等基线采样落地后再采收尾快照（对照 JetHub session-credits.ts 的 await round.before）。
+	<-run.baselineDone
+	usedProviders := s.usedCreditProviders(taskID)
+	sampleProviders := usedProviders
+	if len(sampleProviders) == 0 {
+		sampleProviders = s.creditProvidersOf(taskID)
+	}
+	s.sampleCredits(taskID, run.rec, sampleProviders)
+	used, expired, matched := run.rec.TotalsFor(usedProviders)
 	// 对账器一个账号都没采到时结果为空：保留估算值，只把 reconciled 落成 false。
-	reconciled := len(rec.Result()) > 0
-	if err := s.repo.SetTaskCredits(ctx, taskID, used, expired, reconciled); err != nil {
+	reconciled := matched > 0
+	// sampleCredits 自身有 8s 预算，可能长于调用方（如 endSessionTask 的 2s）超时；
+	// 这里脱离调用方取消信号单独计时，避免采样刚完成、写库却因外层 ctx 过期失败。
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), creditWriteBudget)
+	defer cancel()
+	if err := s.repo.SetTaskCredits(writeCtx, taskID, used, expired, reconciled); err != nil {
 		s.logger().Warn("写入任务真实对账结果失败", "task", taskID, "err", err)
 	}
 }

@@ -2075,9 +2075,14 @@ func (s *providerService) creditSnapshot(ctx context.Context, providers []string
 		return nil, providerServiceUnavailable()
 	}
 	nowMs := time.Now().UnixMilli()
-	out := ledger.CreditSnapshot{}
-	for _, provider := range providers {
-		provider = strings.TrimSpace(provider)
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out = ledger.CreditSnapshot{}
+	)
+	// 各渠道并行采样（对照 JetHub task-credits.ts 的 Promise.all），避免单个慢渠道把后续渠道拖超时。
+	for _, rawProvider := range providers {
+		provider := strings.TrimSpace(rawProvider)
 		if provider == "" {
 			continue
 		}
@@ -2085,35 +2090,42 @@ func (s *providerService) creditSnapshot(ctx context.Context, providers []string
 		if !ok {
 			continue
 		}
-		accounts, err := pool.ListAccounts(ctx, provider)
-		if err != nil {
-			continue
-		}
-		rows := make([]ledger.CreditAccountSample, 0, len(accounts))
-		for _, acc := range accounts {
-			if !acc.Enabled || acc.Status == store.AccountStatusDisabled {
-				continue
+		wg.Add(1)
+		go func(provider string, prov core.Provider) {
+			defer wg.Done()
+			accounts, err := pool.ListAccounts(ctx, provider)
+			if err != nil {
+				return
 			}
-			cred, loadErr := pool.LoadCredential(acc)
-			if loadErr != nil || len(cred) == 0 {
-				continue
+			rows := make([]ledger.CreditAccountSample, 0, len(accounts))
+			for _, acc := range accounts {
+				if !acc.Enabled || acc.Status == store.AccountStatusDisabled {
+					continue
+				}
+				cred, loadErr := pool.LoadCredential(acc)
+				if loadErr != nil || len(cred) == 0 {
+					continue
+				}
+				quota, probeErr := prov.ProbeQuota(ctx, acc, cred)
+				if probeErr != nil || quota == nil || quota.Unknown {
+					// 查不到的账号不要出现在快照里：缺席表示沿用上一次状态。
+					continue
+				}
+				quota.Normalize(nowMs)
+				rows = append(rows, ledger.CreditAccountSample{
+					AccountID: acc.ID,
+					Total:     quota.Remaining,
+					Packages:  toCreditPackages(quota.Packages),
+				})
 			}
-			quota, probeErr := prov.ProbeQuota(ctx, acc, cred)
-			if probeErr != nil || quota == nil || quota.Unknown {
-				// 查不到的账号不要出现在快照里：缺席表示沿用上一次状态。
-				continue
+			if len(rows) > 0 {
+				mu.Lock()
+				out[provider] = rows
+				mu.Unlock()
 			}
-			quota.Normalize(nowMs)
-			rows = append(rows, ledger.CreditAccountSample{
-				AccountID: acc.ID,
-				Total:     quota.Remaining,
-				Packages:  toCreditPackages(quota.Packages),
-			})
-		}
-		if len(rows) > 0 {
-			out[provider] = rows
-		}
+		}(provider, prov)
 	}
+	wg.Wait()
 	return out, nil
 }
 

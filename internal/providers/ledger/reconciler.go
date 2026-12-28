@@ -32,6 +32,7 @@ package ledger
 
 import (
 	"context"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -219,13 +220,37 @@ func (r *Reconciler) resultLocked() []CreditUse {
 
 // Totals 返回自基线以来全部账号的累计真实消耗与到期作废。
 func (r *Reconciler) Totals() (used, expired float64) {
+	used, expired, _ = r.TotalsFor(nil)
+	return used, expired
+}
+
+// TotalsFor 返回指定渠道集合的累计真实消耗、到期作废与命中的已采样账号数。
+// providers 为空时统计全部已采样账号；非空时只统计该集合内的渠道（对照 JetHub
+// session-credits.ts 的 keep = new Set(used)，避免把未用到的聚合候选渠道消耗混入本任务）。
+func (r *Reconciler) TotalsFor(providers []string) (used, expired float64, matched int) {
+	var keep map[string]struct{}
+	if len(providers) > 0 {
+		keep = make(map[string]struct{}, len(providers))
+		for _, p := range providers {
+			if p = strings.TrimSpace(p); p != "" {
+				keep[p] = struct{}{}
+			}
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, state := range r.accounts {
+	for key, state := range r.accounts {
+		if len(keep) > 0 {
+			provider, _ := splitCreditKey(key)
+			if _, ok := keep[provider]; !ok {
+				continue
+			}
+		}
 		used += state.used
 		expired += state.expired
+		matched++
 	}
-	return roundCredit(used), roundCredit(expired)
+	return roundCredit(used), roundCredit(expired), matched
 }
 
 // NextExpiryAt 返回已知的下一个包到期时刻（Unix 毫秒）：只取仍 active 且尚未到期的包，
@@ -282,7 +307,9 @@ func (r *Reconciler) reconcile(provider string, row CreditAccountSample, at int6
 		// 包标识不稳定（含上游回了空包列表）：固定走总额逐段累计，不猜测包去了哪里。
 		reconcileTotal(previous, row.Total, claimed)
 	default:
-		reconcilePackages(previous, packages, at)
+		// reconcilePackages 会就地 delete 已匹配的包，必须传入副本（对照 JetHub task-credits.ts 的 new Map(packages)），
+		// 否则下面的 previous.packages = packages 会把刚清空的空 map 存回去，导致下一次采样把所有历史已用额当成新包消耗整包叠加。
+		reconcilePackages(previous, maps.Clone(packages), at)
 	}
 	previous.total = row.Total
 	if packages != nil {
