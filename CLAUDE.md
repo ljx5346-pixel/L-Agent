@@ -17,9 +17,9 @@ MyAgent 是用 Go 编写的个人专用 Agent 工具，单文件可执行程序�
 
 | 用途 | 位置 | 生命周期 |
 |---|---|---|
-| 切片清单（dev-pro 唯一过程文档） | `Document/开发文档/切片清单-<范围>.md` | 单轮，dev-archive 归档 |
-| 委派详情 | `Document/开发文档/切片清单-<范围>-委派详情/S{n}-<短标题>.md` | 单轮，dev-archive 归档 |
-| 切片类别登记表 | `Document/开发文档/切片类别登记.md` | 项目级长期，禁止归档 |
+| 任务清单（dev-pro 唯一过程文档） | `Document/开发文档/任务清单-<范围>.md` | 单轮，dev-archive 归档 |
+| 委派任务详情 | `Document/开发文档/任务清单-<范围>-委派详情/S{n}-<短标题>.md` | 单轮，dev-archive 归档 |
+| 任务类别登记表 | `Document/开发文档/切片类别登记.md`（文件名历史沿用，不改名） | 项目级长期，禁止归档 |
 | 问题清单 | `Document/开发文档/问题清单.md` | 项目级长期，归档时已完结条目移入 `Document/归档/问题清单/`（每 50 号一个文件）+ 留水位线 |
 | 归档目录 | `Document/归档/YYYYMMDDHHMM-<范围>/` | 永久 |
 | 问题清单归档 | `Document/归档/问题清单/问题清单-P{起}-P{止}.md` | 永久 |
@@ -36,6 +36,12 @@ MyAgent 是用 Go 编写的个人专用 Agent 工具，单文件可执行程序�
 **参考源码只读**：参考仓库下的 DSH、JetHub、IM 不修改、不提交、不在其中构建。翻译自这些项目的 Go 源文件在文件头保留原项目名称与版权声明。
 
 **渠道移植前置阅读**：移植 JetHub 某个渠道前，先读 `<ref-repos>/JetHub/docs/agent-notes/` 下该渠道的 `providers-*.md` 与 `protocol-wire.md`。
+
+**开发协议与服务端选型**：自 T018 起 dev-pro 调度协议切到服务端选型（`internal/daemon/selection.go`、`internal/selection/`）。主 Agent 只提交任务事实 `facts` 与委派快照 `delegation`，模型与档位由服务端受理时决定，回收时按运行提交验收评价（`task.review.submit`），下一次下发即用最新有效样本。
+
+- 清单文件名新旧并存：新协议用 `任务清单-<范围>.md` 与「**任务清单编号：**」，旧宿主、T018 及更早沿用 `切片清单-<范围>.md` 与「**切片清单编号：**」；两套表头与归档由 `internal/daemon/slices.go` 一并解析。历史清单与已归档清单不改名、不回写。
+- 清单编号续接沿用 `Document/开发文档/切片清单编号.json`（文件名不改），新建清单前按 `dev-pro/reference/slice-list-format.md` 的水位线规则取最大值，新旧编号不并行发号。
+- 项目级登记表文件名仍为 `Document/开发文档/切片类别登记.md`，只作类别命名与参照样例定位，不再影响选档。
 
 ## 规范文档索引
 
