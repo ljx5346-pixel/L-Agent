@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -96,6 +98,17 @@ func (s *cliAccountService) list(ctx context.Context, p api.CLIAccountsListParam
 		}
 		plans = s.matchCodex(rows, current)
 	}
+	if p.Tool == "" || p.Tool == cliaccount.Claude {
+		current, err := cliaccount.Backup(cliaccount.Claude)
+		if err != nil {
+			if p.Tool == cliaccount.Claude {
+				return api.CLIAccountsListResult{}, rpc.InternalError(err.Error())
+			}
+			s.logger.Warn("读取 claude 当前登录快照失败", "err", err)
+		} else {
+			s.matchToolAccounts(cliaccount.Claude, rows, current)
+		}
+	}
 	items := make([]api.CLIAccountItem, 0, len(rows))
 	for _, a := range rows {
 		item := toCLIAccountItem(a)
@@ -117,10 +130,14 @@ func (s *cliAccountService) list(ctx context.Context, p api.CLIAccountsListParam
 
 // 外部登录会使数据库标记过期。重复快照优先选上次切换的标签，其次保留最早的命名账号。
 func (s *cliAccountService) matchCodex(rows []store.CLIAccount, current []byte) map[string]string {
+	return s.matchToolAccounts(cliaccount.Codex, rows, current)
+}
+
+func (s *cliAccountService) matchToolAccounts(tool string, rows []store.CLIAccount, current []byte) map[string]string {
 	plans := make(map[string]string)
 	selected := -1
 	for i, a := range rows {
-		if a.Tool != cliaccount.Codex {
+		if a.Tool != tool {
 			continue
 		}
 		rows[i].IsActive = false
@@ -128,8 +145,10 @@ func (s *cliAccountService) matchCodex(rows []store.CLIAccount, current []byte) 
 		if err != nil {
 			continue
 		}
-		plans[a.ID] = cliaccount.CodexPlan(data)
-		if (selected < 0 || a.IsActive) && cliaccount.SameCodexAccount(current, data) {
+		if tool == cliaccount.Codex {
+			plans[a.ID] = cliaccount.CodexPlan(data)
+		}
+		if (selected < 0 || a.IsActive) && cliaccount.SameAccount(tool, current, data) {
 			selected = i
 		}
 	}
@@ -236,8 +255,8 @@ func (s *cliAccountService) autoBackupCurrentIfUnsaved(ctx context.Context, tool
 	if err != nil {
 		return "", err
 	}
-	if tool == cliaccount.Codex {
-		s.matchCodex(rows, current)
+	if tool == cliaccount.Codex || tool == cliaccount.Claude {
+		s.matchToolAccounts(tool, rows, current)
 	}
 	for _, a := range rows {
 		if a.IsActive {
@@ -272,7 +291,7 @@ func (s *cliAccountService) activeUsers(ctx context.Context, tool string) []stri
 	var busy []string
 	if rows, err := s.d.dispatches.ListRunningAll(ctx); err == nil {
 		for _, dsp := range rows {
-			if tierUsesTool(dsp.Tier, tool) {
+			if dispatchUsesTool(dsp, tool) {
 				busy = append(busy, fmt.Sprintf("下发切片 %s/%s", dsp.ListID, dsp.SliceID))
 			}
 		}
@@ -299,7 +318,7 @@ func (s *cliAccountService) delete(ctx context.Context, p api.CLIAccountsDeleteP
 	if err != nil {
 		return mapStoreError(err)
 	}
-	if acc.Tool == cliaccount.Codex {
+	if acc.Tool == cliaccount.Codex || acc.Tool == cliaccount.Claude {
 		rows, err := s.accounts.ListAccounts(ctx, acc.Tool)
 		if err != nil {
 			return mapStoreError(err)
@@ -308,7 +327,7 @@ func (s *cliAccountService) delete(ctx context.Context, p api.CLIAccountsDeleteP
 		if err != nil {
 			return rpc.InternalError(err.Error())
 		}
-		s.matchCodex(rows, current)
+		s.matchToolAccounts(acc.Tool, rows, current)
 		for _, a := range rows {
 			if a.ID == acc.ID {
 				acc = a
@@ -326,6 +345,97 @@ func (s *cliAccountService) delete(ctx context.Context, p api.CLIAccountsDeleteP
 		s.logger.Warn("删除凭证快照失败", "id", p.ID, "err", err)
 	}
 	return nil
+}
+
+// checkCLIAccountBinding 核对外部 CLI 执行器是否能确认绑定指定账号。
+// 不擅自切换用户全局账号；仅在目标快照与本机当前登录身份一致且无异号任务占用时放行。
+// 返回错误文本与日志均不携带任何认证材料。
+func checkCLIAccountBinding(ctx context.Context, d *deps, tool, accountID, excludeRunID string) error {
+	tool = strings.ToLower(strings.TrimSpace(tool))
+	accountID = strings.TrimSpace(accountID)
+	if !supportedCLIAccountTools[tool] || !cliaccount.SupportsBinding(tool) {
+		return fmt.Errorf("外部执行器 %s 不支持账号绑定（仅支持 claude/codex 核对本机当前登录身份），渠道不可用", tool)
+	}
+	if d == nil || d.cliAccounts == nil {
+		return fmt.Errorf("CLI 账号仓库尚未就绪，无法确认绑定账号，渠道不可用")
+	}
+	acc, err := d.cliAccounts.GetAccount(ctx, accountID)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("CLI 账号 %s 不存在或已删除，渠道不可用", accountID)
+	}
+	if err != nil {
+		return fmt.Errorf("查询 CLI 账号 %s 失败，渠道不可用", accountID)
+	}
+	if !strings.EqualFold(acc.Tool, tool) {
+		return fmt.Errorf("CLI 账号 %s 属于 %s，与执行器 %s 不一致，渠道不可用", acc.Label, acc.Tool, tool)
+	}
+	current, err := cliaccount.Backup(tool)
+	if err != nil {
+		return fmt.Errorf("读取 %s 当前登录身份失败，无法确认绑定账号 %s，渠道不可用", tool, acc.Label)
+	}
+	if len(current) == 0 {
+		return fmt.Errorf("%s 当前未登录，无法确认绑定账号 %s，渠道不可用", tool, acc.Label)
+	}
+	snapshot, err := store.NewCredentialStore(paths.Home()).Load(acc.CredentialRef)
+	if err != nil || len(snapshot) == 0 {
+		return fmt.Errorf("CLI 账号 %s 本地凭据快照缺失或损坏，无法确认绑定，渠道不可用", acc.Label)
+	}
+	if !cliaccount.SameAccount(tool, current, snapshot) {
+		return fmt.Errorf("%s 当前登录身份与绑定账号 %s（%s）不一致，且不擅自切换全局账号，渠道不可用", tool, acc.Label, acc.ID)
+	}
+	if d.dispatches != nil {
+		running, err := d.dispatches.ListRunningAll(ctx)
+		if err != nil {
+			return fmt.Errorf("无法确认 %s 运行中任务占用状态，拒绝盲目绑定账号 %s，渠道不可用", tool, acc.Label)
+		}
+		for _, dsp := range running {
+			if excludeRunID != "" && dsp.RunID == excludeRunID {
+				continue
+			}
+			if !dispatchUsesTool(dsp, tool) {
+				continue
+			}
+			otherAccount := activeDispatchBoundAccount(ctx, d, dsp.RunID)
+			if otherAccount != "" && otherAccount != acc.ID {
+				return fmt.Errorf("%s 正被运行中任务 %s（账号 %s）占用，无法绑定账号 %s，渠道不可用", tool, dsp.RunID, otherAccount, acc.Label)
+			}
+		}
+	}
+	return nil
+}
+
+// activeDispatchBoundAccount 读取运行中任务的原始选型快照里绑定的 accountId；未知时返回空串。
+func activeDispatchBoundAccount(ctx context.Context, d *deps, runID string) string {
+	if d == nil || d.db == nil || runID == "" {
+		return ""
+	}
+	rows, err := d.db.Archive().ListDecisions(ctx, runID)
+	if err != nil {
+		return ""
+	}
+	for _, row := range rows {
+		if row.Revision != 0 || row.PolicyVersion == "" {
+			continue
+		}
+		var chosen struct {
+			Selected *api.ModelCandidateKey `json:"selected"`
+		}
+		if json.Unmarshal([]byte(row.ChosenJSON), &chosen) == nil && chosen.Selected != nil {
+			return strings.TrimSpace(chosen.Selected.AccountID)
+		}
+	}
+	return ""
+}
+
+// dispatchUsesTool 同时兼容新旧下发协议：优先看 executor 字段，其次看 coord 与 tier 首词。
+func dispatchUsesTool(dsp store.Dispatch, tool string) bool {
+	if strings.EqualFold(strings.TrimSpace(dsp.Executor), tool) {
+		return true
+	}
+	if tierUsesTool(dsp.Coord, tool) {
+		return true
+	}
+	return tierUsesTool(dsp.Tier, tool)
 }
 
 // tierUsesTool 判断下发记录的档位坐标首词是否就是这个工具（如 "claude --model ..." 首词 claude）。

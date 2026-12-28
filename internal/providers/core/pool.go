@@ -928,13 +928,428 @@ func (p *Pool) ActiveLeases(accountID string) int {
 	return n
 }
 
+// PinnedAccount 描述一次请求显式绑定的渠道与账号；指定后选号不得静默回退到其他账号或渠道。
+type PinnedAccount struct {
+	Provider  string
+	AccountID string
+}
+
+type pinnedAccountKey struct{}
+
+// WithPinnedAccount 把显式绑定的渠道与账号写入 ctx，供账号池在选号时严格约束身份。
+func WithPinnedAccount(ctx context.Context, provider, accountID string) context.Context {
+	p := strings.TrimSpace(provider)
+	a := strings.TrimSpace(accountID)
+	if p == "" && a == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, pinnedAccountKey{}, PinnedAccount{Provider: p, AccountID: a})
+}
+
+// PinnedAccountFrom 读取 ctx 上显式绑定的渠道与账号；未绑定时返回 ok=false。
+func PinnedAccountFrom(ctx context.Context) (PinnedAccount, bool) {
+	if ctx == nil {
+		return PinnedAccount{}, false
+	}
+	pinned, ok := ctx.Value(pinnedAccountKey{}).(PinnedAccount)
+	if !ok || (pinned.Provider == "" && pinned.AccountID == "") {
+		return PinnedAccount{}, false
+	}
+	return pinned, true
+}
+
+// CheckAccountBinding 无副作用地复核指定渠道（及可选账号）当前是否可用，不发起上游探测、不签发租约。
+// 供候选筛选与排队转执行时核对失效、限流、占用与永久积分锁状态。
+func (p *Pool) CheckAccountBinding(ctx context.Context, provider, accountID, modelID string, isFreeModel bool, maxConcurrency int) (store.ProviderAccount, error) {
+	provider = strings.TrimSpace(provider)
+	accountID = strings.TrimSpace(accountID)
+	if !IsSupportedProvider(provider) {
+		return store.ProviderAccount{}, &ProviderError{
+			Kind:         ErrProviderNotFound,
+			Provider:     provider,
+			AccountID:    accountID,
+			ModelID:      modelID,
+			Message:      fmt.Sprintf("不支持的渠道 %q", provider),
+			FriendlyHint: fmt.Sprintf("不支持的渠道 %q", provider),
+		}
+	}
+	enabled, err := p.IsProviderEnabled(ctx, provider)
+	if err != nil {
+		return store.ProviderAccount{}, err
+	}
+	if !enabled {
+		return store.ProviderAccount{}, &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     provider,
+			AccountID:    accountID,
+			ModelID:      modelID,
+			Message:      "渠道已停用",
+			FriendlyHint: fmt.Sprintf("渠道 %s 当前处于停用状态，渠道不可用", DefaultDisplayName(provider)),
+		}
+	}
+	nowMs := p.now().UnixMilli()
+	permLocked := !isFreeModel && p.IsPermanentCreditsLocked(ctx, provider)
+
+	if accountID == "" {
+		accounts, err := p.repo.ListAccounts(ctx, provider)
+		if err != nil {
+			return store.ProviderAccount{}, err
+		}
+		if len(accounts) == 0 {
+			return store.ProviderAccount{}, &ProviderError{
+				Kind:         ErrNoAvailableAccount,
+				Provider:     provider,
+				ModelID:      modelID,
+				Message:      "渠道下暂无账号",
+				FriendlyHint: fmt.Sprintf("渠道 %s 尚未添加账号，渠道不可用", DefaultDisplayName(provider)),
+			}
+		}
+		var (
+			enabledHealthy []store.ProviderAccount
+			reauthCount    int
+			lockedCount    int
+			permBlocked    int
+			permUnknown    int
+			busyCount      int
+		)
+		for _, acc := range accounts {
+			if !acc.Enabled || acc.Status == AccountStatusDisabled {
+				continue
+			}
+			if acc.Status == AccountStatusLocked {
+				lockedCount++
+				continue
+			}
+			if acc.Status == AccountStatusReauthRequired || acc.Status == AccountStatusInvalid || acc.Status == AccountStatusExpired {
+				reauthCount++
+				continue
+			}
+			enabledHealthy = append(enabledHealthy, acc)
+			if IsModelRateLimited(acc, modelID, nowMs) {
+				continue
+			}
+			if maxConcurrency > 0 && p.ActiveLeases(acc.ID) >= maxConcurrency {
+				busyCount++
+				continue
+			}
+			cred, loadErr := p.LoadCredential(acc)
+			if loadErr != nil || len(cred) == 0 {
+				reauthCount++
+				continue
+			}
+			if permLocked {
+				q := ParseQuotaInfo(acc.QuotaJSON)
+				if q == nil || q.Unknown || q.UpdatedAt == 0 {
+					permUnknown++
+					continue
+				}
+				if !hasExpiringWithinWindow(q, nowMs) {
+					permBlocked++
+					continue
+				}
+			}
+			return acc, nil
+		}
+		if resetAt, cnt, allLimited := AllAccountsRateLimitedForModel(enabledHealthy, modelID, nowMs); allLimited {
+			remain := time.Until(time.UnixMilli(resetAt))
+			if remain < 0 {
+				remain = 0
+			}
+			hint := fmt.Sprintf("渠道 %s 全部 %d 个可用账号在模型 %s 上均处于限流冷却中，预计 %s 后恢复",
+				DefaultDisplayName(provider), cnt, modelID, formatDurationZh(remain))
+			return store.ProviderAccount{}, NewRateLimitError(provider, modelID, remain, resetAt, hint, nil)
+		}
+		if busyCount > 0 {
+			return store.ProviderAccount{}, NewRateLimitError(provider, modelID, 2*time.Second, 0,
+				fmt.Sprintf("渠道 %s 可用账号当前并发占用已满，限流等待中", DefaultDisplayName(provider)), nil)
+		}
+		if permUnknown > 0 {
+			return store.ProviderAccount{}, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     provider,
+				ModelID:      modelID,
+				Message:      "已开启永久积分锁且无法确认存在临期额度",
+				FriendlyHint: fmt.Sprintf("渠道 %s 已开启永久积分锁且无法确认存在临期额度，渠道不可用", DefaultDisplayName(provider)),
+			}
+		}
+		if permBlocked > 0 {
+			return store.ProviderAccount{}, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     provider,
+				ModelID:      modelID,
+				Message:      "仅剩永久积分且已开启锁定保护",
+				FriendlyHint: fmt.Sprintf("渠道 %s 仅剩永久积分且已开启锁定保护，渠道不可用", DefaultDisplayName(provider)),
+			}
+		}
+		if reauthCount > 0 {
+			return store.ProviderAccount{}, NewAuthExpiredError(provider, "", "",
+				fmt.Sprintf("渠道 %s 的已启用账号登录态均已失效或过期，渠道不可用", DefaultDisplayName(provider)), nil)
+		}
+		if lockedCount > 0 {
+			return store.ProviderAccount{}, NewAccountLockedError(provider, "",
+				fmt.Sprintf("渠道 %s 的已启用账号均处于锁定状态，渠道不可用", DefaultDisplayName(provider)), nil)
+		}
+		return store.ProviderAccount{}, &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     provider,
+			ModelID:      modelID,
+			Message:      "无可用启用账号",
+			FriendlyHint: fmt.Sprintf("渠道 %s 当前没有已启用的可用账号，渠道不可用", DefaultDisplayName(provider)),
+		}
+	}
+
+	acc, err := p.GetAccount(ctx, accountID)
+	if err != nil {
+		return store.ProviderAccount{}, err
+	}
+	if !strings.EqualFold(acc.Provider, provider) {
+		return store.ProviderAccount{}, &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     provider,
+			AccountID:    accountID,
+			ModelID:      modelID,
+			Message:      fmt.Sprintf("账号 %s 属于渠道 %s，与目标渠道 %s 不一致", accountID, acc.Provider, provider),
+			FriendlyHint: fmt.Sprintf("绑定账号 %s 属于渠道 %s，与目标渠道 %s 不一致，渠道不可用", accountID, acc.Provider, provider),
+		}
+	}
+	if err := p.checkPinnedAccountState(acc, modelID, nowMs, nil, maxConcurrency); err != nil {
+		return store.ProviderAccount{}, err
+	}
+	cred, loadErr := p.LoadCredential(acc)
+	if loadErr != nil || len(cred) == 0 {
+		return store.ProviderAccount{}, NewAuthExpiredError(provider, acc.ID, "",
+			fmt.Sprintf("绑定账号 %s 本地凭据缺失或损坏，请重新登录，渠道不可用", acc.ID), loadErr)
+	}
+	if permLocked {
+		q := ParseQuotaInfo(acc.QuotaJSON)
+		if q == nil || q.Unknown || q.UpdatedAt == 0 {
+			return store.ProviderAccount{}, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     provider,
+				AccountID:    acc.ID,
+				ModelID:      modelID,
+				Message:      "已开启永久积分锁且无法确认绑定账号存在临期额度",
+				FriendlyHint: fmt.Sprintf("渠道 %s 已开启永久积分锁且无法确认绑定账号 %s 存在临期额度，渠道不可用", DefaultDisplayName(provider), acc.ID),
+			}
+		}
+		if !hasExpiringWithinWindow(q, nowMs) {
+			return store.ProviderAccount{}, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     provider,
+				AccountID:    acc.ID,
+				ModelID:      modelID,
+				Message:      "绑定账号仅剩永久积分且已开启锁定保护",
+				FriendlyHint: fmt.Sprintf("绑定账号 %s 仅剩永久积分且渠道 %s 已开启锁定保护，渠道不可用", acc.ID, DefaultDisplayName(provider)),
+			}
+		}
+	}
+	return acc, nil
+}
+
+func (p *Pool) checkPinnedAccountState(acc store.ProviderAccount, modelID string, nowMs int64, excluded map[string]struct{}, maxConcurrency int) error {
+	if !acc.Enabled || acc.Status == AccountStatusDisabled {
+		return &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     acc.Provider,
+			AccountID:    acc.ID,
+			ModelID:      modelID,
+			Message:      "绑定账号已停用",
+			FriendlyHint: fmt.Sprintf("绑定账号 %s 当前已停用，渠道不可用", acc.ID),
+		}
+	}
+	if acc.Status == AccountStatusLocked {
+		return NewAccountLockedError(acc.Provider, acc.ID,
+			fmt.Sprintf("绑定账号 %s 处于锁定状态，渠道不可用", acc.ID), nil)
+	}
+	if acc.Status == AccountStatusReauthRequired || acc.Status == AccountStatusInvalid || acc.Status == AccountStatusExpired {
+		return NewAuthExpiredError(acc.Provider, acc.ID, "",
+			fmt.Sprintf("绑定账号 %s 登录态已失效或过期，请重新登录，渠道不可用", acc.ID), nil)
+	}
+	if _, skip := excluded[acc.ID]; skip {
+		return &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     acc.Provider,
+			AccountID:    acc.ID,
+			ModelID:      modelID,
+			Message:      "绑定账号已被排除",
+			FriendlyHint: fmt.Sprintf("绑定账号 %s 已被当前请求排除，渠道不可用", acc.ID),
+		}
+	}
+	if IsModelRateLimited(acc, modelID, nowMs) {
+		resetAt := ParseRateLimits(acc.RateLimitsJSON)[modelID]
+		remain := time.Until(time.UnixMilli(resetAt))
+		if remain < 0 {
+			remain = 0
+		}
+		return NewRateLimitError(acc.Provider, modelID, remain, resetAt,
+			fmt.Sprintf("绑定账号 %s 在模型 %s 上处于限流冷却中，预计 %s 后恢复", acc.ID, modelID, formatDurationZh(remain)), nil)
+	}
+	if maxConcurrency > 0 && p.ActiveLeases(acc.ID) >= maxConcurrency {
+		return NewRateLimitError(acc.Provider, modelID, 2*time.Second, 0,
+			fmt.Sprintf("绑定账号 %s 当前并发占用已满，触发限流等待", acc.ID), nil)
+	}
+	return nil
+}
+
+func (p *Pool) resolvePinnedAccount(ctx context.Context, opts ResolveOptions, pinned PinnedAccount) (*ResolvedAccount, error) {
+	if pinned.Provider != "" && !strings.EqualFold(opts.Provider, pinned.Provider) {
+		return nil, &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     opts.Provider,
+			AccountID:    pinned.AccountID,
+			ModelID:      opts.ModelID,
+			Message:      "请求渠道与绑定渠道不一致",
+			FriendlyHint: fmt.Sprintf("请求渠道 %s 与绑定渠道 %s 不一致，拒绝回退", opts.Provider, pinned.Provider),
+		}
+	}
+	if !IsSupportedProvider(opts.Provider) {
+		return nil, &ProviderError{
+			Kind:         ErrProviderNotFound,
+			Provider:     opts.Provider,
+			ModelID:      opts.ModelID,
+			Message:      fmt.Sprintf("不支持的渠道 %q", opts.Provider),
+			FriendlyHint: fmt.Sprintf("不支持的渠道 %q", opts.Provider),
+		}
+	}
+	enabled, err := p.IsProviderEnabled(ctx, opts.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if !enabled {
+		return nil, &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     opts.Provider,
+			AccountID:    pinned.AccountID,
+			ModelID:      opts.ModelID,
+			Message:      "渠道已停用",
+			FriendlyHint: fmt.Sprintf("绑定渠道 %s 当前处于停用状态，渠道不可用", DefaultDisplayName(opts.Provider)),
+		}
+	}
+	acc, err := p.GetAccount(ctx, pinned.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(acc.Provider, opts.Provider) {
+		return nil, &ProviderError{
+			Kind:         ErrNoAvailableAccount,
+			Provider:     opts.Provider,
+			AccountID:    pinned.AccountID,
+			ModelID:      opts.ModelID,
+			Message:      "绑定账号所属渠道与请求渠道不一致",
+			FriendlyHint: fmt.Sprintf("绑定账号 %s 属于渠道 %s，与请求渠道 %s 不一致，拒绝串号", pinned.AccountID, acc.Provider, opts.Provider),
+		}
+	}
+	nowMs := p.now().UnixMilli()
+	if err := p.checkPinnedAccountState(acc, opts.ModelID, nowMs, opts.ExcludeAccountIDs, opts.MaxConcurrency); err != nil {
+		return nil, err
+	}
+	cred, loadErr := p.LoadCredential(acc)
+	if loadErr != nil || len(cred) == 0 {
+		return nil, NewAuthExpiredError(opts.Provider, acc.ID, "",
+			fmt.Sprintf("绑定账号 %s 本地加密凭据缺失或损坏，请重新登录，渠道不可用", acc.ID), loadErr)
+	}
+	permLocked := !opts.IsFreeModel && p.IsPermanentCreditsLocked(ctx, opts.Provider)
+	liveLookup, liveCache := p.providerLookup()
+	useLiveQuota := opts.QuotaReader == nil && !opts.SkipLiveQuota && liveLookup != nil && liveCache != nil
+	var quota *QuotaInfo
+	if opts.QuotaReader != nil {
+		q, qErr := opts.QuotaReader(ctx, acc, cred)
+		if qErr != nil || q == nil {
+			if permLocked {
+				return nil, &ProviderError{
+					Kind:         ErrPermanentLocked,
+					Provider:     opts.Provider,
+					AccountID:    acc.ID,
+					ModelID:      opts.ModelID,
+					Message:      "已开启永久积分锁且无法确认绑定账号存在临期额度",
+					FriendlyHint: fmt.Sprintf("渠道 %s 已开启永久积分锁且无法确认绑定账号 %s 存在临期额度，渠道不可用", DefaultDisplayName(opts.Provider), acc.ID),
+				}
+			}
+		} else {
+			q.Normalize(nowMs)
+			quota = q
+		}
+	} else if useLiveQuota {
+		if q := p.liveQuota(ctx, acc, cred); q != nil {
+			q.Normalize(nowMs)
+			quota = q
+		} else if permLocked {
+			return nil, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     opts.Provider,
+				AccountID:    acc.ID,
+				ModelID:      opts.ModelID,
+				Message:      "已开启永久积分锁且无法确认绑定账号存在临期额度",
+				FriendlyHint: fmt.Sprintf("渠道 %s 已开启永久积分锁且无法确认绑定账号 %s 存在临期额度，渠道不可用", DefaultDisplayName(opts.Provider), acc.ID),
+			}
+		}
+	}
+	if quota == nil {
+		quota = ParseQuotaInfo(acc.QuotaJSON)
+	}
+	if permLocked {
+		if quota == nil || quota.Unknown || quota.UpdatedAt == 0 {
+			return nil, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     opts.Provider,
+				AccountID:    acc.ID,
+				ModelID:      opts.ModelID,
+				Message:      "已开启永久积分锁且无法确认绑定账号存在临期额度",
+				FriendlyHint: fmt.Sprintf("渠道 %s 已开启永久积分锁且无法确认绑定账号 %s 存在临期额度，渠道不可用", DefaultDisplayName(opts.Provider), acc.ID),
+			}
+		}
+		if !hasExpiringWithinWindow(quota, nowMs) {
+			return nil, &ProviderError{
+				Kind:         ErrPermanentLocked,
+				Provider:     opts.Provider,
+				AccountID:    acc.ID,
+				ModelID:      opts.ModelID,
+				Message:      "绑定账号仅剩永久积分且已开启锁定保护",
+				FriendlyHint: fmt.Sprintf("绑定账号 %s 仅剩永久积分且渠道 %s 已开启锁定保护，渠道不可用", acc.ID, DefaultDisplayName(opts.Provider)),
+			}
+		}
+	}
+	if opts.PickAccount != nil {
+		_ = opts.PickAccount([]string{acc.ID})
+	}
+	p.mu.Lock()
+	balancer := p.sessionBalancer
+	p.mu.Unlock()
+	if balancer != nil {
+		balancer.NoteRequest(acc.Provider, acc.ID)
+	}
+	lease := p.AcquireLease(acc.Provider, acc.ID, opts.ModelID)
+	return &ResolvedAccount{
+		Account:    acc,
+		Credential: cred,
+		Lease:      lease,
+		Quota:      quota,
+	}, nil
+}
+
 // ResolveAccount 按渠道与模型执行共享选号编排：
-//  1. 校验渠道启用态；
-//  2. 过滤停用、永久锁定、需重登、已排除、限流冷却中及超过并发上限的账号；
-//  3. 若候选为空，精准区分「全部限流」「全部需重登/锁定」与「无账号」，返回带中文友好提示的标准错误；
-//  4. 非免费模型且渠道开启永久积分锁定时，跳过仅剩永久积分或已耗尽的账号，绝不静默消耗永久积分；
-//  5. 按并发租约数、临期余额/到期时间、剩余额度排序，加载有效 DPAPI 凭据并签发并发租约。
+//  1. 若 ctx 携带 PinnedAccount，严格校验并锁定目标渠道/账号，失败时不静默回退；
+//  2. 校验渠道启用态；
+//  3. 过滤停用、永久锁定、需重登、已排除、限流冷却中及超过并发上限的账号；
+//  4. 若候选为空，精准区分「全部限流」「全部需重登/锁定」与「无账号」，返回带中文友好提示的标准错误；
+//  5. 非免费模型且渠道开启永久积分锁定时，跳过仅剩永久积分或已耗尽的账号，绝不静默消耗永久积分；
+//  6. 按并发租约数、临期余额/到期时间、剩余额度排序，加载有效 DPAPI 凭据并签发并发租约。
 func (p *Pool) ResolveAccount(ctx context.Context, opts ResolveOptions) (*ResolvedAccount, error) {
+	if pinned, ok := PinnedAccountFrom(ctx); ok {
+		if pinned.Provider != "" && !strings.EqualFold(opts.Provider, pinned.Provider) {
+			return nil, &ProviderError{
+				Kind:         ErrNoAvailableAccount,
+				Provider:     opts.Provider,
+				AccountID:    pinned.AccountID,
+				ModelID:      opts.ModelID,
+				Message:      "请求渠道与绑定渠道不一致",
+				FriendlyHint: fmt.Sprintf("请求渠道 %s 与绑定渠道 %s 不一致，拒绝回退", opts.Provider, pinned.Provider),
+			}
+		}
+		if pinned.AccountID != "" {
+			return p.resolvePinnedAccount(ctx, opts, pinned)
+		}
+	}
 	if !IsSupportedProvider(opts.Provider) {
 		return nil, &ProviderError{
 			Kind:         ErrProviderNotFound,

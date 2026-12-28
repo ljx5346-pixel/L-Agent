@@ -200,24 +200,31 @@ func (s *dispatchService) selectionCatalog(ctx context.Context, profiles []store
 		}
 		input.Readiness = strings.ToLower(input.Readiness)
 		if input.Readiness == selection.ReadinessReady {
-			var unavailable error
+			var (
+				unavailable error
+				rateLimited bool
+			)
 			switch {
-			case p.AccountID != "":
-				// 当前执行接口只绑定档位，无法固定账号，不能把结果记给未实际使用的账号。
-				unavailable = fmt.Errorf("执行器不支持绑定指定账号")
 			case p.TemplateName == dispatchExecutorSelf:
-				unavailable = s.sessions.bindSelfCandidate(&input.Key)
-			case p.Provider != "":
-				unavailable = fmt.Errorf("外部模板不支持单独绑定渠道")
+				rateLimited, unavailable = s.sessions.bindSelfCandidate(ctx, &input.Key)
 			default:
 				tpl, ok := templates[p.TemplateName]
 				if !ok {
 					unavailable = fmt.Errorf("执行器模板不存在")
 				} else {
 					unavailable = validateExternalCandidate(tpl, input.Key)
+					if unavailable == nil && (p.Provider != "" || p.AccountID != "") {
+						unavailable = checkExternalAccountBinding(ctx, s.d, tpl, input.Key, "")
+					}
 				}
 			}
-			if unavailable != nil {
+			if rateLimited {
+				input.RateLimited = true
+				if unavailable != nil {
+					input.ExcludedByPolicy = true
+					input.ExcludedByPolicyNote = unavailable.Error()
+				}
+			} else if unavailable != nil {
 				input.Readiness = api.ExclusionReasonNotReady
 				input.ExcludedByPolicy = true
 				input.ExcludedByPolicyNote = unavailable.Error()

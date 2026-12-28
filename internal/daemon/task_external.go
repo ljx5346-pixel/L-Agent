@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
+	"github.com/ljx5346-pixel/L-Agent/internal/cliaccount"
 	"github.com/ljx5346-pixel/L-Agent/internal/executor"
 	"github.com/ljx5346-pixel/L-Agent/internal/rpc"
 )
@@ -45,6 +47,31 @@ func validateExternalCandidate(tpl executor.Template, key api.ModelCandidateKey)
 		return fmt.Errorf("模板未绑定档位坐标")
 	}
 	return executor.ValidateCoord(args)
+}
+
+// checkExternalAccountBinding 核对外部 CLI 执行器的渠道与账号覆盖是否可确认绑定。
+// 外部 CLI 只允许使用能确认的本机登录身份，不擅自切换全局账号；WSL 模板无法确认本机 Windows 凭证。
+func checkExternalAccountBinding(ctx context.Context, d *deps, tpl executor.Template, key api.ModelCandidateKey, excludeRunID string) error {
+	provider := strings.ToLower(strings.TrimSpace(key.Provider))
+	accountID := strings.TrimSpace(key.AccountID)
+	name := strings.TrimSpace(key.Executor)
+	tool := strings.ToLower(name)
+	if provider == "" && accountID == "" {
+		return nil
+	}
+	if provider != "" && provider != tool {
+		return fmt.Errorf("外部执行器 %s 不支持绑定渠道 %s，渠道不可用", name, key.Provider)
+	}
+	if accountID == "" {
+		if !cliaccount.SupportsBinding(tool) {
+			return fmt.Errorf("外部执行器 %s 不支持单独绑定渠道 %s，渠道不可用", name, key.Provider)
+		}
+		return nil
+	}
+	if tpl.WSL {
+		return fmt.Errorf("外部执行器 %s 运行在 WSL 环境，无法确认绑定本机账号 %s，渠道不可用", name, accountID)
+	}
+	return checkCLIAccountBinding(ctx, d, tool, accountID, excludeRunID)
 }
 
 // prepareExternalExecution 按模板与结果契约准备外部执行器的 schema 文件与提示词正文：

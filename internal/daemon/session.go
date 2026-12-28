@@ -534,6 +534,27 @@ func (s *sessionService) dispatchBackend() tools.DispatchBackend {
 	return s.dispatch
 }
 
+// providerPool 返回渠道中心的账号池实例；未就绪时返回 nil。
+func (s *sessionService) providerPool() *pcore.Pool {
+	s.mu.Lock()
+	meter := s.meter
+	s.mu.Unlock()
+	if meter == nil {
+		return nil
+	}
+	meter.mu.Lock()
+	pool := meter.pool
+	meter.mu.Unlock()
+	return pool
+}
+
+// aggregateEngine 返回内置渠道聚合引擎实例；未就绪时返回 nil。
+func (s *sessionService) aggregateEngine() *aggregate.Engine {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.engine
+}
+
 // dispatchBackendForSession 按会话模式与工具配置决定是否开放 dispatch 原生工具：
 // 仅交互主会话开放，并绑定工作区与发起会话；执行器和子会话一律返回 nil，禁止递归分发。
 func (s *sessionService) dispatchBackendForSession(row store.Session, allowList []string) tools.DispatchBackend {
@@ -1187,18 +1208,21 @@ func (s *sessionService) resolveSessionTarget(row store.Session) (resolvedSessio
 	}, nil
 }
 
-// sessionModelClient 包装底层模型客户端：为直连调用注入任务身份与路由观察者，
-// 记录最近一轮命中路由，并把无可用账号类错误翻译为带错误码的中文引导。
+// sessionModelClient 包装底层模型客户端：为直连调用注入任务身份、账号绑定与路由观察者，
+// 记录最近一轮命中路由，并核对实际命中身份与绑定一致，防止静默串号或错误归因。
 type sessionModelClient struct {
 	svc       *sessionService
 	sessionID string
 	taskID    string
 	taskTitle string
 	// owner 是任务分流的占用持有者；非下发会话为空串、不参与分流。
-	owner        string
-	inner        llm.Client
-	resolved     resolvedSessionModel
-	routedWindow atomic.Int64
+	owner string
+	// pinnedProvider 与 pinnedAccountID 是本次受理决策显式绑定的渠道与账号；为空表示不限定。
+	pinnedProvider  string
+	pinnedAccountID string
+	inner           llm.Client
+	resolved        resolvedSessionModel
+	routedWindow    atomic.Int64
 }
 
 // leaseOwnerOf 返回任务分流的占用持有者。
@@ -1222,12 +1246,30 @@ func (c *sessionModelClient) Stream(ctx context.Context, req llm.ChatRequest) (l
 	if c.owner != "" {
 		callCtx = aggregate.WithTaskOwner(callCtx, c.owner)
 	}
+	if c.pinnedProvider != "" || c.pinnedAccountID != "" {
+		callCtx = pcore.WithPinnedAccount(callCtx, c.pinnedProvider, c.pinnedAccountID)
+	}
 	var observed *aggregate.Route
 	callCtx = gateway.WithRouteObserver(callCtx, func(route *aggregate.Route) { observed = route })
 
 	stream, err := c.inner.Stream(callCtx, req)
 	if err != nil {
 		return nil, c.guideError(err)
+	}
+	// 显式绑定渠道或账号时，核对实际执行落点，绝不把未知或异号执行结果归给指定账号。
+	if c.pinnedProvider != "" || c.pinnedAccountID != "" {
+		if observed == nil {
+			_ = stream.Close()
+			return nil, rpc.TierUnavailable("无法确认实际执行账号，已拒绝归因到指定账号，渠道不可用")
+		}
+		if c.pinnedProvider != "" && !strings.EqualFold(observed.Provider, c.pinnedProvider) {
+			_ = stream.Close()
+			return nil, rpc.TierUnavailable(fmt.Sprintf("实际执行渠道（%s）与绑定渠道（%s）不一致，已拒绝归因，渠道不可用", observed.Provider, c.pinnedProvider))
+		}
+		if c.pinnedAccountID != "" && observed.AccountID != c.pinnedAccountID {
+			_ = stream.Close()
+			return nil, rpc.TierUnavailable(fmt.Sprintf("实际执行账号（%s）与绑定账号（%s）不一致，已拒绝归因，渠道不可用", observed.AccountID, c.pinnedAccountID))
+		}
 	}
 
 	route := api.SessionLastRoute{
@@ -1281,6 +1323,13 @@ func (c *sessionModelClient) Stream(ctx context.Context, req llm.ChatRequest) (l
 func (c *sessionModelClient) guideError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if c.pinnedProvider != "" || c.pinnedAccountID != "" {
+		if errors.Is(err, pcore.ErrRateLimited) || errors.Is(err, pcore.ErrAccountNotFound) ||
+			errors.Is(err, pcore.ErrAuthExpired) || errors.Is(err, pcore.ErrAccountLocked) ||
+			errors.Is(err, pcore.ErrPermanentLocked) {
+			return wrapChannelBindingErr(err)
+		}
 	}
 	if errors.Is(err, aggregate.ErrNoCandidate) || errors.Is(err, pcore.ErrNoAvailableAccount) ||
 		errors.Is(err, pcore.ErrProviderNotFound) || errors.Is(err, aggregate.ErrModelNotFound) {
@@ -2065,21 +2114,46 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 		return nil, err
 	}
 	// 创建会话与实际装配之间可能热更新路由，不能把另一个模型的执行结果记入受理档位。
+	var pinnedProvider, pinnedAccountID string
 	if task := run.dispatch; task != nil && task.selected != nil {
-		key := task.selected
-		if resolved.model != key.ModelID || resolved.reasoning != key.Reasoning ||
-			key.Provider != "" && key.Provider != resolved.provider {
+		key := *task.selected
+		if !selfModelMatches(resolved, key) || resolved.reasoning != key.Reasoning {
 			return nil, rpc.TierUnavailable("执行模型、渠道或推理强度与受理决策不一致")
+		}
+		if key.Provider != "" || key.AccountID != "" {
+			if pcore.IsSupportedProvider(key.Provider) || key.AccountID != "" {
+				if resolved.source == api.ModelSourceTier && resolved.provider != store.MyAgentEndpointName {
+					return nil, rpc.TierUnavailable(fmt.Sprintf("静态端点 %s 不支持绑定账号 %s，渠道不可用", resolved.provider, key.AccountID))
+				}
+				pinnedProvider = strings.TrimSpace(key.Provider)
+				pinnedAccountID = strings.TrimSpace(key.AccountID)
+				if pinnedProvider == "" && pinnedAccountID != "" {
+					pool := s.providerPool()
+					if pool == nil {
+						return nil, rpc.TierUnavailable("内置渠道账号池尚未就绪，渠道不可用")
+					}
+					acc, getErr := pool.GetAccount(run.ctx, pinnedAccountID)
+					if getErr != nil {
+						return nil, wrapChannelBindingErr(getErr)
+					}
+					pinnedProvider = acc.Provider
+				}
+				if _, bindErr := s.checkSelfChannelBinding(run.ctx, pinnedProvider, pinnedAccountID, resolved.model); bindErr != nil {
+					return nil, bindErr
+				}
+			}
 		}
 	}
 	client := &sessionModelClient{
-		svc:       s,
-		sessionID: row.ID,
-		taskID:    row.ID,
-		taskTitle: row.Title,
-		owner:     leaseOwnerOf(row),
-		inner:     resolved.client,
-		resolved:  resolved,
+		svc:             s,
+		sessionID:       row.ID,
+		taskID:          row.ID,
+		taskTitle:       row.Title,
+		owner:           leaseOwnerOf(row),
+		pinnedProvider:  pinnedProvider,
+		pinnedAccountID: pinnedAccountID,
+		inner:           resolved.client,
+		resolved:        resolved,
 	}
 
 	loader := skills.NewLoader(row.WorkspacePath, "")

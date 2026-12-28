@@ -90,6 +90,56 @@ type codexAuth struct {
 	} `json:"tokens"`
 }
 
+type claudeConfig struct {
+	OAuthAccount struct {
+		AccountUUID      string `json:"accountUuid"`
+		OrganizationUUID string `json:"organizationUuid"`
+		EmailAddress     string `json:"emailAddress"`
+	} `json:"oauthAccount"`
+}
+
+// SupportsBinding 报告指定 CLI 工具是否支持核对本机登录身份以确认账号绑定。
+func SupportsBinding(tool string) bool {
+	return tool == Claude || tool == Codex
+}
+
+// SameAccount 判断两份凭证快照是否对应同一登录账号。只比较非敏感身份字段，不返回认证材料。
+func SameAccount(tool string, a, b []byte) bool {
+	switch tool {
+	case Codex:
+		return SameCodexAccount(a, b)
+	case Claude:
+		return SameClaudeAccount(a, b)
+	default:
+		return false
+	}
+}
+
+// SameClaudeAccount 判断两份 ~/.claude.json 快照是否属于同一 Claude 登录身份。
+// 仅比对非敏感的 oauthAccount 标识字段；字段缺失且原文不同时保守返回 false。
+func SameClaudeAccount(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return len(a) > 0
+	}
+	var x, y claudeConfig
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	if x.OAuthAccount.AccountUUID != "" || y.OAuthAccount.AccountUUID != "" {
+		if x.OAuthAccount.AccountUUID == "" || x.OAuthAccount.AccountUUID != y.OAuthAccount.AccountUUID {
+			return false
+		}
+		if x.OAuthAccount.OrganizationUUID != "" || y.OAuthAccount.OrganizationUUID != "" {
+			return x.OAuthAccount.OrganizationUUID == y.OAuthAccount.OrganizationUUID
+		}
+		return true
+	}
+	if x.OAuthAccount.EmailAddress != "" && strings.EqualFold(x.OAuthAccount.EmailAddress, y.OAuthAccount.EmailAddress) {
+		return true
+	}
+	return false
+}
+
 // SameCodexAccount 同一登录人可以切换多个工作区，令牌刷新后仍需同时匹配登录人和工作区。
 func SameCodexAccount(a, b []byte) bool {
 	if bytes.Equal(a, b) {
