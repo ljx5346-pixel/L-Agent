@@ -84,6 +84,11 @@ var subscribeTopics = []string{
 	api.TopicExecutorsSessionEvent,
 	// 多窗口单占互斥：daemon 在目录冲突时向占用窗口推送 window.focus 请求置顶激活。
 	api.TopicWindowFocus,
+	// 任务档案与选型：策略版本、决策与档案变更以及验收评价修订。
+	api.TopicSelectionPolicyChanged,
+	api.TopicSelectionDecisionChanged,
+	api.TopicSelectionArchiveChanged,
+	api.TopicTaskReviewChanged,
 }
 
 type bridgeConfig struct {

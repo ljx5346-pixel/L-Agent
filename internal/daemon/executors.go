@@ -14,10 +14,12 @@ type executorService struct {
 	d        *deps
 	sessions *sessionService
 	admin    *api.ExecutorAdminSessionService
+	// selection 承载选型策略、任务档案与验收评价相关的 RPC 处理函数。
+	selection *selectionService
 }
 
-func newExecutorService(d *deps, sessions *sessionService) Service {
-	return &executorService{d: d, sessions: sessions}
+func newExecutorService(d *deps, sessions *sessionService, selection *selectionService) Service {
+	return &executorService{d: d, sessions: sessions, selection: selection}
 }
 
 func (*executorService) Name() string { return "executors" }
@@ -104,4 +106,8 @@ func (s *executorService) RegisterRPC(r *rpc.Router) {
 		}
 		return res, nil
 	})
+	// 选型策略、任务档案、榜单、评价修订、手动例外、重选与只读模拟由同一服务注册。
+	if s.selection != nil {
+		s.selection.registerRPC(r)
+	}
 }
