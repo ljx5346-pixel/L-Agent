@@ -1,39 +1,45 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 )
 
-// dispatch 原生工具的 action 取值；保留原 submit/status/cancel，新增 catalog/get/list/wait。
-// 补充消息动作由 S06 接入。
+// dispatch 原生工具的 action 取值；保留原 submit/status/cancel，新增 catalog/get/list/wait/answer/decision/review。
 const (
-	DispatchActionCatalog = "catalog"
-	DispatchActionSubmit  = "submit"
-	DispatchActionGet     = "get"
-	DispatchActionStatus  = "status"
-	DispatchActionList    = "list"
-	DispatchActionWait    = "wait"
-	DispatchActionCancel  = "cancel"
-	DispatchActionAnswer  = "answer"
+	DispatchActionCatalog  = "catalog"
+	DispatchActionSubmit   = "submit"
+	DispatchActionGet      = "get"
+	DispatchActionStatus   = "status"
+	DispatchActionList     = "list"
+	DispatchActionWait     = "wait"
+	DispatchActionCancel   = "cancel"
+	DispatchActionAnswer   = "answer"
+	DispatchActionDecision = "decision"
+	DispatchActionReview   = "review"
 )
 
 // DispatchSubmitRequest 是 dispatch 工具 submit 动作的入参；
 // 工作区与发起会话通过工具上下文传入并由服务端强制核对。
+// 自动委派只传任务事实、委派正文与追踪标识，执行器与模型档位一律由服务端统一选型决定。
 type DispatchSubmitRequest struct {
-	// Executor 是执行器模板名，取 self、claude、agy、agy-wsl、codex、kimi 或自定义模板；空串按 self 处理。
-	Executor string
-	Tier     string
-	// ModelSource、ModelID 与 Reasoning 显式指定 self 模型坐标，与 Tier 二选一。
-	ModelSource string
-	ModelID     string
-	Reasoning   string
-	// Coord 是整段执行坐标（如 `--model xxx`），按空白切分后并入命令行。
-	Coord   string
-	ListID  string
-	SliceID string
+	// TaskUID 是跨项目稳定任务标识，TaskKind 取 list 或 standalone，TaskID 是清单内任务编号；
+	// ParentRunID 在返工、接力或重选时指向上一次运行。
+	TaskUID     string
+	TaskKind    string
+	TaskID      string
+	ParentRunID string
+	// Facts 是任务客观特征的 JSON 对象原文，字段名与 api.TaskFacts 一致；
+	// 不得夹带执行器、档位、模型或授权字段，服务端按选型策略统一裁决。
+	Facts json.RawMessage
+	// Delegation 是委派正文、技术栈、依赖与验收条件快照的 JSON 对象原文，
+	// 字段名与 api.DelegationSnapshot 一致。
+	Delegation json.RawMessage
+	ListID     string
+	SliceID    string
 	// Project 可选；若显式传入必须与当前绑定工作区一致，跨工作区将被服务端拒绝。
 	Project string
 	// Prompt 与 PromptFile 二选一。
@@ -77,6 +83,13 @@ type DispatchStatus struct {
 	Final bool
 	// ResultJSON 是结果文件原文，未产出结果时为空。
 	ResultJSON string
+	// SelectionMode 取 auto、manual 或 legacy，表示该运行的选型来源。
+	SelectionMode string
+	// ModelFamily 与 ModelVersion 是服务端选中候选的模型族与版本。
+	ModelFamily  string
+	ModelVersion string
+	// DecisionReason 是服务端给出该档位的理由，供发起会话核对实际模型。
+	DecisionReason string
 	// Health 是 wait/status 内置活性探测给出的诊断信息，与 task_wait/task_get 的
 	// TaskHealth 对齐；未探测或任务非活跃时为 nil。
 	Health *DispatchHealth
@@ -186,10 +199,125 @@ type DispatchWaitResult struct {
 	TimedOut  bool
 }
 
+// DispatchDecisionCandidate 是决策快照中一个候选档位的评估结果摘要。
+type DispatchDecisionCandidate struct {
+	Executor        string
+	TierName        string
+	Provider        string
+	ModelID         string
+	Reasoning       string
+	Version         string
+	Eligible        bool
+	ExcludedReasons []string
+	FinalScore      *float64
+	CostKnown       bool
+	CostAmount      *float64
+	Reason          string
+}
+
+// DispatchDecision 是一次运行的选型决策证据，对应服务端 selection.decision.get。
+type DispatchDecision struct {
+	RunID         string
+	TaskUID       string
+	TaskKind      string
+	TaskID        string
+	WorkspacePath string
+	Status        string
+	ResultStatus  string
+	SelectionMode string
+	// Frozen 为 false 表示该运行没有新选型快照，属于历史兼容记录。
+	Frozen             bool
+	PolicyVersion      int
+	Selected           *DispatchDecisionCandidate
+	Reason             string
+	NoCandidateReason  string
+	ManualOverride     bool
+	Escalated          bool
+	FallbackUsed       bool
+	SelectedFinalScore *float64
+	Candidates         []DispatchDecisionCandidate
+	// Review 是当前有效评价的摘要，未评价时为 nil。
+	Review *DispatchReviewRecord
+}
+
+// DispatchReviewCriterion 是一条验收条件的判定结果；Passed 为 nil 表示未评价。
+type DispatchReviewCriterion struct {
+	Criterion string
+	Passed    *bool
+	Evidence  string
+	Note      string
+}
+
+// DispatchReviewEvidence 是一次运行关联的客观验收证据。
+type DispatchReviewEvidence struct {
+	BuildPassed    *bool
+	TestsPassed    *bool
+	FilesChanged   []string
+	ExitCode       *int
+	ElapsedSec     *float64
+	LogExcerpt     string
+	VerifyCommands []DispatchVerifyCommand
+}
+
+// DispatchVerifyCommand 是一条实际执行过的验证命令及其退出码。
+type DispatchVerifyCommand struct {
+	Cmd      string
+	ExitCode *int
+	Summary  string
+}
+
+// DispatchReviewRecord 是一次运行的验收评价记录。
+type DispatchReviewRecord struct {
+	ReviewID           string
+	Revision           int
+	RunID              string
+	TaskUID            string
+	ExecutionStatus    string
+	DeliveryStatus     string
+	ReviewStatus       string
+	Grade              string
+	CountsTowardSample *bool
+	Responsibility     string
+	Remediation        string
+	ReviewerKind       string
+	ReviewerID         string
+	Summary            string
+	Notes              string
+	CreatedAt          int64
+	UpdatedAt          int64
+	Criteria           []DispatchReviewCriterion
+	Evidence           *DispatchReviewEvidence
+}
+
+// DispatchDecisionRequest 是 decision 动作的入参。
+type DispatchDecisionRequest struct {
+	RunID string
+}
+
+// DispatchReviewRequest 是 review 动作的入参：提交验收评价、修订或撤回。
+// IdempotencyKey 保证重复回报不重复加分；ReviewerKind 只接受 main_agent 或 user。
+type DispatchReviewRequest struct {
+	RunID                   string
+	IdempotencyKey          string
+	DeliveryStatus          string
+	Responsibility          string
+	Remediation             string
+	RemediationRounds       int
+	RemediationFilesChanged int
+	RemediationElapsedSec   float64
+	ReviewerKind            string
+	Summary                 string
+	Notes                   string
+	Criteria                []DispatchReviewCriterion
+	Evidence                *DispatchReviewEvidence
+	CorrectsReviewID        string
+	Void                    bool
+	VoidReason              string
+}
+
 // DispatchBackend 是 dispatch 工具依赖的后端下发能力。
 // 由调用方注入实现，避免 tools 反向 import daemon；未注入或非交互会话时不注册该工具。
-type DispatchBackend interface {
-	// CatalogDispatch 返回可用的执行器目录、档位与模型选项。
+type DispatchBackend interface { // CatalogDispatch 返回可用的执行器目录、档位与模型选项。
 	CatalogDispatch(ctx context.Context) (DispatchCatalog, error)
 	// SubmitDispatch 提交一次下发并立即返回受理后的摘要。
 	SubmitDispatch(ctx context.Context, req DispatchSubmitRequest) (DispatchStatus, error)
@@ -206,6 +334,10 @@ type DispatchBackend interface {
 	// AnswerDispatch 按 requestId 直接回答一条运行中 self 任务挂起的 ask_user 提问；
 	// 与 task_message 不同，这是 ask_user 真正等待的应答通道，能唤醒 waiting_question 状态的任务。
 	AnswerDispatch(ctx context.Context, runID, requestID, answer string) (DispatchStatus, error)
+	// GetDecision 返回绑定范围内一次运行的选型决策证据与实际模型理由。
+	GetDecision(ctx context.Context, req DispatchDecisionRequest) (DispatchDecision, error)
+	// SubmitReview 提交结构化验收评价，按幂等键去重且不重复加分。
+	SubmitReview(ctx context.Context, req DispatchReviewRequest) (DispatchReviewRecord, error)
 }
 
 // dispatchTool 是统一任务下发的原生工具，仅对交互主会话开放，执行器和子会话不得递归分发。
@@ -215,10 +347,13 @@ func (t *dispatchTool) Name() string { return ToolDispatch }
 
 func (t *dispatchTool) Description() string {
 	return "向统一执行器框架下发与回收任务（自动绑定当前工作区与发起会话）：" +
-		"catalog 查看可用执行器与模型目录；submit 提交普通或切片任务（默认 text 结果模式，支持 dev-pro / json_schema 与 request_id 幂等键）；" +
+		"catalog 查看可用执行器与模型目录；submit 提交普通或切片任务，只传任务事实 facts、委派 delegation 与追踪标识" +
+		"（执行器与模型档位由服务端按选型策略统一决定，不接受任意模型、档位、坐标或绕过标志）；" +
 		"get 按 run_id 查询详情；list 列出本会话任务；wait 按 all 或 any 挂起等待单条或多条任务（支持限时，不轮询模型、不占执行名额）；" +
 		"status 兼容单条查询/等待；cancel 取消活动任务；answer 按 request_id 直接回答运行中 self 任务挂起的 ask_user 提问" +
-		"（request_id 从 get/status/wait 返回摘要的 health.question 中获取，与 task_message 不同，它才是 ask_user 真正等待的应答通道）。"
+		"（request_id 从 get/status/wait 返回摘要的 health.question 中获取）；" +
+		"decision 按 run_id 查看服务端实际选中的模型与选型理由；" +
+		"review 提交结构化验收评价（带 idempotency_key 幂等，重复回报不重复加分）。"
 }
 
 func (t *dispatchTool) Parameters() json.RawMessage {
@@ -227,28 +362,35 @@ func (t *dispatchTool) Parameters() json.RawMessage {
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["catalog", "submit", "get", "status", "list", "wait", "cancel", "answer"],
+      "enum": ["catalog", "submit", "get", "status", "list", "wait", "cancel", "answer", "decision", "review"],
       "description": "要执行的动作"
     },
-    "executor": { "type": "string", "description": "submit：执行器名，取 self、claude、agy、agy-wsl、codex、kimi 或自定义模板名，省略按 self 处理" },
-    "tier": { "type": "string", "description": "submit：self 执行器档位，与 model_source/model_id 二选一，省略取配置默认档位" },
-    "model_source": { "type": "string", "enum": ["aggregate", "provider", "official"], "description": "submit：self 显式模型来源，须与 model_id 同时提供" },
-    "model_id": { "type": "string", "description": "submit：self 显式模型标识（如 aggregate/deepseek-v4-1-flash），或外部执行器默认模型名" },
-    "reasoning": { "type": "string", "enum": ["low", "medium", "high", "max"], "description": "submit：推理强度" },
-    "coord": { "type": "string", "description": "submit：外部执行器整段执行坐标，如 --model xxx；按空白切分后并入命令行" },
     "project": { "type": "string", "description": "submit：可选项目根路径；若提供必须与当前会话工作区一致" },
+    "executor": { "type": "string", "description": "已废弃：自动委派不再接受指定执行器，请改传 facts 与 delegation，由服务端统一选型" },
+    "tier": { "type": "string", "description": "已废弃：自动委派不再接受指定档位，请改传 facts 与 delegation，由服务端统一选型" },
+    "model_source": { "type": "string", "description": "已废弃：自动委派不再接受指定模型来源，请改传 facts 与 delegation" },
+    "model_id": { "type": "string", "description": "已废弃：自动委派不再接受指定模型标识，请改传 facts 与 delegation" },
+    "reasoning": { "type": "string", "description": "已废弃：自动委派不再接受指定推理强度，请改传 facts 与 delegation" },
+    "coord": { "type": "string", "description": "已废弃：自动委派不再接受执行坐标，请改传 facts 与 delegation" },
     "prompt": { "type": "string", "description": "submit：任务提示词正文，与 prompt_file 二选一" },
     "prompt_file": { "type": "string", "description": "submit：任务提示词文件路径（相对当前工作区或绝对路径），与 prompt 二选一" },
     "title": { "type": "string", "description": "submit：任务标题，省略按切片描述或提示词首行生成" },
+    "task_uid": { "type": "string", "description": "submit：跨项目稳定任务标识 taskUid，独立任务可省略" },
+    "task_kind": { "type": "string", "enum": ["list", "standalone"], "description": "submit：任务形态，list 为清单任务、standalone 为独立任务，省略按清单编号推断" },
+    "task_id": { "type": "string", "description": "submit：清单内任务编号 taskId，与 slice 同时提供时须一致" },
+    "parent_run_id": { "type": "string", "description": "submit：返工、接力或重选时指向上一次运行的 runId" },
+    "facts": { "type": "object", "description": "submit：任务客观特征对象（category、taskType、techStack、difficulty、importance、riskLevel、verificationMode、acceptanceCriteria 等），不得包含执行器、档位、模型或授权字段" },
+    "delegation": { "type": "object", "description": "submit：委派快照对象（prompt、promptFile、techStack、filesScope、readFiles、dependencies、acceptance 等），不得包含执行器、档位、模型或授权字段" },
     "list": { "type": "string", "description": "submit：可选切片清单编号（如 T013），须与 slice 同时提供或同时省略" },
     "slice": { "type": "string", "description": "submit：可选切片编号（如 S05），须与 list 同时提供或同时省略" },
     "request_id": { "type": "string", "description": "submit 的幂等键、list 的请求键过滤条件，或 answer 待回答的提问 requestId（取自 health.question.requestId）" },
+    "idempotency_key": { "type": "string", "description": "review：验收评价幂等键，重复回报同一键返回既有记录而不重复加分" },
     "result_mode": { "type": "string", "enum": ["text", "dev-pro", "json_schema"], "description": "submit：结果模式，默认 text；dev-pro 要求六字段 JSON，json_schema 配合 result_schema 使用" },
     "result_schema": { "type": "object", "description": "submit：result_mode 为 json_schema 时的自定义 JSON Schema" },
-    "metadata": { "type": "object", "description": "submit：可选业务元数据对象" },
+    "metadata": { "type": "object", "description": "submit：可选业务元数据对象，不得夹带选型或授权字段" },
     "timeout": { "type": "integer", "description": "submit 为空闲超时秒数；wait/status 为等待限时秒数（0 表示不设额外等待限时）" },
     "scratchpad": { "type": "string", "description": "submit：日志与结果落盘目录，省略按工作区与运行标识自动隔离" },
-    "run_id": { "type": "string", "description": "get、status、wait、cancel 指定的单条任务运行标识" },
+    "run_id": { "type": "string", "description": "get、status、wait、cancel、decision、review 指定的任务运行标识" },
     "answer": { "type": "string", "description": "answer：回填给 ask_user 的回答正文；提问带 options 时建议原样填入其中一项" },
     "run_ids": { "type": "array", "items": { "type": "string" }, "description": "wait 指定的批量任务运行标识集合" },
     "mode": { "type": "string", "enum": ["all", "any"], "description": "wait 等待模式：all 等待全部完成（默认），any 等待任意一条完成后即返回已完成和未完成集合" },
@@ -256,13 +398,28 @@ func (t *dispatchTool) Parameters() json.RawMessage {
     "include_result": { "type": "boolean", "description": "get 与 wait 是否附带结果原文，默认 true" },
     "status": { "type": "string", "enum": ["queued", "running", "done", "failed", "timeout", "cancelled"], "description": "list 按状态过滤" },
     "offset": { "type": "integer", "description": "list 分页偏移" },
-    "limit": { "type": "integer", "description": "list 分页条数上限" }
+    "limit": { "type": "integer", "description": "list 分页条数上限" },
+    "delivery_status": { "type": "string", "enum": ["done", "partial", "blocked", "failed"], "description": "review：交付状态，与执行状态、评价状态相互独立" },
+    "responsibility": { "type": "string", "description": "review：责任归因，取 model、spec、rate_limit、upstream、cancelled、timeout、tooling 或 unknown" },
+    "remediation": { "type": "string", "description": "review：补救动作，取 none、rework_same_tier、switch_channel、escalate_tier、return_spec、manual_takeover 或 abort" },
+    "remediation_rounds": { "type": "integer", "description": "review：主 Agent 补救轮次" },
+    "remediation_files_changed": { "type": "integer", "description": "review：主 Agent 补救改动文件数" },
+    "remediation_elapsed_sec": { "type": "number", "description": "review：主 Agent 补救耗时秒数" },
+    "reviewer_kind": { "type": "string", "enum": ["main_agent", "user"], "description": "review：评价者类别，省略按 main_agent 处理；user 仅允许用户经桌面或命令行提交" },
+    "summary": { "type": "string", "description": "review：验收总结" },
+    "notes": { "type": "string", "description": "review：验收备注" },
+    "criteria": { "type": "array", "items": { "type": "object" }, "description": "review：验收条目数组，每项含 criterion、passed、evidence、note" },
+    "evidence": { "type": "object", "description": "review：客观验收证据对象，含 buildPassed、testsPassed、verifyCommands、filesChanged、exitCode、elapsedSec、logExcerpt、artifactRefs" },
+    "corrects_review_id": { "type": "string", "description": "review：纠正目标评价 reviewId，须属于同一运行" },
+    "void": { "type": "boolean", "description": "review：为 true 时撤回该运行的有效评价，撤回后不计入有效样本" },
+    "void_reason": { "type": "string", "description": "review：撤回原因" }
   },
   "required": ["action"]
 }`)
 }
 
 // dispatchArgs 是 dispatch 工具的参数结构。
+// executor、tier、model_source、model_id、reasoning 与 coord 仅用于识别旧客户端并给出迁移提示。
 type dispatchArgs struct {
 	Action        string          `json:"action"`
 	Executor      string          `json:"executor"`
@@ -275,9 +432,16 @@ type dispatchArgs struct {
 	Prompt        string          `json:"prompt"`
 	PromptFile    string          `json:"prompt_file"`
 	Title         string          `json:"title"`
+	TaskUID       string          `json:"task_uid"`
+	TaskKind      string          `json:"task_kind"`
+	TaskID        string          `json:"task_id"`
+	ParentRunID   string          `json:"parent_run_id"`
+	Facts         json.RawMessage `json:"facts"`
+	Delegation    json.RawMessage `json:"delegation"`
 	ListID        string          `json:"list"`
 	SliceID       string          `json:"slice"`
 	RequestID     string          `json:"request_id"`
+	Idempotency   string          `json:"idempotency_key"`
 	ResultMode    string          `json:"result_mode"`
 	ResultSchema  json.RawMessage `json:"result_schema"`
 	Metadata      json.RawMessage `json:"metadata"`
@@ -292,6 +456,21 @@ type dispatchArgs struct {
 	Offset        int             `json:"offset"`
 	Limit         int             `json:"limit"`
 	Answer        string          `json:"answer"`
+	// 以下字段仅 review 动作使用。
+	DeliveryStatus          string          `json:"delivery_status"`
+	Responsibility          string          `json:"responsibility"`
+	Remediation             string          `json:"remediation"`
+	RemediationRounds       int             `json:"remediation_rounds"`
+	RemediationFilesChanged int             `json:"remediation_files_changed"`
+	RemediationElapsedSec   float64         `json:"remediation_elapsed_sec"`
+	ReviewerKind            string          `json:"reviewer_kind"`
+	Summary                 string          `json:"summary"`
+	Notes                   string          `json:"notes"`
+	Criteria                json.RawMessage `json:"criteria"`
+	Evidence                json.RawMessage `json:"evidence"`
+	CorrectsReviewID        string          `json:"corrects_review_id"`
+	Void                    bool            `json:"void"`
+	VoidReason              string          `json:"void_reason"`
 }
 
 func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -327,8 +506,12 @@ func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 		return runDispatchCancel(callCtx, backend, args)
 	case DispatchActionAnswer:
 		return runDispatchAnswer(callCtx, backend, args)
+	case DispatchActionDecision:
+		return runDispatchDecision(callCtx, backend, args)
+	case DispatchActionReview:
+		return runDispatchReview(callCtx, backend, args)
 	default:
-		return "", fmt.Errorf("action 只接受 catalog、submit、get、status、list、wait、cancel 或 answer，实际为 %q", args.Action)
+		return "", fmt.Errorf("action 只接受 catalog、submit、get、status、list、wait、cancel、answer、decision 或 review，实际为 %q", args.Action)
 	}
 }
 
@@ -341,8 +524,30 @@ func runDispatchCatalog(ctx context.Context, backend DispatchBackend) (string, e
 	return formatDispatchCatalog(cat), nil
 }
 
+// legacySelectionFields 返回旧客户端仍传入的强制选型参数名，用于给出明确的迁移错误。
+func legacySelectionFields(args dispatchArgs) []string {
+	var fields []string
+	for _, item := range []struct{ name, value string }{
+		{"executor", args.Executor},
+		{"tier", args.Tier},
+		{"model_source", args.ModelSource},
+		{"model_id", args.ModelID},
+		{"reasoning", args.Reasoning},
+		{"coord", args.Coord},
+	} {
+		if strings.TrimSpace(item.value) != "" {
+			fields = append(fields, item.name)
+		}
+	}
+	return fields
+}
+
 // runDispatchSubmit 校验 submit 动作的参数后提交下发；不再填默认共享 adhoc 编号。
+// 自动委派只传任务事实与委派快照，执行器与档位一律由服务端选型决定。
 func runDispatchSubmit(ctx context.Context, backend DispatchBackend, ts *toolset, args dispatchArgs) (string, error) {
+	if legacy := legacySelectionFields(args); len(legacy) > 0 {
+		return "", fmt.Errorf("自动委派已收回指定模型权限：不再接受 %s，请改传 facts 与 delegation，由服务端按选型策略决定执行器与档位", strings.Join(legacy, "、"))
+	}
 	hasPrompt := strings.TrimSpace(args.Prompt) != ""
 	hasFile := strings.TrimSpace(args.PromptFile) != ""
 	if !hasPrompt && !hasFile {
@@ -360,12 +565,12 @@ func runDispatchSubmit(ctx context.Context, backend DispatchBackend, ts *toolset
 	}
 
 	req := DispatchSubmitRequest{
-		Executor:     strings.TrimSpace(args.Executor),
-		Tier:         strings.TrimSpace(args.Tier),
-		ModelSource:  strings.TrimSpace(args.ModelSource),
-		ModelID:      strings.TrimSpace(args.ModelID),
-		Reasoning:    strings.TrimSpace(args.Reasoning),
-		Coord:        strings.TrimSpace(args.Coord),
+		TaskUID:      strings.TrimSpace(args.TaskUID),
+		TaskKind:     strings.TrimSpace(args.TaskKind),
+		TaskID:       strings.TrimSpace(args.TaskID),
+		ParentRunID:  strings.TrimSpace(args.ParentRunID),
+		Facts:        args.Facts,
+		Delegation:   args.Delegation,
 		ListID:       strings.TrimSpace(args.ListID),
 		SliceID:      strings.TrimSpace(args.SliceID),
 		Project:      project,
@@ -502,6 +707,214 @@ func runDispatchAnswer(ctx context.Context, backend DispatchBackend, args dispat
 	return formatDispatchStatus("提问已回答", st), nil
 }
 
+// runDispatchDecision 按 run_id 查询服务端为该运行实际选中的模型与选型理由。
+func runDispatchDecision(ctx context.Context, backend DispatchBackend, args dispatchArgs) (string, error) {
+	if err := requireText("run_id", args.RunID); err != nil {
+		return "", err
+	}
+	dec, err := backend.GetDecision(ctx, DispatchDecisionRequest{RunID: strings.TrimSpace(args.RunID)})
+	if err != nil {
+		return "", fmt.Errorf("查询选型决策失败: %w", err)
+	}
+	return formatDispatchDecision(dec), nil
+}
+
+// runDispatchReview 提交结构化验收评价；幂等键重复提交返回既有记录，不重复加分。
+func runDispatchReview(ctx context.Context, backend DispatchBackend, args dispatchArgs) (string, error) {
+	if err := requireText("run_id", args.RunID); err != nil {
+		return "", err
+	}
+	req := DispatchReviewRequest{
+		RunID:                   strings.TrimSpace(args.RunID),
+		IdempotencyKey:          strings.TrimSpace(args.Idempotency),
+		DeliveryStatus:          strings.TrimSpace(args.DeliveryStatus),
+		Responsibility:          strings.TrimSpace(args.Responsibility),
+		Remediation:             strings.TrimSpace(args.Remediation),
+		RemediationRounds:       args.RemediationRounds,
+		RemediationFilesChanged: args.RemediationFilesChanged,
+		RemediationElapsedSec:   args.RemediationElapsedSec,
+		ReviewerKind:            strings.TrimSpace(args.ReviewerKind),
+		Summary:                 strings.TrimSpace(args.Summary),
+		Notes:                   args.Notes,
+		CorrectsReviewID:        strings.TrimSpace(args.CorrectsReviewID),
+		Void:                    args.Void,
+		VoidReason:              strings.TrimSpace(args.VoidReason),
+	}
+	if raw := trimJSON(args.Criteria); len(raw) > 0 {
+		var criteria []DispatchReviewCriterion
+		if err := json.Unmarshal(raw, &criteria); err != nil {
+			return "", fmt.Errorf("参数 criteria 解析失败: %w", err)
+		}
+		req.Criteria = criteria
+	}
+	if raw := trimJSON(args.Evidence); len(raw) > 0 {
+		var evidence DispatchReviewEvidence
+		if err := json.Unmarshal(raw, &evidence); err != nil {
+			return "", fmt.Errorf("参数 evidence 解析失败: %w", err)
+		}
+		req.Evidence = &evidence
+	}
+	rec, err := backend.SubmitReview(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("提交验收评价失败: %w", err)
+	}
+	return formatDispatchReview(rec), nil
+}
+
+// trimJSON 去掉参数原文首尾空白，把 JSON null 视为未提供。
+func trimJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return trimmed
+}
+
+// formatDispatchDecision 把决策证据压成模型可读文本，重点标出实际模型与理由。
+func formatDispatchDecision(dec DispatchDecision) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "选型决策：run_id=%s 选型模式=%s", dec.RunID, orDash(dec.SelectionMode))
+	if dec.SelectionMode == "" {
+		b.WriteString("（历史兼容记录，无新选型快照）")
+	}
+	if dec.Selected != nil {
+		fmt.Fprintf(&b, "\n实际模型：执行器=%s 档位=%s", orDash(dec.Selected.Executor), orDash(dec.Selected.TierName))
+		if dec.Selected.Provider != "" {
+			fmt.Fprintf(&b, " 渠道=%s", dec.Selected.Provider)
+		}
+		if dec.Selected.ModelID != "" {
+			fmt.Fprintf(&b, " 模型=%s", dec.Selected.ModelID)
+		}
+		if dec.Selected.Reasoning != "" {
+			fmt.Fprintf(&b, " 推理强度=%s", dec.Selected.Reasoning)
+		}
+		if dec.Selected.Version != "" {
+			fmt.Fprintf(&b, " 版本=%s", dec.Selected.Version)
+		}
+		if dec.SelectedFinalScore != nil {
+			fmt.Fprintf(&b, " 综合分=%.3f", *dec.SelectedFinalScore)
+		}
+	}
+	if dec.Reason != "" {
+		fmt.Fprintf(&b, "\n选型理由：%s", dec.Reason)
+	}
+	if dec.NoCandidateReason != "" {
+		fmt.Fprintf(&b, "\n无候选原因：%s", dec.NoCandidateReason)
+	}
+	fmt.Fprintf(&b, "\n策略版本=%d 手动例外=%t 已升档=%t 降级兜底=%t", dec.PolicyVersion, dec.ManualOverride, dec.Escalated, dec.FallbackUsed)
+	if len(dec.Candidates) > 0 {
+		fmt.Fprintf(&b, "\n候选评估（共 %d 个）：", len(dec.Candidates))
+		for _, c := range dec.Candidates {
+			fmt.Fprintf(&b, "\n- %s/%s", orDash(c.Executor), orDash(c.TierName))
+			if c.ModelID != "" {
+				fmt.Fprintf(&b, " 模型=%s", c.ModelID)
+			}
+			if c.Eligible {
+				b.WriteString(" 合格")
+			} else {
+				b.WriteString(" 排除")
+				if len(c.ExcludedReasons) > 0 {
+					fmt.Fprintf(&b, "（%s）", strings.Join(c.ExcludedReasons, "、"))
+				}
+			}
+			if c.FinalScore != nil {
+				fmt.Fprintf(&b, " 综合分=%.3f", *c.FinalScore)
+			}
+			if c.CostKnown && c.CostAmount != nil {
+				fmt.Fprintf(&b, " 相对成本=%.3f", *c.CostAmount)
+			}
+			if c.Reason != "" {
+				fmt.Fprintf(&b, " 依据=%s", c.Reason)
+			}
+		}
+	}
+	if dec.Review != nil {
+		b.WriteString("\n")
+		b.WriteString(formatDispatchReview(*dec.Review))
+	}
+	return b.String()
+}
+
+// formatDispatchReview 把验收评价记录压成模型可读文本。
+func formatDispatchReview(rec DispatchReviewRecord) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "验收评价：run_id=%s review_id=%s 修订=%d", rec.RunID, rec.ReviewID, rec.Revision)
+	if rec.ReviewStatus != "" {
+		fmt.Fprintf(&b, " 评价状态=%s", rec.ReviewStatus)
+	}
+	if rec.Grade != "" {
+		fmt.Fprintf(&b, " 等级=%s", rec.Grade)
+	}
+	if rec.DeliveryStatus != "" {
+		fmt.Fprintf(&b, " 交付=%s", rec.DeliveryStatus)
+	}
+	if rec.ExecutionStatus != "" {
+		fmt.Fprintf(&b, " 执行=%s", rec.ExecutionStatus)
+	}
+	if rec.CountsTowardSample != nil {
+		fmt.Fprintf(&b, " 计入样本=%t", *rec.CountsTowardSample)
+	}
+	if rec.Responsibility != "" {
+		fmt.Fprintf(&b, " 责任归因=%s", rec.Responsibility)
+	}
+	if rec.Remediation != "" {
+		fmt.Fprintf(&b, " 补救=%s", rec.Remediation)
+	}
+	if rec.ReviewerKind != "" {
+		fmt.Fprintf(&b, " 评价者=%s", rec.ReviewerKind)
+	}
+	if rec.Summary != "" {
+		fmt.Fprintf(&b, "\n总结：%s", rec.Summary)
+	}
+	for _, c := range rec.Criteria {
+		fmt.Fprintf(&b, "\n- 验收项=%s", c.Criterion)
+		switch {
+		case c.Passed == nil:
+			b.WriteString(" 判定=未评价")
+		case *c.Passed:
+			b.WriteString(" 判定=通过")
+		default:
+			b.WriteString(" 判定=不通过")
+		}
+		if c.Evidence != "" {
+			fmt.Fprintf(&b, " 证据=%s", c.Evidence)
+		}
+	}
+	if ev := rec.Evidence; ev != nil {
+		b.WriteString("\n客观证据：")
+		if ev.BuildPassed != nil {
+			fmt.Fprintf(&b, " 编译=%t", *ev.BuildPassed)
+		}
+		if ev.TestsPassed != nil {
+			fmt.Fprintf(&b, " 测试=%t", *ev.TestsPassed)
+		}
+		if ev.ExitCode != nil {
+			fmt.Fprintf(&b, " 退出码=%d", *ev.ExitCode)
+		}
+		if len(ev.FilesChanged) > 0 {
+			fmt.Fprintf(&b, " 改动文件=%d", len(ev.FilesChanged))
+		}
+		for _, cmd := range ev.VerifyCommands {
+			fmt.Fprintf(&b, "\n  - 命令=%s", cmd.Cmd)
+			if cmd.ExitCode != nil {
+				fmt.Fprintf(&b, " 退出码=%d", *cmd.ExitCode)
+			}
+			if cmd.Summary != "" {
+				fmt.Fprintf(&b, " 说明=%s", cmd.Summary)
+			}
+		}
+	}
+	return b.String()
+}
+
+// orDash 把空串显示为占位符，避免输出出现空字段。
+func orDash(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "-"
+	}
+	return value
+}
+
 // formatDispatchCatalog 格式化执行器、档位与模型目录。
 func formatDispatchCatalog(cat DispatchCatalog) string {
 	var b strings.Builder
@@ -620,6 +1033,15 @@ func formatDispatchStatus(head string, st DispatchStatus) string {
 	}
 	if st.Tier != "" {
 		fmt.Fprintf(&b, " 档位=%s", st.Tier)
+	}
+	if st.SelectionMode != "" {
+		fmt.Fprintf(&b, " 选型=%s", st.SelectionMode)
+	}
+	if st.ModelFamily != "" || st.ModelVersion != "" {
+		fmt.Fprintf(&b, " 模型=%s/%s", st.ModelFamily, st.ModelVersion)
+	}
+	if st.DecisionReason != "" {
+		fmt.Fprintf(&b, "\n选型理由：%s", st.DecisionReason)
 	}
 	if st.Title != "" {
 		fmt.Fprintf(&b, " 标题=%q", st.Title)

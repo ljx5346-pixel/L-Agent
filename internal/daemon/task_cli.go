@@ -184,3 +184,165 @@ func dispatchWaitCLIErrorf(format string, a ...any) int {
 	fmt.Fprintf(os.Stderr, "myagent dispatch wait: %s\n", fmt.Sprintf(format, a...))
 	return dispatchExitInvalid
 }
+
+const dispatchDecisionCLIUsage = `用法：myagent dispatch decision --run-id <runId> [--project <工作目录>]`
+
+// dispatchDecisionCLIParams 是决策查询子命令的参数。
+type dispatchDecisionCLIParams struct {
+	runID   string
+	project string
+}
+
+// runDispatchDecisionCLI 实现只读子命令 `myagent dispatch decision`：
+// 复用服务端 selection.decision.get，输出该运行实际选中的模型与选型理由。
+func runDispatchDecisionCLI(args []string) int {
+	values := &dispatchDecisionCLIParams{}
+	fs := flag.NewFlagSet("dispatch decision", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() { fmt.Fprintln(os.Stderr, dispatchDecisionCLIUsage) }
+	fs.StringVar(&values.runID, "run-id", "", "要查询选型决策的任务运行标识")
+	fs.StringVar(&values.project, "project", "", "绑定工作目录，留空取当前工作目录")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return dispatchExitDone
+		}
+		return dispatchExitInvalid
+	}
+	runID := strings.TrimSpace(values.runID)
+	if runID == "" {
+		return dispatchDecisionCLIErrorf("缺少必填参数 --run-id")
+	}
+	project, err := resolveCLIProject(values.project)
+	if err != nil {
+		return dispatchDecisionCLIErrorf("%v", err)
+	}
+	client, err := dialDispatchCLI()
+	if err != nil {
+		return dispatchDecisionCLIErrorf("连接 myagent daemon 失败（服务可能未运行，可先执行 myagent daemon start）：%v", err)
+	}
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), dispatchCLIRPCTimeout)
+	defer cancel()
+	detail, err := rpc.Call(ctx, client, api.SelectionDecisionGet, api.SelectionDecisionGetParams{
+		WorkspacePath: project,
+		RunID:         runID,
+	})
+	if err != nil {
+		return dispatchDecisionCLIErrorf("查询选型决策失败：%v", err)
+	}
+	return printCLIJSON("dispatch decision", detail)
+}
+
+const dispatchReviewCLIUsage = `用法：myagent dispatch review --run-id <runId> --review-file <文件> [--idempotency-key <键>] [--project <工作目录>]`
+
+// dispatchReviewCLIParams 是验收评价子命令的参数。
+type dispatchReviewCLIParams struct {
+	runID          string
+	reviewFile     string
+	idempotencyKey string
+	project        string
+}
+
+// runDispatchReviewCLI 实现子命令 `myagent dispatch review`：
+// 读取 JSON 评价文件并调用 task.review.submit，按幂等键重复回报不重复加分。
+// 以命令行身份提交，只能提交主 Agent 评价；用户纠正由桌面端独立入口负责。
+func runDispatchReviewCLI(args []string) int {
+	values := &dispatchReviewCLIParams{}
+	fs := flag.NewFlagSet("dispatch review", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() { fmt.Fprintln(os.Stderr, dispatchReviewCLIUsage) }
+	fs.StringVar(&values.runID, "run-id", "", "被验收的任务运行标识")
+	fs.StringVar(&values.reviewFile, "review-file", "", "验收评价 JSON 文件（相对工作目录或绝对路径）")
+	fs.StringVar(&values.idempotencyKey, "idempotency-key", "", "幂等键，重复回报同一键返回既有记录且不重复加分")
+	fs.StringVar(&values.project, "project", "", "绑定工作目录，留空取当前工作目录")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return dispatchExitDone
+		}
+		return dispatchExitInvalid
+	}
+	runID := strings.TrimSpace(values.runID)
+	if runID == "" {
+		return dispatchReviewCLIErrorf("缺少必填参数 --run-id")
+	}
+	reviewPath := strings.TrimSpace(values.reviewFile)
+	if reviewPath == "" {
+		return dispatchReviewCLIErrorf("缺少必填参数 --review-file")
+	}
+	project, err := resolveCLIProject(values.project)
+	if err != nil {
+		return dispatchReviewCLIErrorf("%v", err)
+	}
+	if !filepath.IsAbs(reviewPath) {
+		reviewPath = filepath.Join(project, reviewPath)
+	}
+	raw, readErr := os.ReadFile(reviewPath)
+	if readErr != nil {
+		return dispatchReviewCLIErrorf("读取 --review-file 失败：%v", readErr)
+	}
+	var params api.SelectionReviewSubmitParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return dispatchReviewCLIErrorf("--review-file 解析失败：%v", err)
+	}
+	// 运行标识、工作区与幂等键以命令行参数为准，评价内容取自文件。
+	params.RunID, params.WorkspacePath = runID, project
+	if key := strings.TrimSpace(values.idempotencyKey); key != "" {
+		params.IdempotencyKey = key
+	}
+	if strings.TrimSpace(params.ReviewerKind) == "" {
+		params.ReviewerKind = api.ReviewerKindMainAgent
+	}
+	client, err := dialDispatchCLI()
+	if err != nil {
+		return dispatchReviewCLIErrorf("连接 myagent daemon 失败（服务可能未运行，可先执行 myagent daemon start）：%v", err)
+	}
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), dispatchCLIRPCTimeout)
+	defer cancel()
+	rec, err := rpc.Call(ctx, client, api.TaskReviewSubmit, params)
+	if err != nil {
+		return dispatchReviewCLIErrorf("提交验收评价失败：%v", err)
+	}
+	return printCLIJSON("dispatch review", rec)
+}
+
+// resolveCLIProject 解析工作目录参数：留空取当前目录，并校验目录存在。
+func resolveCLIProject(raw string) (string, error) {
+	project := strings.TrimSpace(raw)
+	if project == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("获取当前工作目录失败：%w", err)
+		}
+		project = wd
+	}
+	abs, err := filepath.Abs(project)
+	if err != nil {
+		return "", fmt.Errorf("解析 --project 路径失败：%w", err)
+	}
+	if info, statErr := os.Stat(abs); statErr != nil || !info.IsDir() {
+		return "", fmt.Errorf("--project 目录不存在：%s", abs)
+	}
+	return abs, nil
+}
+
+// printCLIJSON 把结果编码为单行 JSON 写到 stdout。
+func printCLIJSON(label string, value any) int {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "myagent %s: 编码结果失败：%v\n", label, err)
+		return dispatchExitInvalid
+	}
+	fmt.Fprintln(os.Stdout, string(raw))
+	return dispatchExitDone
+}
+
+func dispatchDecisionCLIErrorf(format string, a ...any) int {
+	fmt.Fprintf(os.Stderr, "myagent dispatch decision: %s\n", fmt.Sprintf(format, a...))
+	return dispatchExitInvalid
+}
+
+func dispatchReviewCLIErrorf(format string, a ...any) int {
+	fmt.Fprintf(os.Stderr, "myagent dispatch review: %s\n", fmt.Sprintf(format, a...))
+	return dispatchExitInvalid
+}

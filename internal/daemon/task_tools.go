@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -238,6 +239,14 @@ func (s *scopedDispatchBackend) AnswerDispatch(ctx context.Context, runID, reque
 	return s.inner.AnswerDispatch(s.wrapCtx(ctx), runID, requestID, answer)
 }
 
+func (s *scopedDispatchBackend) GetDecision(ctx context.Context, req tools.DispatchDecisionRequest) (tools.DispatchDecision, error) {
+	return s.inner.GetDecision(s.wrapCtx(ctx), req)
+}
+
+func (s *scopedDispatchBackend) SubmitReview(ctx context.Context, req tools.DispatchReviewRequest) (tools.DispatchReviewRecord, error) {
+	return s.inner.SubmitReview(s.wrapCtx(ctx), req)
+}
+
 // resolveScope 核对服务端绑定范围与工具上下文：
 // 1. 服务端已绑定工作区/会话时，若工具上下文与之不一致则拒绝；
 // 2. 发起会话必须在 state.db 中存在、为 interactive 模式且归属同一工作区，阻止执行器与子会话递归分发。
@@ -428,6 +437,7 @@ func (b *dispatchBackend) CatalogDispatch(ctx context.Context) (tools.DispatchCa
 }
 
 // SubmitDispatch 实现 tools.DispatchBackend：校验绑定工作区与发起会话后提交任务。
+// 自动委派不接受执行器、档位、模型或坐标，只传任务事实、委派快照与追踪标识。
 func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.DispatchSubmitRequest) (tools.DispatchStatus, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
 	if err != nil {
@@ -442,12 +452,23 @@ func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.Dispatch
 	if err != nil {
 		return tools.DispatchStatus{}, err
 	}
+	facts, err := decodeTaskFacts(req.Facts)
+	if err != nil {
+		return tools.DispatchStatus{}, err
+	}
+	delegation, err := decodeDelegation(req.Delegation)
+	if err != nil {
+		return tools.DispatchStatus{}, err
+	}
 	rec, created, submitErr := b.svc.submitRequest(ctx, dispatchRequest{
-		Tier:            req.Tier,
-		Executor:        req.Executor,
-		Coord:           req.Coord,
 		ListID:          req.ListID,
 		SliceID:         req.SliceID,
+		TaskID:          req.TaskID,
+		TaskUID:         req.TaskUID,
+		TaskKind:        req.TaskKind,
+		ParentRunID:     req.ParentRunID,
+		Facts:           facts,
+		Delegation:      delegation,
 		Project:         wsPath,
 		Scratchpad:      req.Scratchpad,
 		Prompt:          prompt,
@@ -459,9 +480,6 @@ func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.Dispatch
 		Metadata:        string(req.Metadata),
 		ResultMode:      req.ResultMode,
 		ResultSchema:    req.ResultSchema,
-		ModelSource:     req.ModelSource,
-		ModelID:         req.ModelID,
-		Reasoning:       req.Reasoning,
 	})
 	if submitErr != nil {
 		return tools.DispatchStatus{}, submitErr
@@ -474,7 +492,72 @@ func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.Dispatch
 	if !api.TaskStatusActive(latest.Status) {
 		resultJSON = readResultJSON(latest.ResultPath)
 	}
-	return toToolDispatchStatusFromTask(toTaskRecord(latest, resultJSON, !created)), nil
+	// 提交后带回服务端实际选中的模型与理由，发起会话无需另查即可核对档位。
+	return b.statusWithDecision(ctx, latest, resultJSON, !created)
+}
+
+// statusWithDecision 把存储记录转成工具摘要，并合入服务端选型快照中的模型与理由。
+func (b *dispatchBackend) statusWithDecision(ctx context.Context, rec store.Dispatch, resultJSON json.RawMessage, reused bool) (tools.DispatchStatus, error) {
+	out := toToolDispatchStatusFromTask(toTaskRecord(rec, resultJSON, reused))
+	frozen, err := b.svc.readSelection(ctx, rec.RunID)
+	if err != nil {
+		return tools.DispatchStatus{}, err
+	}
+	out.SelectionMode = frozen.SelectionMode
+	if frozen.Selected != nil {
+		out.ModelFamily, out.ModelVersion = frozen.Selected.ModelFamily, frozen.Selected.Version
+	}
+	out.DecisionReason = frozen.Reason
+	return out, nil
+}
+
+// decodeTaskFacts 解析工具传入的任务事实对象原文；缺省返回 nil，交由服务端按默认事实选型。
+// 夹带执行器、档位、模型或授权字段一律拒绝，避免绕过服务端选型。
+func decodeTaskFacts(raw json.RawMessage) (*api.TaskFacts, error) {
+	trimmed := trimRawJSON(raw)
+	if trimmed == nil {
+		return nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, rpc.InvalidParams("facts 必须是 JSON 对象")
+	}
+	if err := rejectSelectionMetadata(trimmed); err != nil {
+		return nil, err
+	}
+	var facts api.TaskFacts
+	if err := json.Unmarshal(trimmed, &facts); err != nil {
+		return nil, rpc.InvalidParams("facts 解析失败：" + err.Error())
+	}
+	return &facts, nil
+}
+
+// decodeDelegation 解析工具传入的委派快照对象原文；缺省返回 nil，由服务端补齐正文摘要。
+// 夹带执行器、档位、模型或授权字段一律拒绝。
+func decodeDelegation(raw json.RawMessage) (*api.DelegationSnapshot, error) {
+	trimmed := trimRawJSON(raw)
+	if trimmed == nil {
+		return nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, rpc.InvalidParams("delegation 必须是 JSON 对象")
+	}
+	if err := rejectSelectionMetadata(trimmed); err != nil {
+		return nil, err
+	}
+	var delegation api.DelegationSnapshot
+	if err := json.Unmarshal(trimmed, &delegation); err != nil {
+		return nil, rpc.InvalidParams("delegation 解析失败：" + err.Error())
+	}
+	return &delegation, nil
+}
+
+// trimRawJSON 去掉 JSON 原文首尾空白，把空值与 null 视为未提供。
+func trimRawJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return trimmed
 }
 
 // GetDispatch 实现 tools.DispatchBackend：按 runId 获取绑定工作区与发起会话内的任务详情。
@@ -501,7 +584,7 @@ func (b *dispatchBackend) GetDispatch(ctx context.Context, runID string, include
 	if includeResult {
 		resultJSON = readResultJSON(rec.ResultPath)
 	}
-	return toToolDispatchStatusFromTask(toTaskRecord(rec, resultJSON, false)), nil
+	return b.statusWithDecision(ctx, rec, resultJSON, false)
 }
 
 // AnswerDispatch 实现 tools.DispatchBackend：按 requestId 直接回答绑定范围内运行中
@@ -689,6 +772,204 @@ func (b *dispatchBackend) CancelDispatch(ctx context.Context, runID string) (too
 		return tools.DispatchStatus{}, cancelErr
 	}
 	return toToolDispatchStatusFromTask(cancelled), nil
+}
+
+// GetDecision 实现 tools.DispatchBackend：返回绑定工作区与会话内一次运行的选型决策证据。
+// 跨会话或跨工作区查询一律拒绝，保证发起会话只能看到自己的运行。
+func (b *dispatchBackend) GetDecision(ctx context.Context, req tools.DispatchDecisionRequest) (tools.DispatchDecision, error) {
+	wsPath, sessionID, err := b.resolveScope(ctx)
+	if err != nil {
+		return tools.DispatchDecision{}, err
+	}
+	runID := strings.TrimSpace(req.RunID)
+	if runID == "" {
+		return tools.DispatchDecision{}, rpc.InvalidParams("runId 不能为空")
+	}
+	rec, getErr := b.svc.d.dispatches.Get(ctx, runID)
+	if getErr != nil {
+		return tools.DispatchDecision{}, mapDispatchGetError(getErr, runID)
+	}
+	if wsErr := checkWorkspaceScope(wsPath, rec.WorkspacePath); wsErr != nil {
+		return tools.DispatchDecision{}, wsErr
+	}
+	if sessErr := checkTaskSessionScope(sessionID, rec); sessErr != nil {
+		return tools.DispatchDecision{}, sessErr
+	}
+	detail, err := b.selectionService().getDecision(ctx, api.SelectionDecisionGetParams{
+		WorkspacePath: wsPath,
+		RunID:         runID,
+	})
+	if err != nil {
+		return tools.DispatchDecision{}, err
+	}
+	return toToolDispatchDecision(detail), nil
+}
+
+// selectionService 复用选型服务的决策查询与评价提交实现，
+// 避免在工具适配层重复校验与事件发布逻辑。
+func (b *dispatchBackend) selectionService() *selectionService {
+	return &selectionService{d: b.svc.d, dispatches: b.svc}
+}
+
+// SubmitReview 实现 tools.DispatchBackend：以主 Agent 身份提交结构化验收评价。
+// 幂等键由调用方提供，重复回报命中同一键时返回既有记录而不重复加分；跨会话写入被拒绝。
+func (b *dispatchBackend) SubmitReview(ctx context.Context, req tools.DispatchReviewRequest) (tools.DispatchReviewRecord, error) {
+	wsPath, sessionID, err := b.resolveScope(ctx)
+	if err != nil {
+		return tools.DispatchReviewRecord{}, err
+	}
+	runID := strings.TrimSpace(req.RunID)
+	if runID == "" {
+		return tools.DispatchReviewRecord{}, rpc.InvalidParams("runId 不能为空")
+	}
+	// 工具入口只能提交主 Agent 评价；用户纠正必须经桌面或命令行，不能由委派会话伪造。
+	kind := strings.TrimSpace(req.ReviewerKind)
+	if kind == "" {
+		kind = api.ReviewerKindMainAgent
+	}
+	if kind != api.ReviewerKindMainAgent {
+		return tools.DispatchReviewRecord{}, rpc.InvalidParams("委派会话只能提交主 Agent 评价，用户纠正请经桌面或命令行提交")
+	}
+	rec, getErr := b.svc.d.dispatches.Get(ctx, runID)
+	if getErr != nil {
+		return tools.DispatchReviewRecord{}, mapDispatchGetError(getErr, runID)
+	}
+	if wsErr := checkWorkspaceScope(wsPath, rec.WorkspacePath); wsErr != nil {
+		return tools.DispatchReviewRecord{}, wsErr
+	}
+	if sessErr := checkTaskSessionScope(sessionID, rec); sessErr != nil {
+		return tools.DispatchReviewRecord{}, sessErr
+	}
+	saved, err := b.selectionService().submitReview(ctx, nil, api.SelectionReviewSubmitParams{
+		WorkspacePath:           wsPath,
+		RunID:                   runID,
+		IdempotencyKey:          strings.TrimSpace(req.IdempotencyKey),
+		DeliveryStatus:          strings.TrimSpace(req.DeliveryStatus),
+		Responsibility:          strings.TrimSpace(req.Responsibility),
+		Remediation:             strings.TrimSpace(req.Remediation),
+		RemediationRounds:       req.RemediationRounds,
+		RemediationFilesChanged: req.RemediationFilesChanged,
+		RemediationElapsedSec:   req.RemediationElapsedSec,
+		ReviewerKind:            kind,
+		ReviewerID:              sessionID,
+		Criteria:                toAPICriteria(req.Criteria),
+		Evidence:                toAPIEvidence(req.Evidence),
+		Summary:                 req.Summary,
+		Notes:                   req.Notes,
+		CorrectsReviewID:        req.CorrectsReviewID,
+		Void:                    req.Void,
+		VoidReason:              req.VoidReason,
+	})
+	if err != nil {
+		return tools.DispatchReviewRecord{}, err
+	}
+	return toToolDispatchReview(saved), nil
+}
+
+// toAPICriteria 把工具侧验收条目转换为服务端契约结构。
+func toAPICriteria(items []tools.DispatchReviewCriterion) []api.ReviewCriterionResult {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]api.ReviewCriterionResult, 0, len(items))
+	for _, item := range items {
+		out = append(out, api.ReviewCriterionResult{
+			Criterion: item.Criterion, Passed: item.Passed, Evidence: item.Evidence, Note: item.Note,
+		})
+	}
+	return out
+}
+
+// toAPIEvidence 把工具侧客观证据转换为服务端契约结构。
+func toAPIEvidence(ev *tools.DispatchReviewEvidence) *api.ReviewEvidence {
+	if ev == nil {
+		return nil
+	}
+	out := &api.ReviewEvidence{
+		BuildPassed: ev.BuildPassed, TestsPassed: ev.TestsPassed,
+		FilesChanged: ev.FilesChanged, ExitCode: ev.ExitCode,
+		ElapsedSec: ev.ElapsedSec, LogExcerpt: ev.LogExcerpt,
+	}
+	for _, cmd := range ev.VerifyCommands {
+		out.VerifyCommands = append(out.VerifyCommands, api.VerifyCommandEvidence{
+			Cmd: cmd.Cmd, ExitCode: cmd.ExitCode, Summary: cmd.Summary,
+		})
+	}
+	return out
+}
+
+// toToolDispatchDecision 把服务端决策证据转换为工具侧结构，避免 tools 反向依赖 api。
+func toToolDispatchDecision(d api.SelectionDecisionDetail) tools.DispatchDecision {
+	out := tools.DispatchDecision{
+		RunID: d.RunID, TaskUID: d.TaskUID, TaskKind: d.TaskKind, TaskID: d.TaskID,
+		WorkspacePath: d.WorkspacePath, Status: d.Status, ResultStatus: d.ResultStatus,
+		SelectionMode: d.SelectionMode, Frozen: d.Frozen,
+	}
+	if d.Decision != nil {
+		snap := d.Decision
+		out.PolicyVersion = snap.PolicyVersion
+		out.Reason = snap.Reason
+		out.NoCandidateReason = snap.NoCandidateReason
+		out.ManualOverride = snap.ManualOverride
+		out.Escalated = snap.Escalated
+		out.FallbackUsed = snap.FallbackUsed
+		out.SelectedFinalScore = snap.SelectedFinalScore
+		if snap.Selected != nil {
+			out.Selected = &tools.DispatchDecisionCandidate{
+				Executor: snap.Selected.Executor, TierName: snap.Selected.TierName,
+				Provider: snap.Selected.Provider, ModelID: snap.Selected.ModelID,
+				Reasoning: snap.Selected.Reasoning, Version: snap.Selected.Version,
+				Eligible: true,
+			}
+		}
+		for _, c := range snap.Candidates {
+			item := tools.DispatchDecisionCandidate{
+				Executor: c.Candidate.Executor, TierName: c.Candidate.TierName,
+				Provider: c.Candidate.Provider, ModelID: c.Candidate.ModelID,
+				Reasoning: c.Candidate.Reasoning, Version: c.Candidate.Version,
+				Eligible: c.Eligible, ExcludedReasons: c.ExcludedReasons,
+				FinalScore: c.FinalScore, CostKnown: c.Cost.Known,
+				CostAmount: c.Cost.Amount, Reason: c.Reason,
+			}
+			out.Candidates = append(out.Candidates, item)
+		}
+	}
+	if d.Review != nil {
+		review := toToolDispatchReview(*d.Review)
+		out.Review = &review
+	}
+	return out
+}
+
+// toToolDispatchReview 把服务端评价记录转换为工具侧结构。
+func toToolDispatchReview(rec api.TaskReviewRecord) tools.DispatchReviewRecord {
+	out := tools.DispatchReviewRecord{
+		ReviewID: rec.ReviewID, Revision: rec.Revision, RunID: rec.RunID, TaskUID: rec.TaskUID,
+		ExecutionStatus: rec.ExecutionStatus, DeliveryStatus: rec.DeliveryStatus,
+		ReviewStatus: rec.ReviewStatus, Grade: rec.Grade, CountsTowardSample: rec.CountsTowardSample,
+		Responsibility: rec.Responsibility, Remediation: rec.Remediation,
+		ReviewerKind: rec.ReviewerKind, ReviewerID: rec.ReviewerID,
+		Summary: rec.Summary, Notes: rec.Notes, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+	}
+	for _, c := range rec.Criteria {
+		out.Criteria = append(out.Criteria, tools.DispatchReviewCriterion{
+			Criterion: c.Criterion, Passed: c.Passed, Evidence: c.Evidence, Note: c.Note,
+		})
+	}
+	if ev := rec.Evidence; ev != nil {
+		item := &tools.DispatchReviewEvidence{
+			BuildPassed: ev.BuildPassed, TestsPassed: ev.TestsPassed,
+			FilesChanged: ev.FilesChanged, ExitCode: ev.ExitCode,
+			ElapsedSec: ev.ElapsedSec, LogExcerpt: ev.LogExcerpt,
+		}
+		for _, cmd := range ev.VerifyCommands {
+			item.VerifyCommands = append(item.VerifyCommands, tools.DispatchVerifyCommand{
+				Cmd: cmd.Cmd, ExitCode: cmd.ExitCode, Summary: cmd.Summary,
+			})
+		}
+		out.Evidence = item
+	}
+	return out
 }
 
 // toToolDispatchStatusFromTask 把通用任务记录转换为工具侧摘要。

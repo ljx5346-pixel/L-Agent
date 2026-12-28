@@ -24,6 +24,10 @@ const (
 	maxLogWatchLimit     = 500
 	logWatchWaitAttempts = 5
 	logWatchWaitInterval = 20 * time.Millisecond
+	// maxFactsBytes 与 maxDelegationBytes 是任务事实与委派快照对象原文的字节上限，
+	// 与服务端事实列表项数上限相称，避免把超大对象塞进单次工具调用。
+	maxFactsBytes      = 64 * 1024
+	maxDelegationBytes = 4 * api.TaskMaxPromptLen
 )
 
 var requestIDRegexp = regexp.MustCompile(api.TaskRequestIDPattern)
@@ -31,29 +35,97 @@ var requestIDRegexp = regexp.MustCompile(api.TaskRequestIDPattern)
 type emptyInput struct{}
 
 type taskSubmitInput struct {
-	Prompt         string         `json:"prompt,omitempty" jsonschema:"任务提示词正文（原样传递），与 promptFile 二选一"`
-	PromptFile     string         `json:"promptFile,omitempty" jsonschema:"任务提示词文件路径（相对当前工作区或绝对路径），与 prompt 二选一"`
-	Title          string         `json:"title,omitempty" jsonschema:"可选任务标题，省略时从切片描述或提示词首行生成"`
-	Executor       string         `json:"executor,omitempty" jsonschema:"执行器模板名（如 self、claude、codex、agy、agy-wsl、kimi），省略按 self 处理"`
-	Tier           string         `json:"tier,omitempty" jsonschema:"模型档位简称，与 modelSource/modelId 二选一，省略取默认档位"`
-	ModelSource    string         `json:"modelSource,omitempty" jsonschema:"self 显式模型来源：aggregate、provider 或 official，须与 modelId 同时提供"`
-	ModelID        string         `json:"modelId,omitempty" jsonschema:"self 显式模型标识或外部执行器默认模型名"`
-	Reasoning      string         `json:"reasoning,omitempty" jsonschema:"推理强度：low、medium、high 或 max"`
-	Coord          string         `json:"coord,omitempty" jsonschema:"外部执行器整段执行坐标参数"`
-	ListID         string         `json:"listId,omitempty" jsonschema:"可选切片清单编号，须与 sliceId 同时提供或同时省略"`
-	SliceID        string         `json:"sliceId,omitempty" jsonschema:"可选切片编号，须与 listId 同时提供或同时省略"`
-	Scratchpad     string         `json:"scratchpad,omitempty" jsonschema:"可选日志与结果落盘目录（相对当前工作区或绝对路径）"`
-	TimeoutSec     int            `json:"timeoutSec,omitempty" jsonschema:"任务空闲超时秒数（0..86400），0 或省略使用默认超时"`
-	RequestID      string         `json:"requestId,omitempty" jsonschema:"幂等请求键（以字母数字开头，仅含字母数字及 . _ - :）；断线后用原 requestId 重试可取回同一运行"`
-	ResultMode     string         `json:"resultMode,omitempty" jsonschema:"结果约束模式：text（默认）、dev-pro 或 json_schema"`
+	Prompt     string `json:"prompt,omitempty" jsonschema:"任务提示词正文（原样传递），与 promptFile 二选一"`
+	PromptFile string `json:"promptFile,omitempty" jsonschema:"任务提示词文件路径（相对当前工作区或绝对路径），与 prompt 二选一"`
+	Title      string `json:"title,omitempty" jsonschema:"可选任务标题，省略时从切片描述或提示词首行生成"`
+	// TaskUID、TaskKind、TaskID 与 ParentRunID 是任务身份与追踪标识，不参与选型。
+	TaskUID     string `json:"taskUid,omitempty" jsonschema:"可选跨项目稳定任务标识 taskUid，独立任务可省略"`
+	TaskKind    string `json:"taskKind,omitempty" jsonschema:"可选任务形态：list（清单任务）或 standalone（独立任务），省略按清单编号推断"`
+	TaskID      string `json:"taskId,omitempty" jsonschema:"可选清单内任务编号 taskId，与 sliceId 同时提供时须一致"`
+	ParentRunID string `json:"parentRunId,omitempty" jsonschema:"可选父运行 runId，返工、接力或重选时指向上一次运行"`
+	// Facts 与 Delegation 是自动委派唯一可传的选型依据。
+	Facts      map[string]any `json:"facts,omitempty" jsonschema:"可选任务客观特征对象（category、taskType、techStack、difficulty、importance、riskLevel、verificationMode、acceptanceCriteria 等），服务端据此按策略统一选型；不得包含执行器、档位、模型或授权字段"`
+	Delegation map[string]any `json:"delegation,omitempty" jsonschema:"可选委派快照对象（prompt、promptFile、techStack、filesScope、readFiles、dependencies、acceptance 等）；不得包含执行器、档位、模型或授权字段"`
+	ListID     string         `json:"listId,omitempty" jsonschema:"可选切片清单编号，须与 sliceId 同时提供或同时省略"`
+	SliceID    string         `json:"sliceId,omitempty" jsonschema:"可选切片编号，须与 listId 同时提供或同时省略"`
+	Scratchpad string         `json:"scratchpad,omitempty" jsonschema:"可选日志与结果落盘目录（相对当前工作区或绝对路径）"`
+	TimeoutSec int            `json:"timeoutSec,omitempty" jsonschema:"任务空闲超时秒数（0..86400），0 或省略使用默认超时"`
+	RequestID  string         `json:"requestId,omitempty" jsonschema:"幂等请求键（以字母数字开头，仅含字母数字及 . _ - :）；断线后用原 requestId 重试可取回同一运行"`
+	ResultMode string         `json:"resultMode,omitempty" jsonschema:"结果约束模式：text（默认）、dev-pro 或 json_schema"`
+	// ResultSchema 与 Metadata 是结果契约与业务元数据，不得夹带选型或授权字段。
 	ResultSchema   map[string]any `json:"resultSchema,omitempty" jsonschema:"resultMode 为 json_schema 时的自定义 JSON Schema 对象"`
-	Metadata       map[string]any `json:"metadata,omitempty" jsonschema:"可选业务元数据对象"`
+	Metadata       map[string]any `json:"metadata,omitempty" jsonschema:"可选业务元数据对象，不得包含执行器、档位、模型或授权字段"`
 	WaitTimeoutSec int            `json:"waitTimeoutSec,omitempty" jsonschema:"可选提交后限时等待秒数（0..86400）；0 或省略则提交即返回，大于 0 则提交后最多等待该秒数并返回结果"`
+	// 以下字段已废弃，仅为识别旧客户端并给出明确迁移错误而保留声明；MCP SDK 会静默丢弃未声明入参，故须逐项列出。
+	Executor    string `json:"executor,omitempty" jsonschema:"已废弃：自动委派已收回指定执行器权限，传入即报迁移错误，请改传 facts 与 delegation"`
+	Tier        string `json:"tier,omitempty" jsonschema:"已废弃：自动委派已收回指定档位权限，传入即报迁移错误，请改传 facts 与 delegation"`
+	ModelSource string `json:"modelSource,omitempty" jsonschema:"已废弃：自动委派已收回指定模型来源权限，传入即报迁移错误，请改传 facts 与 delegation"`
+	ModelID     string `json:"modelId,omitempty" jsonschema:"已废弃：自动委派已收回指定模型标识权限，传入即报迁移错误，请改传 facts 与 delegation"`
+	Reasoning   string `json:"reasoning,omitempty" jsonschema:"已废弃：自动委派已收回指定推理强度权限，传入即报迁移错误，请改传 facts 与 delegation"`
+	Coord       string `json:"coord,omitempty" jsonschema:"已废弃：自动委派已收回指定执行坐标权限，传入即报迁移错误，请改传 facts 与 delegation"`
 }
 
+// taskDecisionInput 是 task_decision 工具的入参。
+type taskDecisionInput struct {
+	RunID string `json:"runId" jsonschema:"要查询选型决策的任务运行标识 runId"`
+}
+
+// taskReviewInput 是 task_review 工具的入参：提交结构化验收评价、修订或撤回。
+type taskReviewInput struct {
+	RunID          string `json:"runId" jsonschema:"被验收的任务运行标识 runId"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty" jsonschema:"幂等键；重复回报同一键返回既有记录且不重复加分"`
+	DeliveryStatus string `json:"deliveryStatus,omitempty" jsonschema:"交付状态：done、partial、blocked 或 failed，与执行状态、评价状态相互独立"`
+	// Responsibility 与 Remediation 决定等级推导与是否计入模型能力样本。
+	Responsibility          string                `json:"responsibility,omitempty" jsonschema:"责任归因：model、spec、rate_limit、upstream、cancelled、timeout、tooling 或 unknown"`
+	Remediation             string                `json:"remediation,omitempty" jsonschema:"补救动作：none、rework_same_tier、switch_channel、escalate_tier、return_spec、manual_takeover 或 abort"`
+	RemediationRounds       int                   `json:"remediationRounds,omitempty" jsonschema:"主 Agent 补救轮次"`
+	RemediationFilesChanged int                   `json:"remediationFilesChanged,omitempty" jsonschema:"主 Agent 补救改动文件数"`
+	RemediationElapsedSec   float64               `json:"remediationElapsedSec,omitempty" jsonschema:"主 Agent 补救耗时秒数"`
+	ReviewerKind            string                `json:"reviewerKind,omitempty" jsonschema:"评价者类别，省略按 main_agent 处理；user 仅允许用户经桌面或命令行提交，委派会话传入即被拒绝"`
+	Criteria                []taskReviewCriterion `json:"criteria,omitempty" jsonschema:"验收条目数组，每项含 criterion、passed、evidence、note"`
+	Evidence                *taskReviewEvidence   `json:"evidence,omitempty" jsonschema:"客观验收证据对象，含 buildPassed、testsPassed、verifyCommands、filesChanged、exitCode、elapsedSec、logExcerpt、artifactRefs"`
+	Summary                 string                `json:"summary,omitempty" jsonschema:"验收总结"`
+	Notes                   string                `json:"notes,omitempty" jsonschema:"验收备注"`
+	CorrectsReviewID        string                `json:"correctsReviewId,omitempty" jsonschema:"纠正目标评价 reviewId，须属于同一运行"`
+	Void                    bool                  `json:"void,omitempty" jsonschema:"为 true 时撤回该运行的有效评价，撤回后不计入有效样本"`
+	VoidReason              string                `json:"voidReason,omitempty" jsonschema:"撤回原因"`
+}
+
+// taskReviewCriterion 是一条验收条件的判定结果；passed 省略表示未评价。
+type taskReviewCriterion struct {
+	Criterion string `json:"criterion" jsonschema:"验收条件原文"`
+	Passed    *bool  `json:"passed,omitempty" jsonschema:"是否通过；省略表示未评价或未验证，与 false 不同"`
+	Evidence  string `json:"evidence,omitempty" jsonschema:"支撑该判定的证据摘要"`
+	Note      string `json:"note,omitempty" jsonschema:"补充说明"`
+}
+
+// taskReviewEvidence 是一次运行关联的客观验收证据；缺项保持省略，不推定通过。
+type taskReviewEvidence struct {
+	BuildPassed    *bool               `json:"buildPassed,omitempty" jsonschema:"编译是否通过"`
+	TestsPassed    *bool               `json:"testsPassed,omitempty" jsonschema:"测试是否通过"`
+	VerifyCommands []taskVerifyCommand `json:"verifyCommands,omitempty" jsonschema:"实际执行过的验证命令及其退出码"`
+	FilesChanged   []string            `json:"filesChanged,omitempty" jsonschema:"改动的文件路径列表"`
+	ExitCode       *int                `json:"exitCode,omitempty" jsonschema:"执行器退出码"`
+	ElapsedSec     *float64            `json:"elapsedSec,omitempty" jsonschema:"执行耗时秒数"`
+	LogExcerpt     string              `json:"logExcerpt,omitempty" jsonschema:"日志片段"`
+	ArtifactRefs   []string            `json:"artifactRefs,omitempty" jsonschema:"产物引用列表"`
+}
+
+// taskVerifyCommand 是一条实际执行过的验证命令及其退出码。
+type taskVerifyCommand struct {
+	Cmd      string `json:"cmd" jsonschema:"执行的命令原文"`
+	ExitCode *int   `json:"exitCode,omitempty" jsonschema:"命令退出码"`
+	Summary  string `json:"summary,omitempty" jsonschema:"结果摘要"`
+}
+
+// taskSubmitOutput 是 task_submit 的返回：任务记录加等待超时标记，
+// 并回显服务端实际选中的模型与理由，供发起会话核对档位。
 type taskSubmitOutput struct {
 	api.TaskRecord
-	TimedOut bool `json:"timedOut,omitempty"`
+	TimedOut      bool   `json:"timedOut,omitempty"`
+	SelectionMode string `json:"selectionMode,omitempty"`
+	// TaskRecord 已含 decision 与 selectionMode；这里补充理由原文便于直接读取。
+	Reason string `json:"decisionReason,omitempty"`
 }
 
 type taskGetInput struct {
@@ -148,9 +220,30 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_submit",
-		Description: "向当前绑定工作区下发任务，返回含 runId、requestId 与 reused 的结构化记录。prompt 与 promptFile 二选一（原样传递）；可选 executor、tier 或 modelSource/modelId、reasoning、coord、listId/sliceId、scratchpad、timeoutSec、resultMode/resultSchema、metadata；提供 requestId 可在断线后取回同一运行而不重投；waitTimeoutSec 为 0 或省略时提交即返回，大于 0 时提交后限时等待并在 timedOut 中标明是否超时。",
+		Description: "向当前绑定工作区下发任务，返回含 runId、requestId、reused 与服务端实际选中模型（tier、decision、selectionMode、decisionReason）的结构化记录。自动委派已收回指定模型权限：只能传任务事实 facts、委派快照 delegation 与追踪标识（taskUid、taskKind、taskId、parentRunId、listId/sliceId、requestId），执行器与模型档位由服务端按选型策略统一决定。prompt 与 promptFile 二选一（原样传递）；可选 title、scratchpad、timeoutSec、resultMode/resultSchema、metadata；提供 requestId 可在断线后取回同一运行而不重投；waitTimeoutSec 为 0 或省略时提交即返回，大于 0 时提交后限时等待并在 timedOut 中标明是否超时。旧客户端的 executor、tier、modelSource、modelId、reasoning、coord 一律报迁移错误，请改用 facts 与 delegation。",
 	}, func(ctx context.Context, in taskSubmitInput) (any, error) {
 		return handleTaskSubmit(ctx, c, workspace, in)
+	})
+
+	addValidatedTool(s, &mcp.Tool{
+		Name:        "task_decision",
+		Description: "按 runId 查询当前绑定工作区内一次运行的选型决策证据：服务端实际选中的执行器与档位、模型族与版本、选型理由、策略版本、候选评估与当前有效评价。跨会话或跨工作区查询被拒绝。",
+	}, func(ctx context.Context, in taskDecisionInput) (any, error) {
+		runID := strings.TrimSpace(in.RunID)
+		if runID == "" {
+			return nil, rpc.InvalidParams("runId 不能为空")
+		}
+		return rpc.Call(ctx, c, api.SelectionDecisionGet, api.SelectionDecisionGetParams{
+			WorkspacePath: workspace,
+			RunID:         runID,
+		})
+	})
+
+	addValidatedTool(s, &mcp.Tool{
+		Name:        "task_review",
+		Description: "按 runId 提交当前绑定工作区内一次运行的结构化验收评价、修订或撤回，返回含 reviewId、revision、grade、reviewStatus 与 countsTowardSample 的记录。幂等键 idempotencyKey 重复提交返回既有记录且不重复加分；交付状态 deliveryStatus 与执行状态、评价状态相互独立；责任归因 responsibility 与补救动作 remediation 决定等级推导与是否计入模型能力样本；criteria 为验收条目数组、evidence 为客观验收证据对象；void 为 true 时撤回有效评价。委派会话只能提交 main_agent 评价，用户纠正请经桌面或命令行提交。",
+	}, func(ctx context.Context, in taskReviewInput) (any, error) {
+		return handleTaskReview(ctx, c, workspace, in)
 	})
 
 	addValidatedTool(s, &mcp.Tool{
@@ -322,6 +415,12 @@ func addValidatedTool[In any](s *mcp.Server, tool *mcp.Tool, fn func(context.Con
 }
 
 func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in taskSubmitInput) (any, error) {
+	// 自动委派已收回指定模型权限：旧强制选型参数一律给出明确的迁移错误。
+	if legacy := legacySelectionParams(in); len(legacy) > 0 {
+		return nil, rpc.InvalidParams(fmt.Sprintf(
+			"自动委派已收回指定模型权限：不再接受 %s，请改传 facts 与 delegation，由服务端按选型策略决定执行器与档位",
+			strings.Join(legacy, "、")))
+	}
 	hasPrompt := strings.TrimSpace(in.Prompt) != ""
 	hasFile := strings.TrimSpace(in.PromptFile) != ""
 	if !hasPrompt && !hasFile {
@@ -353,6 +452,22 @@ func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in t
 	if err != nil {
 		return nil, err
 	}
+	factsRaw, err := marshalOptionalObject(in.Facts, maxFactsBytes, "facts")
+	if err != nil {
+		return nil, err
+	}
+	delegationRaw, err := marshalOptionalObject(in.Delegation, maxDelegationBytes, "delegation")
+	if err != nil {
+		return nil, err
+	}
+	facts, err := decodeOptionalObject[api.TaskFacts](factsRaw, "facts")
+	if err != nil {
+		return nil, err
+	}
+	delegation, err := decodeOptionalObject[api.DelegationSnapshot](delegationRaw, "delegation")
+	if err != nil {
+		return nil, err
+	}
 
 	rec, err := rpc.Call(ctx, c, api.TaskSubmit, api.TaskSubmitParams{
 		WorkspacePath: workspace,
@@ -360,17 +475,17 @@ func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in t
 		Prompt:        in.Prompt,
 		PromptFile:    strings.TrimSpace(in.PromptFile),
 		Title:         strings.TrimSpace(in.Title),
-		Executor:      strings.TrimSpace(in.Executor),
-		Tier:          strings.TrimSpace(in.Tier),
-		Coord:         strings.TrimSpace(in.Coord),
+		TaskUID:       strings.TrimSpace(in.TaskUID),
+		TaskKind:      strings.TrimSpace(in.TaskKind),
+		TaskID:        strings.TrimSpace(in.TaskID),
+		ParentRunID:   strings.TrimSpace(in.ParentRunID),
+		Facts:         facts,
+		Delegation:    delegation,
 		TimeoutSec:    in.TimeoutSec,
 		ListID:        strings.TrimSpace(in.ListID),
 		SliceID:       strings.TrimSpace(in.SliceID),
 		Scratchpad:    scratchpad,
 		Metadata:      metadata,
-		ModelSource:   strings.TrimSpace(in.ModelSource),
-		ModelID:       strings.TrimSpace(in.ModelID),
-		Reasoning:     strings.TrimSpace(in.Reasoning),
 		ResultMode:    strings.TrimSpace(in.ResultMode),
 		ResultSchema:  resultSchema,
 	})
@@ -378,7 +493,7 @@ func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in t
 		return nil, err
 	}
 	if in.WaitTimeoutSec == 0 {
-		return taskSubmitOutput{TaskRecord: rec}, nil
+		return newTaskSubmitOutput(rec, false), nil
 	}
 
 	includeResult := true
@@ -395,14 +510,125 @@ func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in t
 	if len(waitRes.Completed) > 0 {
 		out := waitRes.Completed[0]
 		out.Reused = rec.Reused
-		return taskSubmitOutput{TaskRecord: out}, nil
+		return newTaskSubmitOutput(mergeSubmitDecision(out, rec), false), nil
 	}
 	if len(waitRes.Pending) > 0 {
 		out := waitRes.Pending[0]
 		out.Reused = rec.Reused
-		return taskSubmitOutput{TaskRecord: out, TimedOut: waitRes.TimedOut}, nil
+		return newTaskSubmitOutput(mergeSubmitDecision(out, rec), waitRes.TimedOut), nil
 	}
-	return taskSubmitOutput{TaskRecord: rec, TimedOut: waitRes.TimedOut}, nil
+	return newTaskSubmitOutput(rec, waitRes.TimedOut), nil
+}
+
+// mergeSubmitDecision 在等待返回的记录缺少选型快照时补回提交回执中的决策，
+// 保证发起会话无论走提交即返回还是限时等待都能读到实际模型与理由。
+func mergeSubmitDecision(waitRec, submitRec api.TaskRecord) api.TaskRecord {
+	if waitRec.Decision == nil && submitRec.Decision != nil {
+		waitRec.Decision = submitRec.Decision
+	}
+	if waitRec.SelectionMode == "" {
+		waitRec.SelectionMode = submitRec.SelectionMode
+	}
+	if waitRec.TaskUID == "" {
+		waitRec.TaskUID = submitRec.TaskUID
+	}
+	return waitRec
+}
+
+// legacySelectionParams 返回旧客户端仍传入的强制选型参数名，用于给出明确的迁移错误。
+func legacySelectionParams(in taskSubmitInput) []string {
+	var fields []string
+	for _, item := range []struct{ name, value string }{
+		{"executor", in.Executor},
+		{"tier", in.Tier},
+		{"modelSource", in.ModelSource},
+		{"modelId", in.ModelID},
+		{"reasoning", in.Reasoning},
+		{"coord", in.Coord},
+	} {
+		if strings.TrimSpace(item.value) != "" {
+			fields = append(fields, item.name)
+		}
+	}
+	return fields
+}
+
+// newTaskSubmitOutput 组装提交结果，并从记录中提取服务端选型理由回显给发起会话。
+func newTaskSubmitOutput(rec api.TaskRecord, timedOut bool) taskSubmitOutput {
+	out := taskSubmitOutput{TaskRecord: rec, TimedOut: timedOut, SelectionMode: rec.SelectionMode}
+	if rec.Decision != nil {
+		if rec.Decision.SelectionMode != "" {
+			out.SelectionMode = rec.Decision.SelectionMode
+		}
+		out.Reason = rec.Decision.Reason
+	}
+	return out
+}
+
+// handleTaskReview 提交结构化验收评价；参数边界在客户端先校验一遍，
+// 运行归属、跨会话写入与幂等加分判定一律由服务端裁决。
+func handleTaskReview(ctx context.Context, c *rpc.Client, workspace string, in taskReviewInput) (any, error) {
+	runID := strings.TrimSpace(in.RunID)
+	if runID == "" {
+		return nil, rpc.InvalidParams("runId 不能为空")
+	}
+	key := strings.TrimSpace(in.IdempotencyKey)
+	if key != "" {
+		if err := validateOptionalRequestID(key); err != nil {
+			return nil, err
+		}
+	}
+	if utf8.RuneCountInString(in.Notes) > api.TaskMaxReviewNotesLen || utf8.RuneCountInString(in.Summary) > api.TaskMaxReviewNotesLen {
+		return nil, rpc.InvalidParams(fmt.Sprintf("summary 与 notes 均不得超过 %d 字上限", api.TaskMaxReviewNotesLen))
+	}
+	if len(in.Criteria) > api.TaskMaxReviewCriteria {
+		return nil, rpc.InvalidParams(fmt.Sprintf("criteria 条目超过 %d 条上限", api.TaskMaxReviewCriteria))
+	}
+	// 委派会话与 MCP 连接不得伪造用户纠正：用户纠正只能经桌面端独立入口提交。
+	kind := strings.TrimSpace(in.ReviewerKind)
+	if kind == "" {
+		kind = api.ReviewerKindMainAgent
+	}
+	if kind != api.ReviewerKindMainAgent {
+		return nil, rpc.InvalidParams("委派会话只能提交主 Agent 评价，用户纠正请经桌面端提交")
+	}
+	params := api.SelectionReviewSubmitParams{
+		WorkspacePath:           workspace,
+		RunID:                   runID,
+		IdempotencyKey:          key,
+		DeliveryStatus:          strings.TrimSpace(in.DeliveryStatus),
+		Responsibility:          strings.TrimSpace(in.Responsibility),
+		Remediation:             strings.TrimSpace(in.Remediation),
+		RemediationRounds:       in.RemediationRounds,
+		RemediationFilesChanged: in.RemediationFilesChanged,
+		RemediationElapsedSec:   in.RemediationElapsedSec,
+		ReviewerKind:            kind,
+		Summary:                 strings.TrimSpace(in.Summary),
+		Notes:                   in.Notes,
+		CorrectsReviewID:        strings.TrimSpace(in.CorrectsReviewID),
+		Void:                    in.Void,
+		VoidReason:              strings.TrimSpace(in.VoidReason),
+	}
+	for _, item := range in.Criteria {
+		params.Criteria = append(params.Criteria, api.ReviewCriterionResult{
+			Criterion: item.Criterion, Passed: item.Passed, Evidence: item.Evidence, Note: item.Note,
+		})
+	}
+	if ev := in.Evidence; ev != nil {
+		evidence := &api.ReviewEvidence{
+			BuildPassed: ev.BuildPassed, TestsPassed: ev.TestsPassed,
+			FilesChanged: ev.FilesChanged, ExitCode: ev.ExitCode,
+			ElapsedSec: ev.ElapsedSec, LogExcerpt: ev.LogExcerpt,
+			ArtifactRefs: ev.ArtifactRefs,
+		}
+		for _, cmd := range ev.VerifyCommands {
+			evidence.VerifyCommands = append(evidence.VerifyCommands, api.VerifyCommandEvidence{
+				Cmd: cmd.Cmd, ExitCode: cmd.ExitCode, Summary: cmd.Summary,
+			})
+		}
+		params.Evidence = evidence
+	}
+	return rpc.Call(ctx, c, api.TaskReviewSubmit, params)
 }
 
 func handleLogWatch(ctx context.Context, c *rpc.Client, workspace string, in logWatchInput) (any, error) {
@@ -596,6 +822,19 @@ func validateWaitBounds(runID string, runIDs []string, mode string, timeoutSec i
 		return rpc.InvalidParams(fmt.Sprintf("timeoutSec 须在 0..%d 之间，实际为 %d", api.TaskMaxWaitTimeoutSec, timeoutSec))
 	}
 	return nil
+}
+
+// decodeOptionalObject 把已编码的对象原文还原为服务端契约结构；原文为空时返回 nil。
+func decodeOptionalObject[T any](raw json.RawMessage, name string) (*T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, rpc.InvalidParams(fmt.Sprintf("%s 解析失败: %v", name, err))
+	}
+	return &out, nil
 }
 
 func marshalOptionalObject(obj map[string]any, maxBytes int, name string) (json.RawMessage, error) {
