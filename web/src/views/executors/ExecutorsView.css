@@ -1,0 +1,380 @@
+/*
+ * 下发器管理页新增样式：档位成本与来源编辑区、选型策略表单、三类模型榜单。
+ * 只补充本轮新增的结构，不改动 layout.css 中既有的 .ma-executors__* 规则；
+ * 颜色、字号、间距一律复用主题令牌，不写品牌色硬编码。
+ */
+
+/* ==================== 档位行内编辑：选型成本与来源分区 ==================== */
+
+.ma-executors__editor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: var(--border-width) solid var(--border);
+}
+
+.ma-executors__editor-title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dim);
+}
+
+.ma-executors__cost-pill {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+/* ==================== 选型策略表单 ==================== */
+
+.ma-selection-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ma-selection-policy__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.ma-selection-policy__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.ma-selection-policy__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.ma-selection-policy__hint {
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-selection-policy__notice {
+  margin: 0;
+  color: var(--ok);
+  font-size: var(--font-size-caption);
+}
+
+.ma-selection-policy__conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: var(--border-width) solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  border-radius: var(--radius);
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: var(--font-size-caption);
+}
+
+.ma-selection-policy__conflict p {
+  margin: 0;
+  color: var(--dim);
+}
+
+.ma-selection-policy__group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.ma-selection-policy__group legend {
+  padding: 0 6px;
+  color: var(--text);
+  font-size: var(--font-size-label);
+  font-weight: 600;
+}
+
+.ma-selection-policy__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 8px 10px;
+}
+
+.ma-selection-policy__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ma-selection-policy__field--wide {
+  grid-column: span 2;
+}
+
+.ma-selection-policy__field--full {
+  grid-column: 1 / -1;
+}
+
+.ma-selection-policy__field > span {
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.ma-selection-policy__field input,
+.ma-selection-policy__field select {
+  height: 28px;
+  padding: 0 8px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.ma-selection-policy__field input:focus-visible,
+.ma-selection-policy__field select:focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: var(--focus-offset);
+}
+
+.ma-selection-policy__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: end;
+  height: 28px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.ma-selection-policy__check input {
+  accent-color: var(--accent);
+}
+
+.ma-selection-policy__empty {
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+}
+
+.ma-selection-policy__category {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+}
+
+.ma-selection-policy__category-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ma-selection-policy__buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: var(--border-width) solid var(--border);
+}
+
+.ma-selection-policy__buckets-head,
+.ma-selection-policy__bucket {
+  display: grid;
+  grid-template-columns: minmax(60px, 1fr) repeat(3, minmax(84px, 1fr)) minmax(80px, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.ma-selection-policy__buckets-head {
+  color: var(--dim);
+  font-size: 11px;
+}
+
+.ma-selection-policy__bucket {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ma-selection-policy__bucket input {
+  height: 28px;
+  padding: 0 8px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.ma-selection-policy__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.ma-selection-policy__footer .ma-selection-policy__field {
+  flex: 1;
+  min-width: 240px;
+}
+
+@media (max-width: 900px) {
+  .ma-selection-policy__buckets-head {
+    display: none;
+  }
+
+  .ma-selection-policy__bucket {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .ma-selection-policy__field--wide {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ==================== 三类模型榜单 ==================== */
+
+.ma-model-ranks {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ma-model-ranks__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px 14px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.ma-model-ranks__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ma-model-ranks__field > span {
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.ma-model-ranks__field input,
+.ma-model-ranks__field select {
+  height: 28px;
+  padding: 0 8px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.ma-model-ranks__field input:focus-visible,
+.ma-model-ranks__field select:focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: var(--focus-offset);
+}
+
+.ma-model-ranks__table-wrap {
+  overflow-x: auto;
+  min-width: 0;
+}
+
+.ma-model-ranks__table th[scope='row'] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ma-model-ranks__name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.ma-model-ranks__meta {
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.ma-model-ranks__tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.ma-model-ranks__cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.ma-model-ranks__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 4px;
+}
+
+.ma-model-ranks__trace {
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+
+.ma-model-ranks__pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dim);
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}

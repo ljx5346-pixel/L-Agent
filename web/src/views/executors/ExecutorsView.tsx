@@ -1,8 +1,9 @@
 /**
  * 下发器管理设置页：
  * - 「模型与档位」页签：按执行器简洁列出模型档位，支持一键启用/禁用、行内编辑参数与新增/删除档位。
- * - 「模型排行榜」页签：跨下发器比较评分，禁用和停用的模型仍参与排名。
- * - 「管理会话」页签：通过自然语言批量接入下发器或维护榜单评分。
+ * - 「选型策略」页签：维护评分权重、类别门槛与预算、样本限幅与返工升档上限，保存生成新版本。
+ * - 「模型榜单」页签：服务端排序与筛选的基础能力、实战、性价比三榜。
+ * - 「管理会话」页签：通过自然语言批量接入下发器或维护档位评分，不能代用户改策略。
  */
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -37,6 +38,8 @@ import {
   type ExecutorHostGroup,
   type ExecutorTemplateItem,
   type ExecutorTierItem,
+  type MetricScoreSource,
+  type RelativeCost,
   type SessionLogEvent,
 } from '../../api/types';
 import {
@@ -49,6 +52,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Settings,
   Square,
   Star,
   Tag,
@@ -63,6 +67,9 @@ import {
   type ChatFlowState,
 } from '../session/model';
 import { CLIAccountsPanel } from './CLIAccountsPanel';
+import { ModelRanks } from './ModelRanks';
+import { SelectionPolicy } from './SelectionPolicy';
+import './ExecutorsView.css';
 
 /** 目前只有 claude、codex 支持账号快照切换。 */
 const CLI_ACCOUNT_SWITCHABLE_TOOLS = new Set(['claude', 'codex']);
@@ -71,11 +78,19 @@ const DEFAULT_ADMIN_SESSION_ID = 'executor-admin';
 
 const PRICE_HINT = '相对单价，数值越低，成本越低';
 const QUOTA_HINT = '单个模型的相对额度上限，数值越高，可用量越大';
+const COST_HINT = '正小数相对成本，参与单次预算比较；留空表示未知，不以旧整数价格代替';
 const SCORE_COLUMNS = [
   { key: 'intelligenceIndex', label: '智能', hint: '智能指数，综合能力评分' },
   { key: 'sweAtlasQna', label: 'SWE', hint: 'SWE-Atlas QnA，软件工程问答评分' },
   { key: 'terminalBench', label: 'TB', hint: 'Terminal-Bench，终端任务评分' },
   { key: 'frontierCode', label: 'FC', hint: 'FrontierCode，编程能力评分' },
+] as const;
+
+const EXECUTOR_TABS = [
+  { id: 'list', label: '模型与档位', Icon: Layers },
+  { id: 'policy', label: '选型策略', Icon: Settings },
+  { id: 'ranking', label: '模型榜单', Icon: Star },
+  { id: 'session', label: '管理会话', Icon: Cpu },
 ] as const;
 
 function revealEditor(editor: HTMLDivElement | null) {
@@ -100,77 +115,20 @@ interface TierDraft {
   terminalBench: string;
   frontierCode: string;
   scoreSource: string;
+  scoreSourceNote: string;
   readiness: string;
-}
-
-function formatScore(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) {
-    return '—';
-  }
-  return Number.isInteger(value) ? String(value) : value.toFixed(1);
-}
-
-type ScoreKey = typeof SCORE_COLUMNS[number]['key'];
-type RankedModel = Pick<ExecutorTierItem, 'tierName' | 'readiness' | ScoreKey>;
-
-const EXECUTOR_TABS = [
-  { id: 'list', label: '模型与档位', Icon: Layers },
-  { id: 'ranking', label: '模型排行榜', Icon: Star },
-  { id: 'session', label: '管理会话', Icon: Cpu },
-] as const;
-
-function ModelStatus({ readiness }: { readiness: string }) {
-  switch (readiness) {
-    case EXECUTOR_READINESS_READY: return <Tag variant="ok">已启用</Tag>;
-    case EXECUTOR_READINESS_DISABLED: return <Tag>已禁用</Tag>;
-    case EXECUTOR_READINESS_STOPPED: return <Tag variant="warn">已停用</Tag>;
-    default: return <Tag>未知</Tag>;
-  }
-}
-
-export function ModelRanking({ models }: { models: RankedModel[] }) {
-  const [metric, setMetric] = useState<ScoreKey>('intelligenceIndex');
-  const rows = [...models].sort((a, b) =>
-    (b[metric] ?? -Infinity) - (a[metric] ?? -Infinity) || a.tierName.localeCompare(b.tierName),
-  );
-  let rank = 0;
-  return (
-    <table className="ma-executors__ranking" aria-label="现有模型排行榜">
-      <thead>
-        <tr>
-          <th>排名</th>
-          <th>模型</th>
-          <th>状态</th>
-          {SCORE_COLUMNS.map(({ key, label, hint }) => (
-            <th key={key} aria-sort={metric === key ? 'descending' : undefined}>
-              <button type="button" title={hint} onClick={() => setMetric(key)}>
-                {key === 'intelligenceIndex' ? '智能指数' : label}
-                <span aria-hidden="true"> ↓</span>
-              </button>
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row, index) => {
-          const score = row[metric];
-          if (score !== rows[index - 1]?.[metric]) rank = index + 1;
-          return (
-            <tr key={index}>
-              <td>{score === null ? '—' : rank}</td>
-              <th scope="row">{row.tierName}</th>
-              <td><ModelStatus readiness={row.readiness} /></td>
-              {SCORE_COLUMNS.map(({ key }) => (
-                <td key={key} className={metric === key ? 'is-ranked' : undefined}>
-                  {formatScore(row[key])}
-                </td>
-              ))}
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  );
+  /** 相对成本（正小数）；留空表示未知，不以旧整数价格代替。 */
+  relativeCost: string;
+  costSourceNote: string;
+  modelFamily: string;
+  modelId: string;
+  version: string;
+  reasoning: string;
+  provider: string;
+  accountId: string;
+  capabilities: string;
+  /** 逐项评分来源；留空表示沿用档位来源。 */
+  metricSources: Record<string, string>;
 }
 
 function toInputStr(value: number | null): string {
@@ -199,6 +157,94 @@ function parseFloatOrZero(raw: string): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** 策略侧使用的标准指标键，与服务端 selection.Metric* 保持一致。 */
+const SELECTION_METRIC_KEYS = [
+  { key: 'swe_atlas_qna', label: 'SWE-Atlas QnA', field: 'sweAtlasQna' },
+  { key: 'terminal_bench', label: 'Terminal-Bench', field: 'terminalBench' },
+  { key: 'frontier_code', label: 'FrontierCode', field: 'frontierCode' },
+] as const;
+
+/** 逐项评分来源可选取值，与服务端 metricSources 枚举一致。 */
+const METRIC_SOURCE_OPTIONS = [
+  { value: '', label: '沿用档位来源' },
+  { value: 'measured', label: '榜单实测' },
+  { value: 'user_given', label: '用户给定' },
+  { value: 'folded', label: '折算推导' },
+  { value: 'estimated', label: '估算' },
+  { value: 'unknown', label: '来源未知' },
+  { value: 'missing', label: '缺分' },
+] as const;
+
+const COST_SOURCE_LABELS: Record<string, string> = {
+  user_given: '用户填写',
+  legacy_price: '旧整数价格折算',
+  unknown: '未知',
+};
+
+/** 相对成本标签：未知与零值分开呈现，未配置时明确标为未知而不显示 0。 */
+function renderCostPill(cost: RelativeCost | undefined) {
+  if (!cost) {
+    return (
+      <span className="ma-executors__stopped-pill" title="服务端未回填相对成本，按未知展示">
+        成本未知
+      </span>
+    );
+  }
+  const source = cost.source ? (COST_SOURCE_LABELS[cost.source] ?? cost.source) : '来源未知';
+  const trace = [
+    `口径 ${source}`,
+    cost.legacyPrice != null ? `旧价格原值 ${cost.legacyPrice}` : '',
+    cost.unit ? `单位 ${cost.unit}` : '',
+    cost.sourceNote ?? '',
+  ].filter((part) => part !== '').join(' · ');
+  if (!cost.known || cost.amount == null || !Number.isFinite(cost.amount)) {
+    return <span className="ma-executors__stopped-pill" title={trace}>成本未知</span>;
+  }
+  const amount = cost.amount >= 10
+    ? cost.amount.toFixed(2)
+    : cost.amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  return (
+    <span className="ma-executors__cost-pill" title={trace}>
+      {`成本 ${amount}`}
+    </span>
+  );
+}
+
+function parseRelativeCost(raw: unknown): RelativeCost | undefined {
+  const rec = asRecord(raw);
+  if (!rec || typeof rec.known !== 'boolean') {
+    return undefined;
+  }
+  const amount = readNumber(rec.amount);
+  const legacyPrice = readNumber(rec.legacyPrice);
+  return {
+    known: rec.known,
+    ...(amount !== undefined ? { amount } : {}),
+    ...(readString(rec.unit) !== undefined ? { unit: readString(rec.unit) } : {}),
+    ...(legacyPrice !== undefined ? { legacyPrice } : {}),
+    ...(readString(rec.source) !== undefined ? { source: readString(rec.source) } : {}),
+    ...(readString(rec.sourceNote) !== undefined ? { sourceNote: readString(rec.sourceNote) } : {}),
+  };
+}
+
+const METRIC_SOURCE_VALUES = new Set<string>(METRIC_SOURCE_OPTIONS.map((option) => option.value).filter((value) => value !== ''));
+
+function parseMetricSources(raw: unknown): Record<string, MetricScoreSource> | undefined {
+  const rec = asRecord(raw);
+  if (!rec) {
+    return undefined;
+  }
+  const out: Record<string, MetricScoreSource> = {};
+  for (const [name, value] of Object.entries(rec)) {
+    const source = readString(value);
+    // 服务端未回填或给出未知取值时保持缺省，不推断为某一来源。
+    if (source !== undefined && METRIC_SOURCE_VALUES.has(source)) {
+      out[name] = source as MetricScoreSource;
+    }
+  }
+  return out;
+}
+
 function parseTierItem(raw: unknown): ExecutorTierItem | null {
   const rec = asRecord(raw);
   const tierName = readString(rec?.tierName);
@@ -206,6 +252,17 @@ function parseTierItem(raw: unknown): ExecutorTierItem | null {
     return null;
   }
   const readScore = (key: string): number | null => readNumber(rec?.[key]) ?? null;
+  const provider = readString(rec?.provider);
+  const accountId = readString(rec?.accountId);
+  const modelFamily = readString(rec?.modelFamily);
+  const modelId = readString(rec?.modelId);
+  const version = readString(rec?.version);
+  const reasoning = readString(rec?.reasoning);
+  const capabilities = readArray(rec?.capabilities)
+    ?.map((item) => readString(item))
+    .filter((item): item is string => item !== undefined);
+  const relativeCost = parseRelativeCost(rec?.relativeCost);
+  const metricSources = parseMetricSources(rec?.metricSources);
   return {
     tierName,
     coord: readString(rec?.coord) ?? '',
@@ -219,6 +276,15 @@ function parseTierItem(raw: unknown): ExecutorTierItem | null {
     scoreSourceNote: readString(rec?.scoreSourceNote) ?? '',
     readiness: readString(rec?.readiness) ?? '',
     updatedAt: readNumber(rec?.updatedAt) ?? 0,
+    ...(provider !== undefined ? { provider } : {}),
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(modelFamily !== undefined ? { modelFamily } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(relativeCost !== undefined ? { relativeCost } : {}),
+    ...(metricSources !== undefined ? { metricSources } : {}),
   };
 }
 
@@ -287,7 +353,6 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
   const [listError, setListError] = useState('');
   const [togglingKey, setTogglingKey] = useState('');
   const [expanded, setExpanded] = useState<string[]>([]);
-  const showRanking = activeTab === 'ranking';
   const [draft, setDraft] = useState<TierDraft | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [deletingKey, setDeletingKey] = useState('');
@@ -473,6 +538,11 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
 
   const openEdit = useCallback((templateName: string, row: ExecutorTierItem) => {
     setListError('');
+    const metricSources: Record<string, string> = {};
+    for (const { key } of SELECTION_METRIC_KEYS) {
+      metricSources[key] = row.metricSources?.[key] ?? '';
+    }
+    const cost = row.relativeCost;
     setDraft({
       templateName,
       tierName: row.tierName,
@@ -485,12 +555,28 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
       terminalBench: toInputStr(row.terminalBench),
       frontierCode: toInputStr(row.frontierCode),
       scoreSource: row.scoreSource || 'user_given',
+      scoreSourceNote: row.scoreSourceNote ?? '',
       readiness: row.readiness || EXECUTOR_READINESS_READY,
+      // 未知成本保持留空，不能用旧整数价格或零值代替。
+      relativeCost: cost?.known && cost.amount != null && Number.isFinite(cost.amount) ? String(cost.amount) : '',
+      costSourceNote: cost?.sourceNote ?? '',
+      modelFamily: row.modelFamily ?? '',
+      modelId: row.modelId ?? '',
+      version: row.version ?? '',
+      reasoning: row.reasoning ?? '',
+      provider: row.provider ?? '',
+      accountId: row.accountId ?? '',
+      capabilities: (row.capabilities ?? []).join(', '),
+      metricSources,
     });
   }, []);
 
   const openNewTier = useCallback((templateName: string) => {
     setListError('');
+    const metricSources: Record<string, string> = {};
+    for (const { key } of SELECTION_METRIC_KEYS) {
+      metricSources[key] = '';
+    }
     setDraft({
       templateName,
       tierName: '',
@@ -503,7 +589,18 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
       terminalBench: '',
       frontierCode: '',
       scoreSource: 'user_given',
+      scoreSourceNote: '',
       readiness: EXECUTOR_READINESS_READY,
+      relativeCost: '',
+      costSourceNote: '',
+      modelFamily: '',
+      modelId: '',
+      version: '',
+      reasoning: '',
+      provider: '',
+      accountId: '',
+      capabilities: '',
+      metricSources,
     });
   }, []);
 
@@ -516,6 +613,39 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
       setListError('模型/档位名称不能为空');
       return;
     }
+    // 相对成本必须是正小数；留空按显式未知提交，不折算为零或旧整数价格。
+    const costText = draft.relativeCost.trim();
+    let relativeCost: RelativeCost;
+    if (costText !== '') {
+      const amount = Number(costText);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        setListError('相对成本必须是有限的正小数；未知请留空');
+        return;
+      }
+      relativeCost = {
+        amount,
+        known: true,
+        source: 'user_given',
+        ...(draft.costSourceNote.trim() !== '' ? { sourceNote: draft.costSourceNote.trim() } : {}),
+      };
+    } else {
+      relativeCost = {
+        known: false,
+        source: 'unknown',
+        ...(draft.costSourceNote.trim() !== '' ? { sourceNote: draft.costSourceNote.trim() } : {}),
+      };
+    }
+    const metricSources: Record<string, MetricScoreSource> = {};
+    for (const { key } of SELECTION_METRIC_KEYS) {
+      const source = draft.metricSources[key];
+      if (source !== undefined && source !== '' && METRIC_SOURCE_VALUES.has(source)) {
+        metricSources[key] = source as MetricScoreSource;
+      }
+    }
+    const capabilities = draft.capabilities
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item !== '');
     setSavingDraft(true);
     setListError('');
     try {
@@ -530,7 +660,17 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
         terminalBench: parseOptionalFloat(draft.terminalBench),
         frontierCode: parseOptionalFloat(draft.frontierCode),
         scoreSource: draft.scoreSource || 'user_given',
+        ...(draft.scoreSourceNote.trim() !== '' ? { scoreSourceNote: draft.scoreSourceNote.trim() } : {}),
         readiness: draft.readiness || EXECUTOR_READINESS_READY,
+        relativeCost,
+        ...(Object.keys(metricSources).length > 0 ? { metricSources } : {}),
+        ...(capabilities.length > 0 ? { capabilities } : {}),
+        ...(draft.modelFamily.trim() !== '' ? { modelFamily: draft.modelFamily.trim() } : {}),
+        ...(draft.modelId.trim() !== '' ? { modelId: draft.modelId.trim() } : {}),
+        ...(draft.version.trim() !== '' ? { version: draft.version.trim() } : {}),
+        ...(draft.reasoning.trim() !== '' ? { reasoning: draft.reasoning.trim() } : {}),
+        ...(draft.provider.trim() !== '' ? { provider: draft.provider.trim() } : {}),
+        ...(draft.accountId.trim() !== '' ? { accountId: draft.accountId.trim() } : {}),
       });
       if (!mountedRef.current) {
         return;
@@ -735,6 +875,138 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
           </label>
         ))}
       </div>
+
+      <div className="ma-executors__editor-section">
+        <span className="ma-executors__editor-title">选型成本与模型标识</span>
+        <div className="ma-executors__editor-grid">
+          <label className="ma-executors__field">
+            <span title={COST_HINT}>相对成本</span>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              placeholder="未知"
+              value={activeDraft.relativeCost}
+              onChange={(e) => setDraft({ ...activeDraft, relativeCost: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field ma-executors__field--wide">
+            <span title="成本口径说明，如折算依据或补录原因">成本说明</span>
+            <input
+              type="text"
+              placeholder="未填写"
+              value={activeDraft.costSourceNote}
+              onChange={(e) => setDraft({ ...activeDraft, costSourceNote: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field">
+            <span title="模型家族，与模型版本独立">模型家族</span>
+            <input
+              type="text"
+              placeholder="未知"
+              value={activeDraft.modelFamily}
+              onChange={(e) => setDraft({ ...activeDraft, modelFamily: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field">
+            <span title="模型标识">模型 ID</span>
+            <input
+              type="text"
+              placeholder="未知"
+              value={activeDraft.modelId}
+              onChange={(e) => setDraft({ ...activeDraft, modelId: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field">
+            <span title="模型版本，与策略版本独立">模型版本</span>
+            <input
+              type="text"
+              placeholder="未知"
+              value={activeDraft.version}
+              onChange={(e) => setDraft({ ...activeDraft, version: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field">
+            <span title="实际下发的推理档">推理档</span>
+            <input
+              type="text"
+              placeholder="未指定"
+              value={activeDraft.reasoning}
+              onChange={(e) => setDraft({ ...activeDraft, reasoning: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field">
+            <span title="渠道；留空表示档位默认值">渠道</span>
+            <input
+              type="text"
+              placeholder="档位默认"
+              value={activeDraft.provider}
+              onChange={(e) => setDraft({ ...activeDraft, provider: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field">
+            <span title="账号；不同账号可配置独立成本">账号</span>
+            <input
+              type="text"
+              placeholder="档位默认"
+              value={activeDraft.accountId}
+              onChange={(e) => setDraft({ ...activeDraft, accountId: e.target.value })}
+            />
+          </label>
+          <label className="ma-executors__field ma-executors__field--wide">
+            <span title="英文逗号分隔，留空表示不声明额外能力">能力</span>
+            <input
+              type="text"
+              placeholder="无"
+              value={activeDraft.capabilities}
+              onChange={(e) => setDraft({ ...activeDraft, capabilities: e.target.value })}
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="ma-executors__editor-section">
+        <span className="ma-executors__editor-title">评分来源</span>
+        <div className="ma-executors__editor-grid">
+          <label className="ma-executors__field">
+            <span title="档位整体评分来源">档位来源</span>
+            <select
+              value={activeDraft.scoreSource}
+              onChange={(e) => setDraft({ ...activeDraft, scoreSource: e.target.value })}
+            >
+              <option value="measured">榜单实测</option>
+              <option value="user_given">用户给定</option>
+              <option value="folded">折算推导</option>
+            </select>
+          </label>
+          <label className="ma-executors__field ma-executors__field--wide">
+            <span title="榜单出处、折算公式或补录依据">来源说明</span>
+            <input
+              type="text"
+              placeholder="未填写"
+              value={activeDraft.scoreSourceNote}
+              onChange={(e) => setDraft({ ...activeDraft, scoreSourceNote: e.target.value })}
+            />
+          </label>
+          {SELECTION_METRIC_KEYS.map(({ key, label }) => (
+            <label key={key} className="ma-executors__field">
+              <span title={`${label} 的评分来源；留空沿用档位来源`}>{label} 来源</span>
+              <select
+                value={activeDraft.metricSources[key] ?? ''}
+                onChange={(e) => setDraft({
+                  ...activeDraft,
+                  metricSources: { ...activeDraft.metricSources, [key]: e.target.value },
+                })}
+              >
+                {METRIC_SOURCE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      </div>
+
       <div className="ma-executors__editor-actions">
         {!activeDraft.isNew && (
           <Button
@@ -783,7 +1055,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
         </div>
 
         <div className="ma-executors__toolbar">
-          {activeTab !== 'session' ? (
+          {activeTab === 'list' ? (
             <>
               <span className="ma-executors__summary">
                 {`${readyTiers} / ${totalTiers} 已启用`}
@@ -798,7 +1070,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                 刷新
               </Button>
             </>
-          ) : (
+          ) : activeTab === 'session' ? (
             <>
               {tier !== '' && <span className="ma-executors__summary">{`当前档位：${tier}`}</span>}
               {running && (
@@ -818,7 +1090,7 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                 新建会话
               </Button>
             </>
-          )}
+          ) : null}
         </div>
       </header>
 
@@ -827,17 +1099,20 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
           {listError !== '' && (
             <p className="ma-executors__error" role="alert">{listError}</p>
           )}
-          {!loading && listError === '' && (showRanking ? !totalTiers : !allTemplates.length) && (
+
+          {activeTab === 'policy' && <SelectionPolicy />}
+
+          {activeTab === 'ranking' && <ModelRanks />}
+
+          {activeTab === 'list' && !loading && listError === '' && !allTemplates.length && (
             <div className="ma-executors__empty">
               <p className="ma-executors__notice">
-                {showRanking ? '暂无模型，请先在“模型与档位”中添加模型。' : '尚未接入下发器，可切换到“管理会话”接入新的执行器。'}
+                尚未接入下发器，可切换到“管理会话”接入新的执行器。
               </p>
             </div>
           )}
 
-          {showRanking ? (
-            totalTiers > 0 && <ModelRanking models={allTemplates.flatMap((tpl) => tpl.tiers)} />
-          ) : allTemplates.map((tpl) => {
+          {activeTab === 'list' && allTemplates.map((tpl) => {
             const open = expanded.includes(tpl.name);
             const isAddingHere = draft?.isNew && draft.templateName === tpl.name;
             return (
@@ -902,6 +1177,15 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
                                   <span>{row.tierName}</span>
                                   {row.readiness === EXECUTOR_READINESS_STOPPED && (
                                     <span className="ma-executors__stopped-pill">停用</span>
+                                  )}
+                                  {row.readiness === EXECUTOR_READINESS_DISABLED && (
+                                    <span className="ma-executors__stopped-pill">禁用</span>
+                                  )}
+                                  {renderCostPill(row.relativeCost)}
+                                  {row.version && (
+                                    <span className="ma-executors__stopped-pill" title="模型版本，与策略版本独立">
+                                      {row.version}
+                                    </span>
                                   )}
                                 </div>
                                 <span className="ma-executors__num">{row.price}</span>
