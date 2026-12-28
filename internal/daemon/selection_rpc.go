@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -53,7 +54,7 @@ func (s *selectionService) registerRPC(r *rpc.Router) {
 	rpc.Register(r, api.SelectionRanks, func(ctx context.Context, _ *rpc.Conn, p api.SelectionRanksParams) (api.SelectionRanksResult, error) {
 		return s.ranks(ctx, p)
 	})
-	rpc.Register(r, api.SelectionReplay, func(ctx context.Context, _ *rpc.Conn, p api.SelectionReplayParams) (api.SelectionReplayRPCResult, error) {
+	rpc.Register(r, api.SelectionReplay, func(ctx context.Context, _ *rpc.Conn, p api.SelectionReplayRPCParams) (api.SelectionReplayRPCResult, error) {
 		return s.replay(ctx, p)
 	})
 	rpc.Register(r, api.TaskReviewSubmit, func(ctx context.Context, c *rpc.Conn, p api.SelectionReviewSubmitParams) (api.TaskReviewRecord, error) {
@@ -597,26 +598,15 @@ func (s *selectionService) ranks(ctx context.Context, p api.SelectionRanksParams
 		}
 		query.WorkspacePath = norm
 	}
-	samples, err := s.d.db.SelectionHistory().EffectiveReviewsAt(ctx, query)
+	_, records, evalAsOf, err := s.dispatches.loadSelectionFeedbackAt(ctx, query)
 	if err != nil {
-		return api.SelectionRanksResult{}, mapStoreError(err)
-	}
-	now := asOf
-	if now == 0 {
-		now = time.Now().UnixMilli()
-		for _, sample := range samples {
-			now = max(now, sample.CreatedAt)
-		}
-	}
-	records, err := s.dispatches.selectionFeedback(ctx, samples, now)
-	if err != nil {
-		return api.SelectionRanksResult{}, mapStoreError(err)
+		return api.SelectionRanksResult{}, err
 	}
 	stats, err := s.d.db.SelectionHistory().Stats(ctx, query)
 	if err != nil {
 		return api.SelectionRanksResult{}, mapStoreError(err)
 	}
-	rows := buildRankRows(board, policy, inputs, records, stats, rankFacts(p), asOf)
+	rows := buildRankRows(board, policy, inputs, records, stats, rankFacts(p), evalAsOf)
 	total := len(rows)
 	if p.Offset >= total {
 		rows = nil
@@ -1185,17 +1175,100 @@ func (s *selectionService) publishDecisionChanged(runID, taskUID, workspacePath,
 	})
 }
 
-// replay 是只读选型模拟：按历史时点取样，对比原策略、新策略与关闭学习三种结果。
-// 不发起模型请求，不写入执行或评价记录，返回覆盖率与理论成本。
-func (s *selectionService) replay(ctx context.Context, p api.SelectionReplayParams) (api.SelectionReplayRPCResult, error) {
+// replay 是只读选型回放与模拟入口，支持两种口径：
+// - historical：逐运行读取受理时冻结的策略、候选、任务事实、修正证据与时间，禁止引入新账号、当前状态、事后评价或后续纠正；
+// - current_policy（默认，兼容旧请求）：在统一截止时点与同一任务集上，对比基线、新策略与关闭历史学习。
+// 全程只读，不发起模型请求，不写入执行、重试、策略或评价记录。
+func (s *selectionService) replay(ctx context.Context, p api.SelectionReplayRPCParams) (api.SelectionReplayRPCResult, error) {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if mode == "" {
+		mode = api.ReplayModeCurrentPolicy
+	}
+	switch mode {
+	case api.ReplayModeHistorical, api.ReplayModeCurrentPolicy:
+	default:
+		return api.SelectionReplayRPCResult{}, rpc.InvalidParams(fmt.Sprintf("mode 只接受 %s 或 %s，实际为 %q", api.ReplayModeHistorical, api.ReplayModeCurrentPolicy, p.Mode))
+	}
 	limit, err := validatePage(p.Offset, p.Limit, api.SelectionDefaultRankLimit, api.SelectionMaxReplayLimit)
 	if err != nil {
 		return api.SelectionReplayRPCResult{}, err
 	}
+	if err := validateQueryText("category", p.Category); err != nil {
+		return api.SelectionReplayRPCResult{}, err
+	}
+	if len(p.RunIDs) > api.SelectionMaxReplayLimit {
+		return api.SelectionReplayRPCResult{}, rpc.InvalidParams(fmt.Sprintf("runIds 数量超过 %d 上限", api.SelectionMaxReplayLimit))
+	}
+	if len(p.TaskUIDs) > api.SelectionMaxReplayLimit {
+		return api.SelectionReplayRPCResult{}, rpc.InvalidParams(fmt.Sprintf("taskUids 数量超过 %d 上限", api.SelectionMaxReplayLimit))
+	}
+	ws := strings.TrimSpace(p.WorkspacePath)
+	if ws != "" {
+		norm, err := store.NormalizePath(ws)
+		if err != nil {
+			return api.SelectionReplayRPCResult{}, rpc.InvalidParams(err.Error())
+		}
+		ws = norm
+	}
+	category := strings.TrimSpace(p.Category)
 	asOf, err := resolveAsOf(p.AsOfMs)
 	if err != nil {
 		return api.SelectionReplayRPCResult{}, err
 	}
+
+	if mode == api.ReplayModeHistorical {
+		if p.Policy != nil || p.PolicyVersion != nil || p.ComparePolicy != nil || p.ComparePolicyVersion != nil {
+			return api.SelectionReplayRPCResult{}, rpc.InvalidParams("historical 模式逐运行还原冻结策略，不接受覆盖或对比策略参数")
+		}
+		return s.replayHistorical(ctx, p, ws, category, p.Offset, limit, asOf)
+	}
+	return s.replayCurrentPolicy(ctx, p, ws, category, p.Offset, limit, asOf)
+}
+
+func (s *selectionService) replayHistorical(ctx context.Context, p api.SelectionReplayRPCParams, ws, category string, offset, limit int, asOf int64) (api.SelectionReplayRPCResult, error) {
+	runIDs, total, err := s.replayRunIDs(ctx, p.SelectionReplayParams, ws, category, offset, limit, asOf)
+	if err != nil {
+		return api.SelectionReplayRPCResult{}, err
+	}
+	result := api.SelectionReplayRPCResult{
+		SelectionReplayResult: api.SelectionReplayResult{
+			AsOfMs: p.AsOfMs, Total: total, ReadOnly: true,
+		},
+		Items:  make([]api.SelectionReplayRPCItem, 0, len(runIDs)),
+		Mode:   api.ReplayModeHistorical,
+		Offset: offset,
+		Limit:  limit,
+	}
+	if asOf > 0 {
+		result.EffectiveAsOfMs = asOf
+	}
+	acc := &replayTally{}
+	versionSet := map[int]struct{}{}
+	for _, runID := range runIDs {
+		item, err := s.replayHistoricalItem(ctx, runID, acc, versionSet)
+		if err != nil {
+			return api.SelectionReplayRPCResult{}, err
+		}
+		result.Items = append(result.Items, item)
+	}
+	versions := make([]int, 0, len(versionSet))
+	for v := range versionSet {
+		versions = append(versions, v)
+	}
+	slices.Sort(versions)
+	result.PolicyVersions = versions
+	if len(versions) == 1 {
+		result.BaselineVersion = versions[0]
+		result.ProposedVersion = versions[0]
+	} else if len(versions) > 1 {
+		result.BaselineVersion = versions[0]
+		result.ProposedVersion = versions[len(versions)-1]
+	}
+	applyReplayTally(&result, acc)
+	return result, nil
+}
+
+func (s *selectionService) replayCurrentPolicy(ctx context.Context, p api.SelectionReplayRPCParams, ws, category string, offset, limit int, asOf int64) (api.SelectionReplayRPCResult, error) {
 	policies := s.d.db.SelectionPolicies()
 	baseline, baselineVersion, err := s.replayPolicy(ctx, policies, p.PolicyVersion, p.Policy)
 	if err != nil {
@@ -1209,7 +1282,7 @@ func (s *selectionService) replay(ctx context.Context, p api.SelectionReplayPara
 	if proposedVersion == 0 && p.ComparePolicy == nil && p.ComparePolicyVersion == nil && baselineVersion != 0 {
 		proposed, proposedVersion = baseline, baselineVersion
 	}
-	// 冻结候选按已提交版本读取；内联策略没有版本号时退回最新已提交版本。
+	// 候选集合按同一已提交版本读取，确保基线、新策略与关闭学习在同一候选集上公平对比。
 	profileVersion := max(baselineVersion, proposedVersion)
 	if profileVersion == 0 {
 		latest, latestErr := policies.GetPolicy(ctx, 0)
@@ -1228,67 +1301,111 @@ func (s *selectionService) replay(ctx context.Context, p api.SelectionReplayPara
 	if err != nil {
 		return api.SelectionReplayRPCResult{}, err
 	}
-	samples, err := s.d.db.SelectionHistory().EffectiveReviewsAt(ctx, store.SelectionSampleQuery{AsOfMs: asOf})
-	if err != nil {
-		return api.SelectionReplayRPCResult{}, mapStoreError(err)
-	}
-	now := asOf
-	if now == 0 {
-		now = time.Now().UnixMilli()
-		for _, sample := range samples {
-			now = max(now, sample.CreatedAt)
-		}
-	}
-	records, err := s.dispatches.selectionFeedback(ctx, samples, now)
-	if err != nil {
-		return api.SelectionReplayRPCResult{}, mapStoreError(err)
-	}
-	result := api.SelectionReplayRPCResult{
-		SelectionReplayResult: api.SelectionReplayResult{
-			BaselineVersion: baselineVersion, ProposedVersion: proposedVersion,
-			AsOfMs: p.AsOfMs, Items: []api.SelectionReplayItem{}, ReadOnly: true,
-		},
-	}
-	runIDs, err := s.replayRunIDs(ctx, p, limit, asOf)
+	// 与实时选型和榜单共用同一取样与衰减时点口径。
+	samples, records, evalAsOf, err := s.dispatches.loadSelectionFeedbackAt(ctx, store.SelectionSampleQuery{AsOfMs: asOf})
 	if err != nil {
 		return api.SelectionReplayRPCResult{}, err
 	}
-	result.Total = len(runIDs)
+	reviewAtAsOf := make(map[string]store.SelectionSample, len(samples))
+	for _, sample := range samples {
+		reviewAtAsOf[sample.RunID] = sample
+	}
+	runIDs, total, err := s.replayRunIDs(ctx, p.SelectionReplayParams, ws, category, offset, limit, asOf)
+	if err != nil {
+		return api.SelectionReplayRPCResult{}, err
+	}
+	versions := make([]int, 0, 2)
+	if baselineVersion > 0 {
+		versions = append(versions, baselineVersion)
+	}
+	if proposedVersion > 0 && proposedVersion != baselineVersion {
+		versions = append(versions, proposedVersion)
+	}
+	slices.Sort(versions)
+	result := api.SelectionReplayRPCResult{
+		SelectionReplayResult: api.SelectionReplayResult{
+			BaselineVersion: baselineVersion, ProposedVersion: proposedVersion,
+			AsOfMs: p.AsOfMs, Total: total, ReadOnly: true,
+		},
+		Items:           make([]api.SelectionReplayRPCItem, 0, len(runIDs)),
+		Mode:            api.ReplayModeCurrentPolicy,
+		EffectiveAsOfMs: evalAsOf,
+		PolicyVersions:  versions,
+		Offset:          offset,
+		Limit:           limit,
+	}
 	acc := &replayTally{}
 	for _, runID := range runIDs {
-		item, err := s.replayItem(ctx, runID, p, baseline, proposed, candidates, records, asOf, now, acc)
+		item, err := s.replayItem(ctx, runID, p.DisableFeedback, baseline, proposed, candidates, records, evalAsOf, evalAsOf, reviewAtAsOf, acc)
 		if err != nil {
 			return api.SelectionReplayRPCResult{}, err
 		}
-		if item == nil {
-			continue
-		}
-		if item.Changed {
-			result.ChangedCount++
-		}
-		if item.Notes == replayNoteNoLearningDiff {
-			result.NoLearningChangedCount++
-		}
-		result.Items = append(result.Items, *item)
+		result.Items = append(result.Items, item)
 	}
-	if result.Total > 0 {
-		result.CoverageRate = acc.coverage / float64(result.Total)
-		result.BaselineCoverageRate = acc.baselineCoverage / float64(result.Total)
-	}
-	result.TheoreticalCost = acc.theoreticalCost
-	result.BaselineTheoreticalCost = acc.baselineCost
+	applyReplayTally(&result, acc)
 	return result, nil
 }
 
-// replayTally 汇总模拟过程中的覆盖率与理论成本，避免把内部计数器写进对外结构。
+// replayTally 汇总回放/模拟过程中的覆盖率、可还原状态、无解与实际/理论成本差异。
 type replayTally struct {
-	coverage         float64
-	baselineCoverage float64
-	theoreticalCost  float64
-	baselineCost     float64
+	changed             int
+	noLearningChanged   int
+	restorable          int
+	partial             int
+	unrestorable        int
+	manualOverride      int
+	baselineNoCandidate int
+	proposedNoCandidate int
+	evidenceCovered     int
+	missingEvidence     int
+	coverage            float64
+	baselineCoverage    float64
+	theoreticalCost     float64
+	baselineCost        float64
+	actualCostTotal     float64
+	actualCostCount     int
+	pairedProposedDelta float64
+	pairedProposedCount int
+	pairedBaselineDelta float64
+	pairedBaselineCount int
 }
 
-const replayNoteNoLearningDiff = "no_learning_diff"
+func applyReplayTally(result *api.SelectionReplayRPCResult, acc *replayTally) {
+	result.ChangedCount = acc.changed
+	result.NoLearningChangedCount = acc.noLearningChanged
+	result.RestorableCount = acc.restorable
+	result.PartialCount = acc.partial
+	result.UnrestorableCount = acc.unrestorable
+	result.ManualOverrideCount = acc.manualOverride
+	result.BaselineNoCandidateCount = acc.baselineNoCandidate
+	result.ProposedNoCandidateCount = acc.proposedNoCandidate
+	result.EvidenceCoveredCount = acc.evidenceCovered
+	result.MissingEvidenceCount = acc.missingEvidence
+	if n := len(result.Items); n > 0 {
+		result.CoverageRate = acc.coverage / float64(n)
+		result.BaselineCoverageRate = acc.baselineCoverage / float64(n)
+		result.EvidenceCoverageRate = float64(acc.evidenceCovered) / float64(n)
+	}
+	result.TheoreticalCost = acc.theoreticalCost
+	result.BaselineTheoreticalCost = acc.baselineCost
+	result.ActualCostTotal = acc.actualCostTotal
+	result.ActualCostKnownCount = acc.actualCostCount
+	if acc.pairedProposedCount > 0 {
+		d := acc.pairedProposedDelta
+		result.TheoreticalVsActualCostDelta = &d
+	}
+	if acc.pairedBaselineCount > 0 {
+		d := acc.pairedBaselineDelta
+		result.BaselineVsActualCostDelta = &d
+	}
+}
+
+const (
+	replayNoteNoLearningDiff = "no_learning_diff"
+	replayNoteUnrestorable   = "unrestorable"
+	replayNoteManualOverride = "manual_override"
+	replayNoteReworkSameTier = "rework_same_tier"
+)
 
 // replayPolicy 解析模拟使用的策略：优先取请求内联策略，其次取指定版本，缺省取最新已提交版本。
 func (s *selectionService) replayPolicy(ctx context.Context, policies *store.SelectionPolicyRepo, version *int, inline *api.SelectionPolicyConfig) (api.SelectionPolicyConfig, int, error) {
@@ -1320,131 +1437,500 @@ func (s *selectionService) replayPolicy(ctx context.Context, policies *store.Sel
 	return cfg, row.Version, nil
 }
 
-// replayRunIDs 解析模拟覆盖的运行集合；显式指定 taskUids 或 runIds 时按其范围，否则取历史有效样本涉及的运行。
-func (s *selectionService) replayRunIDs(ctx context.Context, p api.SelectionReplayParams, limit int, asOf int64) ([]string, error) {
+// replayRunCategory 返回运行所属类别：优先取冻结决策快照中的 taskFactsSnapshot.category，缺失时回退取档案任务类别。
+func (s *selectionService) replayRunCategory(ctx context.Context, runID, fallbackCategory string) string {
+	bundle, err := s.dispatches.readSelectionSnapshot(ctx, runID)
+	if err == nil && bundle.HasSnapshot && bundle.Frozen.TaskFactsSnapshot != nil {
+		if cat := strings.TrimSpace(bundle.Frozen.TaskFactsSnapshot.Category); cat != "" {
+			return cat
+		}
+	}
+	if strings.TrimSpace(fallbackCategory) != "" {
+		return strings.TrimSpace(fallbackCategory)
+	}
+	if tasks, taskErr := s.d.db.Archive().ListTasksByRun(ctx, runID); taskErr == nil && len(tasks) > 0 {
+		return strings.TrimSpace(tasks[0].Category)
+	}
+	return ""
+}
+
+// replayRunIDs 按工作区、类别、截止时点与显式 runIds/taskUids 解析过滤后的全集有序运行与当前分页切片。
+func (s *selectionService) replayRunIDs(ctx context.Context, p api.SelectionReplayParams, ws, category string, offset, limit int, asOf int64) ([]string, int, error) {
 	seen := map[string]bool{}
-	out := make([]string, 0, limit)
+	var all []string
+	matchesMeta := func(runID, runWS, fallbackCat string, startedAt int64) bool {
+		if asOf > 0 && startedAt > asOf {
+			return false
+		}
+		if ws != "" && !strings.EqualFold(strings.TrimSpace(runWS), ws) {
+			return false
+		}
+		if category != "" && !strings.EqualFold(s.replayRunCategory(ctx, runID, fallbackCat), category) {
+			return false
+		}
+		return true
+	}
 	add := func(runID string) {
 		runID = strings.TrimSpace(runID)
-		if runID == "" || seen[runID] || len(out) >= limit {
+		if runID == "" || seen[runID] {
 			return
 		}
 		seen[runID] = true
-		out = append(out, runID)
+		all = append(all, runID)
 	}
-	for _, id := range p.RunIDs {
-		add(id)
-	}
-	if len(out) > 0 {
-		return out, nil
-	}
-	for _, taskUID := range p.TaskUIDs {
-		runs, err := s.d.db.Archive().ListRuns(ctx, strings.TrimSpace(taskUID))
+
+	switch {
+	case len(p.RunIDs) > 0:
+		for _, raw := range p.RunIDs {
+			runID := strings.TrimSpace(raw)
+			if runID == "" || seen[runID] {
+				continue
+			}
+			if ws != "" || category != "" || asOf > 0 {
+				var runWS, fallbackCat string
+				var startedAt int64
+				found := false
+				if rec, err := s.dispatches.d.dispatches.Get(ctx, runID); err == nil {
+					found, runWS, startedAt = true, rec.WorkspacePath, rec.StartedAt
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return nil, 0, mapDispatchGetError(err, runID)
+				}
+				if tasks, err := s.d.db.Archive().ListTasksByRun(ctx, runID); err == nil && len(tasks) > 0 {
+					if !found {
+						found = true
+						runWS = tasks[0].WorkspacePath
+					}
+					fallbackCat = tasks[0].Category
+				} else if err != nil {
+					return nil, 0, mapStoreError(err)
+				}
+				if !found {
+					if ws != "" || category != "" {
+						continue
+					}
+				} else if !matchesMeta(runID, runWS, fallbackCat, startedAt) {
+					continue
+				}
+			}
+			add(runID)
+		}
+	case len(p.TaskUIDs) > 0:
+		seenTasks := map[string]bool{}
+		for _, rawTask := range p.TaskUIDs {
+			taskUID := strings.TrimSpace(rawTask)
+			if taskUID == "" || seenTasks[taskUID] {
+				continue
+			}
+			seenTasks[taskUID] = true
+			task, err := s.d.db.Archive().GetTask(ctx, taskUID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, 0, mapStoreError(err)
+			}
+			if ws != "" && !strings.EqualFold(task.WorkspacePath, ws) {
+				continue
+			}
+			runs, err := s.d.db.Archive().ListRuns(ctx, taskUID)
+			if err != nil {
+				return nil, 0, mapStoreError(err)
+			}
+			for _, run := range runs {
+				if !matchesMeta(run.RunID, task.WorkspacePath, task.Category, run.StartedAt) {
+					continue
+				}
+				add(run.RunID)
+			}
+		}
+	default:
+		rows, err := s.dispatches.selectionDB.QueryContext(ctx,
+			`SELECT ar.run_id, COALESCE(t.workspace_path, ''), COALESCE(t.category, ''), ar.started_at
+			 FROM archive_runs ar
+			 LEFT JOIN archive_tasks t ON t.task_id = ar.task_id
+			 WHERE (? = '' OR t.workspace_path = ?)
+			   AND (? = 0 OR ar.started_at <= ?)
+			 ORDER BY ar.started_at DESC, ar.run_id DESC`,
+			ws, ws, asOf, asOf)
 		if err != nil {
-			return nil, mapStoreError(err)
+			return nil, 0, mapStoreError(err)
 		}
-		for _, run := range runs {
-			add(run.RunID)
+		type runRow struct {
+			id, ws, cat string
+			startedAt   int64
+		}
+		var list []runRow
+		for rows.Next() {
+			var r runRow
+			if err := rows.Scan(&r.id, &r.ws, &r.cat, &r.startedAt); err != nil {
+				rows.Close()
+				return nil, 0, mapStoreError(err)
+			}
+			list = append(list, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, 0, mapStoreError(err)
+		}
+		rows.Close()
+		for _, r := range list {
+			if category != "" && !strings.EqualFold(s.replayRunCategory(ctx, r.id, r.cat), category) {
+				continue
+			}
+			add(r.id)
 		}
 	}
-	if len(out) > 0 {
-		return out, nil
+
+	total := len(all)
+	if offset >= total {
+		return []string{}, total, nil
 	}
-	samples, err := s.d.db.SelectionHistory().EffectiveReviewsAt(ctx, store.SelectionSampleQuery{AsOfMs: asOf})
-	if err != nil {
-		return nil, mapStoreError(err)
-	}
-	for _, sample := range samples {
-		add(sample.RunID)
-	}
-	return out, nil
+	end := min(offset+limit, total)
+	return all[offset:end], total, nil
 }
 
-// replayItem 复算单条历史运行在新旧策略与关闭学习下的选型结果。
+// replayHistoricalItem 逐运行读取受理时冻结的策略、候选、任务事实、修正证据与时间重算当时推荐。
+// 不访问实时目录、新账号、当前状态、本次事后评价或后续纠正。
+func (s *selectionService) replayHistoricalItem(ctx context.Context, runID string, acc *replayTally, versionSet map[int]struct{}) (api.SelectionReplayRPCItem, error) {
+	bundle, err := s.dispatches.readSelectionSnapshot(ctx, runID)
+	if err != nil {
+		return api.SelectionReplayRPCItem{}, err
+	}
+	item := api.SelectionReplayRPCItem{
+		SelectionReplayItem: api.SelectionReplayItem{
+			RunID:           runID,
+			TaskUID:         bundle.Frozen.TaskUID,
+			ActualCandidate: bundle.Frozen.Selected,
+		},
+		ActualSelectionMode:  bundle.Frozen.SelectionMode,
+		ActualManualOverride: bundle.Frozen.ManualOverride || bundle.Frozen.SelectionMode == api.SelectionModeManual,
+		ActualCost:           bundle.Frozen.SelectedCost,
+		ActualDecidedAt:      bundle.DecidedAt,
+		ActualAsOfMs:         bundle.AsOfMs,
+	}
+	if !bundle.HasSnapshot && bundle.LegacyCand != nil {
+		item.ActualCandidate = bundle.LegacyCand
+	}
+	if bundle.HasPolicy && bundle.Policy.Version > 0 {
+		item.ActualPolicyVersion = bundle.Policy.Version
+		versionSet[bundle.Policy.Version] = struct{}{}
+	} else if v, convErr := strconv.Atoi(bundle.PolicyVersion); convErr == nil && v > 0 {
+		item.ActualPolicyVersion = v
+	}
+
+	var retryMeta taskRetryMeta
+	if rec, getErr := s.dispatches.d.dispatches.Get(ctx, runID); getErr == nil {
+		item.ListID, item.SliceID = rec.ListID, rec.SliceID
+		item.TaskID = rec.SliceID
+		retryMeta = parseRetryMeta(rec.Metadata)
+	} else if !errors.Is(getErr, store.ErrNotFound) {
+		return api.SelectionReplayRPCItem{}, mapDispatchGetError(getErr, runID)
+	}
+	if item.TaskUID == "" {
+		if tasks, taskErr := s.d.db.Archive().ListTasksByRun(ctx, runID); taskErr == nil && len(tasks) > 0 {
+			item.TaskUID = tasks[0].TaskID
+			if item.Category == "" {
+				item.Category = tasks[0].Category
+			}
+		} else if taskErr != nil {
+			return api.SelectionReplayRPCItem{}, mapStoreError(taskErr)
+		}
+	}
+	if bundle.HasSnapshot && bundle.Frozen.TaskFactsSnapshot != nil {
+		item.Category = bundle.Frozen.TaskFactsSnapshot.Category
+	}
+
+	// 严格核验历史还原所需的冻结项：缺任一核心输入即报告不可还原，不冒充精确复现。
+	hasCore := bundle.HasSnapshot && bundle.HasPolicy && bundle.HasInputs && bundle.Frozen.TaskFactsSnapshot != nil
+	if !hasCore {
+		item.Restorable = false
+		item.RestoreStatus = api.ReplayRestoreUnrestorable
+		item.MissingItems = slices.Clone(bundle.MissingItems)
+		item.EvidenceMissingItems = slices.Clone(bundle.MissingItems)
+		item.RestoreReason = "缺少受理时冻结的快照项（" + strings.Join(bundle.MissingItems, "、") + "），无法精确复现"
+		item.Notes = replayNoteUnrestorable
+		acc.unrestorable++
+		acc.missingEvidence++
+		if item.ActualManualOverride {
+			acc.manualOverride++
+		}
+		if item.ActualCost != nil && item.ActualCost.Known && item.ActualCost.Amount != nil {
+			acc.actualCostTotal += *item.ActualCost.Amount
+			acc.actualCostCount++
+		}
+		return item, nil
+	}
+
+	// 只使用冻结策略、冻结候选、冻结任务事实、冻结修正证据与冻结时间，禁止调用实时目录或查询事后评价。
+	evalReq := selection.EvaluateRequest{
+		Policy:               bundle.Policy,
+		Facts:                *bundle.Frozen.TaskFactsSnapshot,
+		Candidates:           bundle.Inputs,
+		Corrections:          bundle.Corrections,
+		EscalationLevel:      retryMeta.EscalationLevel,
+		ExcludeCandidateKeys: retryMeta.ExcludedKeys,
+		ExcludePools:         retryMeta.ExcludedPools,
+		DecidedAt:            bundle.DecidedAt,
+		AsOfMs:               bundle.AsOfMs,
+		Replayed:             true,
+	}
+	autoRes, err := selection.Evaluate(evalReq)
+	if err != nil {
+		item.Restorable = false
+		item.RestoreStatus = api.ReplayRestoreUnrestorable
+		item.MissingItems = append(slices.Clone(bundle.MissingItems), "policy_eval_error")
+		item.EvidenceMissingItems = slices.Clone(item.MissingItems)
+		item.RestoreReason = "冻结快照无法求值：" + err.Error()
+		item.Notes = replayNoteUnrestorable
+		acc.unrestorable++
+		acc.missingEvidence++
+		return item, nil
+	}
+	noLearnReq := evalReq
+	noLearnReq.DisableFeedback = true
+	noLearnRes, err := selection.Evaluate(noLearnReq)
+	if err != nil {
+		return api.SelectionReplayRPCItem{}, rpc.InvalidConfig(err.Error())
+	}
+
+	autoSnap := autoRes.Snapshot
+	noLearnSnap := noLearnRes.Snapshot
+	actualSnap := bundle.Frozen.SelectionDecisionSnapshot
+	item.AutoRecommended = &autoSnap
+	item.NoLearning = &noLearnSnap
+
+	if item.ActualManualOverride {
+		// 手动指定运行明确区分当时自动推荐与用户实际手动选择。
+		item.Baseline = &autoSnap
+		item.Proposed = &actualSnap
+		item.Changed = !sameSelectionTarget(autoSnap.Selected, actualSnap.Selected)
+		item.Notes = replayNoteManualOverride
+		acc.manualOverride++
+	} else {
+		item.Baseline = &actualSnap
+		item.Proposed = &autoSnap
+		item.Changed = !sameSelectionTarget(actualSnap.Selected, autoSnap.Selected)
+		if item.Changed && retryMeta.Action == api.RetryActionReworkSameTier {
+			item.Notes = replayNoteReworkSameTier
+			item.RestoreReason = "该运行为原档返工，实际保留父运行档位而非自动排序首位"
+		}
+	}
+
+	if len(bundle.MissingItems) == 0 {
+		item.Restorable = true
+		item.RestoreStatus = api.ReplayRestoreExact
+		acc.restorable++
+	} else {
+		item.Restorable = true
+		item.RestoreStatus = api.ReplayRestorePartial
+		item.MissingItems = slices.Clone(bundle.MissingItems)
+		item.EvidenceMissingItems = slices.Clone(bundle.MissingItems)
+		if item.RestoreReason == "" {
+			item.RestoreReason = "已按冻结核心输入重算，但缺少非核心快照项：" + strings.Join(bundle.MissingItems, "、")
+		}
+		acc.partial++
+		acc.missingEvidence++
+	}
+	item.EvidenceCovered = bundle.HasCorrections
+	if item.EvidenceCovered {
+		acc.evidenceCovered++
+	}
+	if !sameSelectionTarget(autoSnap.Selected, noLearnSnap.Selected) {
+		acc.noLearningChanged++
+		if item.Notes == "" {
+			item.Notes = replayNoteNoLearningDiff
+		}
+	}
+	recordReplayDeltas(&item, item.Baseline, item.Proposed, item.ActualCost, acc)
+	return item, nil
+}
+
+// replayItem 在当前策略模拟模式下复算单条运行：基线、新策略与关闭学习共用同一任务集与统一截止时点。
 func (s *selectionService) replayItem(
 	ctx context.Context,
 	runID string,
-	p api.SelectionReplayParams,
+	disableProposedFeedback bool,
 	baseline, proposed api.SelectionPolicyConfig,
 	candidates []selection.CandidateInput,
 	records []selection.FeedbackRecord,
 	asOf, now int64,
+	reviewAtAsOf map[string]store.SelectionSample,
 	acc *replayTally,
-) (*api.SelectionReplayItem, error) {
-	frozen, err := s.dispatches.readSelection(ctx, runID)
+) (api.SelectionReplayRPCItem, error) {
+	bundle, err := s.dispatches.readSelectionSnapshot(ctx, runID)
 	if err != nil {
-		return nil, err
+		return api.SelectionReplayRPCItem{}, err
 	}
+	item := api.SelectionReplayRPCItem{
+		SelectionReplayItem: api.SelectionReplayItem{
+			RunID:           runID,
+			TaskUID:         bundle.Frozen.TaskUID,
+			ActualCandidate: bundle.Frozen.Selected,
+		},
+		ActualSelectionMode:  bundle.Frozen.SelectionMode,
+		ActualManualOverride: bundle.Frozen.ManualOverride || bundle.Frozen.SelectionMode == api.SelectionModeManual,
+		ActualCost:           bundle.Frozen.SelectedCost,
+		ActualDecidedAt:      bundle.DecidedAt,
+		ActualAsOfMs:         bundle.AsOfMs,
+	}
+	if !bundle.HasSnapshot && bundle.LegacyCand != nil {
+		item.ActualCandidate = bundle.LegacyCand
+	}
+	if bundle.HasPolicy && bundle.Policy.Version > 0 {
+		item.ActualPolicyVersion = bundle.Policy.Version
+	} else if v, convErr := strconv.Atoi(bundle.PolicyVersion); convErr == nil && v > 0 {
+		item.ActualPolicyVersion = v
+	}
+	if item.ActualManualOverride {
+		acc.manualOverride++
+	}
+
 	facts := api.TaskFacts{}
-	if frozen.TaskFactsSnapshot != nil {
-		facts = *frozen.TaskFactsSnapshot
-	}
-	// 历史兼容记录没有选型快照，任务特征回退取档案任务的类别与技术栈，不额外推定。
-	if facts.Category == "" || len(facts.TechStack) == 0 {
+	var missing []string
+	if bundle.HasSnapshot && bundle.Frozen.TaskFactsSnapshot != nil {
+		facts = *bundle.Frozen.TaskFactsSnapshot
+	} else {
+		missing = append(missing, "task_facts")
 		if tasks, taskErr := s.d.db.Archive().ListTasksByRun(ctx, runID); taskErr == nil && len(tasks) > 0 {
-			if facts.Category == "" {
-				facts.Category = tasks[0].Category
+			if item.TaskUID == "" {
+				item.TaskUID = tasks[0].TaskID
 			}
-			if len(facts.TechStack) == 0 && strings.TrimSpace(tasks[0].Stack) != "" {
+			facts.Category = tasks[0].Category
+			if strings.TrimSpace(tasks[0].Stack) != "" {
 				facts.TechStack = strings.FieldsFunc(tasks[0].Stack, func(r rune) bool { return strings.ContainsRune(",、;", r) })
 			}
 		} else if taskErr != nil {
-			return nil, mapStoreError(taskErr)
+			return api.SelectionReplayRPCItem{}, mapStoreError(taskErr)
 		}
 	}
-	if strings.TrimSpace(p.Category) != "" {
-		facts.Category = strings.TrimSpace(p.Category)
-	}
-	item := &api.SelectionReplayItem{
-		RunID: runID, TaskUID: frozen.TaskUID, Category: facts.Category,
-		ActualCandidate: frozen.Selected,
-	}
+	item.Category = facts.Category
+
 	if rec, getErr := s.dispatches.d.dispatches.Get(ctx, runID); getErr == nil {
 		item.ListID, item.SliceID = rec.ListID, rec.SliceID
-		item.ActualDelivery, item.ActualGrade = rec.ResultStatus, ""
+		item.TaskID = rec.SliceID
+		if asOf == 0 || (rec.FinishedAt > 0 && rec.FinishedAt <= asOf) {
+			item.ActualDelivery = rec.ResultStatus
+		}
 	} else if !errors.Is(getErr, store.ErrNotFound) {
-		return nil, mapDispatchGetError(getErr, runID)
+		return api.SelectionReplayRPCItem{}, mapDispatchGetError(getErr, runID)
 	}
-	if rv, rvErr := s.d.db.TaskReviews().Effective(ctx, runID); rvErr == nil {
+
+	// 只读取截止时点有效的评价，禁止把未来评价或纠正带入历史时点模拟。
+	if rv, ok := reviewAtAsOf[runID]; ok && !rv.Voided && (rv.ReviewStatus == api.ReviewStatusReviewed || rv.ReviewStatus == api.ReviewStatusCorrected || rv.ReviewStatus == "") {
 		item.ActualDelivery = rv.DeliveryStatus
 		item.ActualGrade = rv.Grade
-	} else if !errors.Is(rvErr, store.ErrNotFound) {
-		return nil, mapStoreError(rvErr)
+		item.EvidenceCovered = true
+		acc.evidenceCovered++
+	} else {
+		item.EvidenceMissingItems = append(item.EvidenceMissingItems, "review_evidence")
 	}
+
+	if !bundle.HasSnapshot || bundle.Frozen.TaskFactsSnapshot == nil {
+		if facts.Category == "" && len(facts.TechStack) == 0 {
+			item.Restorable = false
+			item.RestoreStatus = api.ReplayRestoreUnrestorable
+			item.MissingItems = append(slices.Clone(missing), "decision_snapshot")
+			item.EvidenceMissingItems = append(item.EvidenceMissingItems, item.MissingItems...)
+			item.RestoreReason = "缺少任务特征与决策快照，无法纳入当前策略模拟"
+			item.Notes = replayNoteUnrestorable
+			acc.unrestorable++
+			acc.missingEvidence++
+			if item.ActualCost != nil && item.ActualCost.Known && item.ActualCost.Amount != nil {
+				acc.actualCostTotal += *item.ActualCost.Amount
+				acc.actualCostCount++
+			}
+			return item, nil
+		}
+		item.Restorable = true
+		item.RestoreStatus = api.ReplayRestorePartial
+		item.MissingItems = slices.Clone(missing)
+		item.EvidenceMissingItems = append(item.EvidenceMissingItems, item.MissingItems...)
+		item.RestoreReason = "缺少冻结任务事实快照，已仅按档案类别与技术栈参与模拟"
+		acc.partial++
+		acc.missingEvidence++
+	} else {
+		item.Restorable = true
+		item.RestoreStatus = api.ReplayRestoreExact
+		acc.restorable++
+		if !item.EvidenceCovered {
+			acc.missingEvidence++
+		}
+	}
+
 	base, err := s.evaluateReplay(baseline, facts, candidates, records, asOf, now, false)
 	if err != nil {
-		return nil, err
+		return api.SelectionReplayRPCItem{}, err
 	}
-	next, err := s.evaluateReplay(proposed, facts, candidates, records, asOf, now, false)
+	next, err := s.evaluateReplay(proposed, facts, candidates, records, asOf, now, disableProposedFeedback)
 	if err != nil {
-		return nil, err
+		return api.SelectionReplayRPCItem{}, err
 	}
 	noLearning, err := s.evaluateReplay(proposed, facts, candidates, records, asOf, now, true)
 	if err != nil {
-		return nil, err
+		return api.SelectionReplayRPCItem{}, err
 	}
-	item.Baseline, item.Proposed = &base, &next
+	item.Baseline, item.Proposed, item.NoLearning = &base, &next, &noLearning
 	item.Changed = !sameSelectionTarget(base.Selected, next.Selected)
-	if base.SelectedCost != nil && base.SelectedCost.Amount != nil && next.SelectedCost != nil && next.SelectedCost.Amount != nil {
-		delta := *next.SelectedCost.Amount - *base.SelectedCost.Amount
-		item.CostDelta = &delta
-	}
-	if base.SelectedFinalScore != nil && next.SelectedFinalScore != nil {
-		delta := *next.SelectedFinalScore - *base.SelectedFinalScore
-		item.ScoreDelta = &delta
-	}
-	if next.SelectedCost != nil && next.SelectedCost.Amount != nil {
-		acc.theoreticalCost += *next.SelectedCost.Amount
-		acc.coverage++
-	}
-	if base.SelectedCost != nil && base.SelectedCost.Amount != nil {
-		acc.baselineCost += *base.SelectedCost.Amount
-		acc.baselineCoverage++
-	}
 	if !sameSelectionTarget(next.Selected, noLearning.Selected) {
 		item.Notes = replayNoteNoLearningDiff
+		acc.noLearningChanged++
 	}
+	recordReplayDeltas(&item, &base, &next, item.ActualCost, acc)
 	return item, nil
+}
+
+func recordReplayDeltas(item *api.SelectionReplayRPCItem, base, next *api.SelectionDecisionSnapshot, actualCost *api.RelativeCost, acc *replayTally) {
+	if item.Changed {
+		acc.changed++
+	}
+	if base != nil {
+		if base.Selected == nil {
+			item.BaselineNoCandidate = true
+			acc.baselineNoCandidate++
+		} else {
+			acc.baselineCoverage++
+			if base.SelectedCost != nil && base.SelectedCost.Amount != nil {
+				acc.baselineCost += *base.SelectedCost.Amount
+			}
+		}
+	}
+	if next != nil {
+		if next.Selected == nil {
+			item.ProposedNoCandidate = true
+			acc.proposedNoCandidate++
+		} else {
+			acc.coverage++
+			if next.SelectedCost != nil && next.SelectedCost.Amount != nil {
+				acc.theoreticalCost += *next.SelectedCost.Amount
+			}
+		}
+	}
+	if base != nil && next != nil {
+		if base.SelectedCost != nil && base.SelectedCost.Amount != nil && next.SelectedCost != nil && next.SelectedCost.Amount != nil {
+			delta := *next.SelectedCost.Amount - *base.SelectedCost.Amount
+			item.CostDelta = &delta
+		}
+		if base.SelectedFinalScore != nil && next.SelectedFinalScore != nil {
+			delta := *next.SelectedFinalScore - *base.SelectedFinalScore
+			item.ScoreDelta = &delta
+		}
+	}
+	if actualCost != nil && actualCost.Known && actualCost.Amount != nil {
+		acc.actualCostTotal += *actualCost.Amount
+		acc.actualCostCount++
+		if next != nil && next.SelectedCost != nil && next.SelectedCost.Amount != nil {
+			d := *next.SelectedCost.Amount - *actualCost.Amount
+			item.ActualVsProposedCostDelta = &d
+			acc.pairedProposedDelta += d
+			acc.pairedProposedCount++
+		}
+		if base != nil && base.SelectedCost != nil && base.SelectedCost.Amount != nil {
+			d := *base.SelectedCost.Amount - *actualCost.Amount
+			item.ActualVsBaselineCostDelta = &d
+			acc.pairedBaselineDelta += d
+			acc.pairedBaselineCount++
+		}
+	}
 }
 
 // evaluateReplay 以只读方式执行一次选型求值；disableFeedback 为 true 时关闭历史学习。

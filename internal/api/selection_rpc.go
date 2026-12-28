@@ -33,7 +33,7 @@ var (
 
 	SelectionDecisionGet = Method[SelectionDecisionGetParams, SelectionDecisionDetail]{"selection.decision.get"}
 	SelectionRanks       = Method[SelectionRanksParams, SelectionRanksResult]{"selection.ranks"}
-	SelectionReplay      = Method[SelectionReplayParams, SelectionReplayRPCResult]{"selection.replay"}
+	SelectionReplay      = Method[SelectionReplayRPCParams, SelectionReplayRPCResult]{"selection.replay"}
 
 	TaskReviewSubmit = Method[SelectionReviewSubmitParams, TaskReviewRecord]{"task.review.submit"}
 	TaskReselect     = Method[TaskReselectParams, TaskReselectResult]{"task.reselect"}
@@ -211,10 +211,98 @@ type SelectionRanksResult struct {
 	Limit  int            `json:"limit"`
 }
 
-// SelectionReplayRPCResult 是只读模拟的返回结果，补充覆盖率与理论成本。
+// 选型回放/模拟模式取值；留空时兼容旧请求按 current_policy 处理。
+const (
+	// ReplayModeHistorical 逐运行读取受理时冻结的快照复现当时推荐，不引入新账号、当前状态或事后评价。
+	ReplayModeHistorical = "historical"
+	// ReplayModeCurrentPolicy 在统一截止时点与同一任务集上，对比基线、新策略与关闭历史学习。
+	ReplayModeCurrentPolicy = "current_policy"
+)
+
+// 单条回放记录的可还原状态取值。
+const (
+	ReplayRestoreExact        = "exact"
+	ReplayRestorePartial      = "partial"
+	ReplayRestoreUnrestorable = "unrestorable"
+)
+
+// SelectionReplayRPCParams 扩展 selection.replay 入参，支持显式区分历史复现与当前策略模拟；
+// 旧请求省略 mode 时保持兼容，按 current_policy 处理。
+type SelectionReplayRPCParams struct {
+	SelectionReplayParams
+	Mode string `json:"mode,omitempty"`
+}
+
+// SelectionReplayRPCItem 扩展单条回放记录，明确实际手动/自动来源、可还原状态、缺失项与成本差异。
+type SelectionReplayRPCItem struct {
+	SelectionReplayItem
+	// Restorable 为 true 表示具备还原所需快照，不与「结果未变化」混淆。
+	Restorable bool `json:"restorable"`
+	// RestoreStatus 取 exact、partial 或 unrestorable。
+	RestoreStatus string `json:"restoreStatus,omitempty"`
+	// RestoreReason 说明不可还原或仅部分还原的具体原因。
+	RestoreReason string `json:"restoreReason,omitempty"`
+	// MissingItems 列出缺失或损坏的快照项与证据项。
+	MissingItems []string `json:"missingItems,omitempty"`
+	// ActualSelectionMode 区分实际运行为 auto、manual 或 legacy。
+	ActualSelectionMode string `json:"actualSelectionMode,omitempty"`
+	// ActualManualOverride 为 true 表示实际运行由用户手动指定，而非当时自动推荐。
+	ActualManualOverride bool `json:"actualManualOverride,omitempty"`
+	// ActualCost 记录实际运行选中候选的相对成本（已知时）。
+	ActualCost *RelativeCost `json:"actualCost,omitempty"`
+	// ActualPolicyVersion 与 ActualDecidedAt / ActualAsOfMs 记录受理时冻结的策略版本与时间。
+	ActualPolicyVersion int   `json:"actualPolicyVersion,omitempty"`
+	ActualDecidedAt     int64 `json:"actualDecidedAt,omitempty"`
+	ActualAsOfMs        int64 `json:"actualAsOfMs,omitempty"`
+	// AutoRecommended 在历史复现模式下保存冻结快照重算出的当时自动推荐；
+	// 若实际为手动指定，可与 ActualCandidate 直接区分。
+	AutoRecommended *SelectionDecisionSnapshot `json:"autoRecommended,omitempty"`
+	// NoLearning 保存关闭历史学习后的选型快照。
+	NoLearning *SelectionDecisionSnapshot `json:"noLearning,omitempty"`
+	// ActualVsProposedCostDelta 是新策略理论成本减去实际选中成本（两者均已知时）。
+	ActualVsProposedCostDelta *float64 `json:"actualVsProposedCostDelta,omitempty"`
+	// ActualVsBaselineCostDelta 是基线理论成本减去实际选中成本（两者均已知时）。
+	ActualVsBaselineCostDelta *float64 `json:"actualVsBaselineCostDelta,omitempty"`
+	// BaselineNoCandidate / ProposedNoCandidate 标记对应侧是否出现无合格候选。
+	BaselineNoCandidate bool `json:"baselineNoCandidate,omitempty"`
+	ProposedNoCandidate bool `json:"proposedNoCandidate,omitempty"`
+	// EvidenceCovered 表示该运行在本次回放/模拟中有冻结修正证据或有效评价证据覆盖。
+	EvidenceCovered bool `json:"evidenceCovered,omitempty"`
+	// EvidenceMissingItems 列出证据缺失项。
+	EvidenceMissingItems []string `json:"evidenceMissingItems,omitempty"`
+}
+
+// SelectionReplayRPCResult 是只读模拟/回放的返回结果，补充模式、统一时点、可还原状态、
+// 证据覆盖率、实际与理论成本差异、无解数与缺失汇总。
 // 模拟只读，不发模型请求，不落执行或评价记录；预测结果不等同于实际质量。
 type SelectionReplayRPCResult struct {
 	SelectionReplayResult
+	// Items 覆盖基类 Items 字段，补充每条记录的回放状态、来源区分与缺失项；JSON 键仍为 items。
+	Items []SelectionReplayRPCItem `json:"items"`
+	// Mode 为本次回放口径：historical 或 current_policy。
+	Mode string `json:"mode,omitempty"`
+	// EffectiveAsOfMs 是实际生效的统一取样截止时点。
+	EffectiveAsOfMs int64 `json:"effectiveAsOfMs,omitempty"`
+	// PolicyVersions 记录本次涉及的策略版本（去重升序）。
+	PolicyVersions []int `json:"policyVersions,omitempty"`
+	// Offset 与 Limit 回显分页参数，Total 为过滤后的全集运行数。
+	Offset int `json:"offset"`
+	Limit  int `json:"limit"`
+	// RestorableCount / PartialCount / UnrestorableCount 分别统计当前页精确可还原、部分还原与不可还原的运行数。
+	RestorableCount   int `json:"restorableCount"`
+	PartialCount      int `json:"partialCount"`
+	UnrestorableCount int `json:"unrestorableCount"`
+	// ManualOverrideCount 统计当前页中实际由用户手动指定的运行数。
+	ManualOverrideCount int `json:"manualOverrideCount"`
+	// BaselineNoCandidateCount / ProposedNoCandidateCount 统计当前页基线与新策略的无解运行数。
+	BaselineNoCandidateCount int `json:"baselineNoCandidateCount"`
+	ProposedNoCandidateCount int `json:"proposedNoCandidateCount"`
+	// EvidenceCoverageRate 是当前页具备有效评价/修正证据覆盖的运行占比（0..1）。
+	EvidenceCoverageRate float64 `json:"evidenceCoverageRate"`
+	// EvidenceCoveredCount 是当前页具备证据覆盖的运行数。
+	EvidenceCoveredCount int `json:"evidenceCoveredCount"`
+	// MissingEvidenceCount 是当前页存在快照或证据缺失的运行数。
+	MissingEvidenceCount int `json:"missingEvidenceCount"`
 	// CoverageRate 是新策略下给出候选的运行占比（0..1）。
 	CoverageRate float64 `json:"coverageRate"`
 	// BaselineCoverageRate 是原策略下给出候选的运行占比（0..1）。
@@ -223,7 +311,14 @@ type SelectionReplayRPCResult struct {
 	TheoreticalCost float64 `json:"theoreticalCost"`
 	// BaselineTheoreticalCost 是原策略选中档位的相对成本合计。
 	BaselineTheoreticalCost float64 `json:"baselineTheoreticalCost"`
-	// NoLearningChangedCount 是关闭学习后与原策略选中结果不同的运行数。
+	// ActualCostTotal 是实际选中候选且成本已知的合计；ActualCostKnownCount 为对应运行数。
+	ActualCostTotal      float64 `json:"actualCostTotal"`
+	ActualCostKnownCount int     `json:"actualCostKnownCount"`
+	// TheoreticalVsActualCostDelta 是可同时获得实际与新策略理论成本的运行合计差值（理论 - 实际）。
+	TheoreticalVsActualCostDelta *float64 `json:"theoreticalVsActualCostDelta,omitempty"`
+	// BaselineVsActualCostDelta 是可同时获得实际与基线理论成本的运行合计差值（基线 - 实际）。
+	BaselineVsActualCostDelta *float64 `json:"baselineVsActualCostDelta,omitempty"`
+	// NoLearningChangedCount 是关闭学习后与新策略选中结果不同的运行数。
 	NoLearningChangedCount int `json:"noLearningChangedCount"`
 }
 

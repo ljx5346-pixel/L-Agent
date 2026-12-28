@@ -23,6 +23,7 @@ type SelectionSampleQuery struct {
 	Stack         string
 	Version       string
 	TaskID        string
+	RunID         string
 	// Candidate 的任一非空字段参与档位过滤，全部为空表示不按档位过滤。
 	Candidate ReviewCandidate
 	AsOfMs    int64
@@ -50,6 +51,8 @@ type SelectionSample struct {
 	RemediationElapsedSec   float64
 	ReviewerKind            string
 	ReviewerVersion         string
+	ReviewStatus            string
+	Voided                  bool
 	IsUserCorrection        bool
 	// Revision 是该评价在其运行内的修订版本号。
 	Revision int
@@ -124,12 +127,15 @@ const selectionSampleColumns = `rv.review_id, rv.task_id, rv.run_id, rv.workspac
 	rv.executor, rv.tier, rv.coord, rv.model_source, rv.model_id, rv.reasoning,
 	rv.grade, rv.counts_toward_sample, rv.delivery_status, rv.execution_status,
 	rv.responsibility, rv.remediation, rv.remediation_rounds, rv.remediation_files_changed,
-	rv.remediation_elapsed_sec, rv.reviewer_kind, rv.reviewer_version, rv.is_user_correction,
+	rv.remediation_elapsed_sec, rv.reviewer_kind, rv.reviewer_version, rv.review_status, rv.voided, rv.is_user_correction,
 	rv.created_at, rv.superseded_at,
 	COALESCE(t.category, ''), COALESCE(t.stack, ''), COALESCE(t.version, ''),
 	COALESCE(ar.elapsed_sec, 0), COALESCE(ar.exit_code, -1), COALESCE(ar.started_at, 0),
 	EXISTS (SELECT 1 FROM archive_decisions dc
-		WHERE dc.run_id = rv.run_id AND dc.policy_version <> '')`
+		WHERE dc.run_id = rv.run_id AND dc.revision = 0 AND dc.policy_version <> ''
+		  AND dc.policy_json NOT IN ('', '{}')
+		  AND dc.sample_json NOT IN ('', '{}')
+		  AND dc.chosen_json NOT IN ('', '{}', '{"value":null}'))`
 
 // selectionSampleFrom 是证据查询固定的表连接；运行缺失时仍保留评价证据，耗时与退出码取缺省值。
 const selectionSampleFrom = ` FROM task_reviews rv
@@ -160,6 +166,10 @@ func selectionSampleWhere(q SelectionSampleQuery) (string, []any, error) {
 	if q.TaskID != "" {
 		where = append(where, "rv.task_id = ?")
 		args = append(args, q.TaskID)
+	}
+	if q.RunID != "" {
+		where = append(where, "rv.run_id = ?")
+		args = append(args, q.RunID)
 	}
 	if q.Category != "" {
 		where = append(where, "COALESCE(t.category, '') = ?")
@@ -217,8 +227,8 @@ func (r *selectionHistoryRepo) querySelectionSamples(ctx context.Context, q Sele
 // scanSelectionSample 读取一行证据；attempt 与 retryCount 由调用方按任务与档位回填。
 func scanSelectionSample(s rowScanner) (SelectionSample, error) {
 	var (
-		out                SelectionSample
-		counts, uc, reprod int
+		out                        SelectionSample
+		counts, voided, uc, reprod int
 	)
 	if err := s.Scan(&out.ReviewID, &out.TaskID, &out.RunID, &out.WorkspacePath, &out.Revision,
 		&out.Candidate.Executor, &out.Candidate.Tier, &out.Candidate.Coord,
@@ -226,12 +236,13 @@ func scanSelectionSample(s rowScanner) (SelectionSample, error) {
 		&out.Grade, &counts, &out.DeliveryStatus, &out.ExecutionStatus,
 		&out.Responsibility, &out.Remediation, &out.RemediationRounds,
 		&out.RemediationFilesChanged, &out.RemediationElapsedSec, &out.ReviewerKind,
-		&out.ReviewerVersion, &uc, &out.CreatedAt, &out.SupersededAt,
+		&out.ReviewerVersion, &out.ReviewStatus, &voided, &uc, &out.CreatedAt, &out.SupersededAt,
 		&out.Category, &out.Stack, &out.Version, &out.ElapsedSec, &out.ExitCode, &out.StartedAt,
 		&reprod); err != nil {
 		return SelectionSample{}, fmt.Errorf("读取有效评价证据: %w", err)
 	}
 	out.CountsTowardSample = counts != 0
+	out.Voided = voided != 0
 	out.IsUserCorrection = uc != 0
 	out.Reproducible = reprod != 0
 	return out, nil
@@ -329,8 +340,8 @@ func (r *selectionHistoryRepo) Stats(ctx context.Context, q SelectionSampleQuery
 		st.Retries += s.RetryCount
 		totalElapsed[key] += s.ElapsedSec
 		totalRemediation[key] += s.RemediationElapsedSec
-		// 只有该任务该档位的最新有效证据才计为样本，避免重复回报累加。
-		if latest, isSample := sampleByKey[s.TaskID+"\x1f"+key]; !isSample || latest.ReviewID != s.ReviewID {
+		// 只有该任务该档位的最新有效证据才计为样本，避免重复回报累加；已撤回评价不计入已评价与能力样本。
+		if latest, isSample := sampleByKey[s.TaskID+"\x1f"+key]; !isSample || latest.ReviewID != s.ReviewID || s.Voided {
 			continue
 		}
 		st.Reviewed++

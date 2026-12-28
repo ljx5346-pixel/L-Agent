@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -68,6 +70,156 @@ func (s *dispatchService) readSelection(ctx context.Context, runID string) (froz
 		return f, nil
 	}
 	return frozenSelection{SelectionDecisionSnapshot: api.SelectionDecisionSnapshot{SelectionMode: api.SelectionModeLegacy}}, nil
+}
+
+// frozenDecisionBundle 保存单次运行受理时冻结的完整决策快照，供历史复现逐项核验。
+// 任何字段缺失或损坏均显式记录在 MissingItems，不中断整批回放，也不使用当前数据补齐。
+type frozenDecisionBundle struct {
+	Found          bool
+	HasSnapshot    bool
+	LegacyBackfill bool
+	PolicyVersion  string
+	Frozen         frozenSelection
+	Policy         api.SelectionPolicyConfig
+	HasPolicy      bool
+	Inputs         []selection.CandidateInput
+	HasInputs      bool
+	Corrections    map[string]api.ScoreCorrectionDetail
+	HasCorrections bool
+	DecidedAt      int64
+	AsOfMs         int64
+	RowDecidedAt   int64
+	RowRecordedAt  int64
+	LegacyCand     *api.ModelCandidateKey
+	MissingItems   []string
+}
+
+func (s *dispatchService) readSelectionSnapshot(ctx context.Context, runID string) (frozenDecisionBundle, error) {
+	rows, err := s.d.db.Archive().ListDecisions(ctx, runID)
+	if err != nil {
+		return frozenDecisionBundle{}, mapStoreError(err)
+	}
+	bundle := frozenDecisionBundle{
+		Frozen: frozenSelection{SelectionDecisionSnapshot: api.SelectionDecisionSnapshot{SelectionMode: api.SelectionModeLegacy}},
+	}
+	var backfillRow *store.ArchiveDecision
+	for i := range rows {
+		row := &rows[i]
+		if row.Revision != 0 {
+			continue
+		}
+		if strings.TrimSpace(row.PolicyVersion) == "" {
+			if backfillRow == nil {
+				backfillRow = row
+			}
+			continue
+		}
+		bundle.Found = true
+		bundle.PolicyVersion = strings.TrimSpace(row.PolicyVersion)
+		bundle.RowDecidedAt = row.DecidedAt
+		bundle.RowRecordedAt = row.RecordedAt
+
+		var f frozenSelection
+		if err := json.Unmarshal([]byte(row.ChosenJSON), &f); err != nil || f.RunID != runID || f.Selected == nil {
+			bundle.MissingItems = append(bundle.MissingItems, "decision_snapshot")
+		} else {
+			bundle.HasSnapshot = true
+			bundle.Frozen = f
+			if f.TaskFactsSnapshot == nil {
+				bundle.MissingItems = append(bundle.MissingItems, "task_facts")
+			}
+			bundle.DecidedAt = f.DecidedAt
+			if bundle.DecidedAt == 0 {
+				bundle.DecidedAt = row.DecidedAt
+			}
+			if bundle.DecidedAt == 0 {
+				bundle.MissingItems = append(bundle.MissingItems, "decided_at")
+			}
+			bundle.AsOfMs = f.AsOfMs
+		}
+
+		policyRaw := strings.TrimSpace(row.PolicyJSON)
+		if policyRaw == "" || policyRaw == "{}" {
+			bundle.MissingItems = append(bundle.MissingItems, "policy_json")
+		} else {
+			var cfg api.SelectionPolicyConfig
+			if err := json.Unmarshal([]byte(policyRaw), &cfg); err != nil || cfg.BaselineTotal <= 0 {
+				bundle.MissingItems = append(bundle.MissingItems, "policy_json")
+			} else {
+				if cfg.Version <= 0 {
+					if v, convErr := strconv.Atoi(bundle.PolicyVersion); convErr == nil && v > 0 {
+						cfg.Version = v
+					}
+				}
+				bundle.Policy = selection.NormalizePolicy(cfg)
+				bundle.HasPolicy = true
+			}
+		}
+
+		sampleRaw := strings.TrimSpace(row.SampleJSON)
+		var rawEv struct {
+			Inputs      []selection.CandidateInput            `json:"inputs"`
+			Corrections map[string]*api.ScoreCorrectionDetail `json:"corrections"`
+		}
+		if sampleRaw == "" || sampleRaw == "{}" {
+			bundle.MissingItems = append(bundle.MissingItems, "candidate_inputs", "correction_evidence")
+		} else if err := json.Unmarshal([]byte(sampleRaw), &rawEv); err != nil {
+			bundle.MissingItems = append(bundle.MissingItems, "candidate_inputs", "correction_evidence")
+		} else {
+			if len(rawEv.Inputs) == 0 {
+				bundle.MissingItems = append(bundle.MissingItems, "candidate_inputs")
+			} else {
+				bundle.Inputs = rawEv.Inputs
+				bundle.HasInputs = true
+			}
+			if rawEv.Corrections != nil {
+				bundle.Corrections = make(map[string]api.ScoreCorrectionDetail, len(rawEv.Corrections))
+				for k, v := range rawEv.Corrections {
+					if v != nil {
+						bundle.Corrections[k] = *v
+					}
+				}
+				bundle.HasCorrections = true
+			} else if bundle.HasSnapshot && len(bundle.Frozen.Candidates) > 0 {
+				recovered := make(map[string]api.ScoreCorrectionDetail)
+				for _, c := range bundle.Frozen.Candidates {
+					if c.Correction != nil {
+						recovered[selection.CandidateKeyString(c.Candidate)] = *c.Correction
+					}
+				}
+				if len(recovered) > 0 {
+					bundle.Corrections = recovered
+					bundle.HasCorrections = true
+				}
+			}
+			if !bundle.HasCorrections {
+				bundle.MissingItems = append(bundle.MissingItems, "correction_evidence")
+			}
+		}
+		return bundle, nil
+	}
+
+	if backfillRow != nil {
+		bundle.Found = true
+		bundle.LegacyBackfill = true
+		bundle.RowDecidedAt = backfillRow.DecidedAt
+		bundle.RowRecordedAt = backfillRow.RecordedAt
+		var legacy struct {
+			Coord     string `json:"coord"`
+			Executor  string `json:"executor"`
+			Tier      string `json:"tier"`
+			ModelID   string `json:"modelId"`
+			Reasoning string `json:"reasoning"`
+		}
+		if json.Unmarshal([]byte(backfillRow.ChosenJSON), &legacy) == nil && (legacy.Executor != "" || legacy.Tier != "" || legacy.Coord != "" || legacy.ModelID != "") {
+			bundle.LegacyCand = &api.ModelCandidateKey{
+				Executor: legacy.Executor, TierName: legacy.Tier, Coord: legacy.Coord,
+				ModelID: legacy.ModelID, Reasoning: legacy.Reasoning,
+			}
+		}
+	}
+	bundle.MissingItems = []string{"decision_snapshot", "policy_json", "candidate_inputs", "task_facts"}
+	return bundle, nil
 }
 
 func (s *dispatchService) dispatchWithDecision(ctx context.Context, rec store.Dispatch) (api.DispatchRecord, error) {
@@ -151,18 +303,10 @@ func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, re
 	if err != nil {
 		return err
 	}
-	// 同一毫秒内连续修订时，仓库会将修订时间顺延。实时选型按已提交有效位取样，避免退回旧版。
-	samples, err := s.d.db.SelectionHistory().EffectiveReviewsAt(ctx, store.SelectionSampleQuery{})
+	// 同一毫秒内连续修订时，仓库会将修订时间顺延。实时选型与榜单、当前策略模拟共用同一取样与衰减时点口径。
+	_, records, now, err := s.loadSelectionFeedbackAt(ctx, store.SelectionSampleQuery{})
 	if err != nil {
-		return mapStoreError(err)
-	}
-	now := time.Now().UnixMilli()
-	for _, sample := range samples {
-		now = max(now, sample.CreatedAt)
-	}
-	records, err := s.selectionFeedback(ctx, samples, now)
-	if err != nil {
-		return mapStoreError(err)
+		return err
 	}
 	result, err := selection.EvaluateWithFeedback(selection.EvaluateRequest{
 		Policy: policy, Facts: facts, Candidates: candidates, DecidedAt: now, AsOfMs: now,
@@ -480,6 +624,28 @@ func validateTaskFiles(project string, facts *api.TaskFacts, d *api.DelegationSn
 	return nil
 }
 
+// loadSelectionFeedbackAt 统一实时选型、榜单与当前策略模拟的取样与评价时点口径：
+// query.AsOfMs 为 0 时按已提交有效位取样并以 max(now, max(createdAt)) 作为衰减基准时点；
+// query.AsOfMs > 0 时严格按 [created_at, superseded_at) 复算该截止时点成立的有效评价，不引入未来数据。
+func (s *dispatchService) loadSelectionFeedbackAt(ctx context.Context, query store.SelectionSampleQuery) ([]store.SelectionSample, []selection.FeedbackRecord, int64, error) {
+	samples, err := s.d.db.SelectionHistory().EffectiveReviewsAt(ctx, query)
+	if err != nil {
+		return nil, nil, 0, mapStoreError(err)
+	}
+	evalAsOf := query.AsOfMs
+	if evalAsOf == 0 {
+		evalAsOf = time.Now().UnixMilli()
+		for _, sample := range samples {
+			evalAsOf = max(evalAsOf, sample.CreatedAt)
+		}
+	}
+	records, err := s.selectionFeedback(ctx, samples, evalAsOf)
+	if err != nil {
+		return nil, nil, 0, mapStoreError(err)
+	}
+	return samples, records, evalAsOf, nil
+}
+
 // selectionFeedback 以评价仓库的有效版本为准。任务表可能随返工更新，匹配条件和版本优先取各次运行冻结的值。
 func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store.SelectionSample, asOf int64) ([]selection.FeedbackRecord, error) {
 	if len(samples) == 0 {
@@ -493,7 +659,7 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.selectionDB.QueryContext(ctx, `SELECT run_id, json_extract(chosen_json,'$.taskFactsSnapshot'),json_extract(chosen_json,'$.selected')
+	rows, err := s.selectionDB.QueryContext(ctx, `SELECT run_id, COALESCE(json_extract(chosen_json,'$.taskFactsSnapshot'), ''), COALESCE(json_extract(chosen_json,'$.selected'), '')
 		FROM archive_decisions WHERE revision=0 AND policy_version<>'' AND run_id IN (SELECT value FROM json_each(?))`, string(raw))
 	if err != nil {
 		return nil, err
@@ -501,16 +667,20 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 	defer rows.Close()
 	history := make(map[string]selection.FeedbackRecord, len(samples))
 	for rows.Next() {
-		var id, facts, key string
+		var id string
+		var facts, key sql.NullString
 		var item selection.FeedbackRecord
 		if err := rows.Scan(&id, &facts, &key); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(facts), &item.Facts); err != nil {
-			return nil, err
+		if strings.TrimSpace(facts.String) == "" || strings.TrimSpace(key.String) == "" {
+			continue
 		}
-		if err := json.Unmarshal([]byte(key), &item.Candidate); err != nil {
-			return nil, err
+		if err := json.Unmarshal([]byte(facts.String), &item.Facts); err != nil {
+			continue
+		}
+		if err := json.Unmarshal([]byte(key.String), &item.Candidate); err != nil {
+			continue
 		}
 		history[id] = item
 	}
@@ -520,37 +690,41 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	// 同步读取 review_status 与 voided，避免撤回版本在反馈分类时被误标为 reviewed。
-	reviewIDs := make([]string, len(samples))
-	for i, sample := range samples {
-		reviewIDs[i] = sample.ReviewID
-	}
-	rawReviewIDs, err := json.Marshal(reviewIDs)
-	if err != nil {
-		return nil, err
-	}
-	metaRows, err := s.selectionDB.QueryContext(ctx,
-		`SELECT review_id, review_status, voided FROM task_reviews WHERE review_id IN (SELECT value FROM json_each(?))`,
-		string(rawReviewIDs))
-	if err != nil {
-		return nil, err
-	}
-	defer metaRows.Close()
+	// 仅当存在未携带 review_status 的样本时才补查 task_reviews，避免撤回版本在反馈分类时被误标为 reviewed。
 	type reviewMeta struct {
 		status string
 		voided bool
 	}
-	metas := make(map[string]reviewMeta, len(samples))
-	for metaRows.Next() {
-		var rid, status string
-		var voided int
-		if err := metaRows.Scan(&rid, &status, &voided); err != nil {
+	var missingMetaIDs []string
+	for _, sample := range samples {
+		if strings.TrimSpace(sample.ReviewStatus) == "" && strings.TrimSpace(sample.ReviewID) != "" {
+			missingMetaIDs = append(missingMetaIDs, sample.ReviewID)
+		}
+	}
+	metas := make(map[string]reviewMeta, len(missingMetaIDs))
+	if len(missingMetaIDs) > 0 {
+		rawReviewIDs, err := json.Marshal(missingMetaIDs)
+		if err != nil {
 			return nil, err
 		}
-		metas[rid] = reviewMeta{status: status, voided: voided != 0}
-	}
-	if err := metaRows.Err(); err != nil {
-		return nil, err
+		metaRows, err := s.selectionDB.QueryContext(ctx,
+			`SELECT review_id, review_status, voided FROM task_reviews WHERE review_id IN (SELECT value FROM json_each(?))`,
+			string(rawReviewIDs))
+		if err != nil {
+			return nil, err
+		}
+		defer metaRows.Close()
+		for metaRows.Next() {
+			var rid, status string
+			var voided int
+			if err := metaRows.Scan(&rid, &status, &voided); err != nil {
+				return nil, err
+			}
+			metas[rid] = reviewMeta{status: status, voided: voided != 0}
+		}
+		if err := metaRows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	records := make([]selection.FeedbackRecord, 0, len(samples))
 	for _, sample := range samples {
@@ -567,16 +741,19 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 				item.Candidate.Version = sample.Version
 			}
 		}
-		status := api.ReviewStatusReviewed
-		if sample.IsUserCorrection {
-			status = api.ReviewStatusCorrected
-		}
-		voided := false
-		if m, ok := metas[sample.ReviewID]; ok {
-			if m.status != "" {
+		status := strings.TrimSpace(sample.ReviewStatus)
+		voided := sample.Voided
+		if status == "" {
+			if m, ok := metas[sample.ReviewID]; ok {
 				status = m.status
+				voided = m.voided
 			}
-			voided = m.voided
+		}
+		if status == "" {
+			status = api.ReviewStatusReviewed
+			if sample.IsUserCorrection {
+				status = api.ReviewStatusCorrected
+			}
 		}
 		item.RunID, item.TaskUID, item.Attempt = sample.RunID, sample.TaskID, sample.Attempt
 		item.RemediationRounds, item.RemediationFilesChanged = sample.RemediationRounds, sample.RemediationFilesChanged
@@ -588,8 +765,12 @@ func (s *dispatchService) selectionFeedback(ctx context.Context, samples []store
 			Voided: voided, CreatedAt: sample.CreatedAt, SupersededAt: sample.SupersededAt,
 		}
 		// 半衰期按完整天计算，防止同日第三条满权样本因毫秒级衰减被向下取整到两条。修订有效区间仍精确到毫秒。
-		const day = int64(24 * time.Hour / time.Millisecond)
-		item.OccurredAt = asOf - (asOf-sample.CreatedAt)/day*day
+		if asOf > 0 {
+			const day = int64(24 * time.Hour / time.Millisecond)
+			item.OccurredAt = asOf - (asOf-sample.CreatedAt)/day*day
+		} else {
+			item.OccurredAt = sample.CreatedAt
+		}
 		records = append(records, item)
 	}
 	return records, nil
