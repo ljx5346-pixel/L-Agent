@@ -28,6 +28,12 @@ func (d *DB) Dispatches() DispatchRepo { return NewDispatchRepo(d) }
 // Archive 返回用户级任务档案仓库；仓库不持有额外状态，可重复调用。
 func (d *DB) Archive() ArchiveRepo { return NewArchiveRepo(d) }
 
+// TaskReviews 返回运行验收评价仓库；仓库不持有额外状态，可重复调用。
+func (d *DB) TaskReviews() TaskReviewRepo { return NewTaskReviewRepo(d) }
+
+// SelectionHistory 返回有效样本与历史证据查询仓库；仓库不持有额外状态，可重复调用。
+func (d *DB) SelectionHistory() SelectionHistoryRepo { return NewSelectionHistoryRepo(d) }
+
 // Providers 返回渠道配置、账号、聚合路由、续期日志与导入数据仓库；仓库不持有额外状态，可重复调用。
 func (d *DB) Providers() ProviderRepo { return NewProviderRepo(d) }
 
