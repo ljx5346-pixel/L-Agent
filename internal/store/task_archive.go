@@ -215,17 +215,6 @@ func archiveTaskID(workspacePath, listID, taskNo, kind string) string {
 	return "tk-" + hex.EncodeToString(sum[:12])
 }
 
-// standaloneArchiveNo 生成独立任务的归档键：取标题与提示词的摘要，使同一内容重复下发仍落到同一档。
-// 摘要不含工作区，跨工作区隔离由 archive_tasks 的唯一索引按工作区保证；
-// 标题与提示词都为空时返回空串，由调用方另给稳定标识，缺失编号不按标题合并。
-func standaloneArchiveNo(title, prompt string) string {
-	if strings.TrimSpace(title) == "" && strings.TrimSpace(prompt) == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(title + "\n" + prompt))
-	return "sa-" + hex.EncodeToString(sum[:8])
-}
-
 // archiveValueJSON 把可选快照 JSON 编码为列文本：未提供落 emptyDefault，
 // 已是合法 JSON 的原样保留，否则包成 {"value": 原文} 以免写坏 JSON 列。
 func archiveValueJSON(raw []byte, emptyDefault string) string {
@@ -523,8 +512,13 @@ func decisionByVersionTx(ctx context.Context, tx *sql.Tx, runID string, revision
 	return d, err
 }
 
+// archiveBackfillReason 是历史回填快照的原因标记：旧下发只留下执行坐标，没有当时的策略与候选输入，
+// 检索时按此显式标记为不可复现，不按今天的策略回填成「当时的选择」。
+const archiveBackfillReason = "历史回填：仅有执行坐标，缺少当时的策略与候选快照，不可复现"
+
 // BackfillFromDispatches 按 run_id 幂等回填既有下发的档案关联。
-// 工作区为空时回填全部工作区；已存在的运行与委派不重复写入，缺失的归属不按标题合并。
+// 工作区为空时回填全部工作区；已存在的运行、委派与快照不覆盖，只补齐缺失的关联，
+// 没有待补的下发时直接返回零计数，避免每次打开都全量重写。
 func (r *archiveRepo) BackfillFromDispatches(ctx context.Context, workspacePath string) (ArchiveBackfillResult, error) {
 	var out ArchiveBackfillResult
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -532,15 +526,26 @@ func (r *archiveRepo) BackfillFromDispatches(ctx context.Context, workspacePath 
 		return out, fmt.Errorf("开启档案回填事务: %w", err)
 	}
 	defer tx.Rollback()
-	query := `SELECT ` + dispatchColumnsExtended + ` FROM dispatches`
-	var args []any
-	if strings.TrimSpace(workspacePath) != "" {
-		p, err := NormalizePath(workspacePath)
+	ws := strings.TrimSpace(workspacePath)
+	if ws != "" {
+		p, err := NormalizePath(ws)
 		if err != nil {
 			return out, err
 		}
+		ws = p
+	}
+	pending, err := archiveBackfillPendingTx(ctx, tx, ws)
+	if err != nil {
+		return out, err
+	}
+	if !pending {
+		return out, nil
+	}
+	query := `SELECT ` + dispatchColumnsExtended + ` FROM dispatches`
+	var args []any
+	if ws != "" {
 		query += ` WHERE workspace_path = ?`
-		args = append(args, p)
+		args = append(args, ws)
 	}
 	query += ` ORDER BY started_at ASC, run_id ASC`
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -564,25 +569,40 @@ func (r *archiveRepo) BackfillFromDispatches(ctx context.Context, workspacePath 
 
 	for _, d := range dispatches {
 		existing, getErr := scanArchiveRunSQL(ctx, tx, d.RunID)
-		if getErr == nil && existing.TaskID != "" {
-			out.Skipped++
-			continue
-		}
 		if getErr != nil && !errors.Is(getErr, ErrNotFound) {
 			return out, getErr
 		}
-		task, taskErr := resolveDispatchArchiveTaskTx(ctx, tx, d)
-		if taskErr != nil {
-			return out, taskErr
+		// 已有归属的运行沿用原任务，不按清单编号重新归组，也不改写既有运行字段。
+		taskID := ""
+		if getErr == nil && existing.TaskID != "" {
+			out.Skipped++
+			taskID = existing.TaskID
 		}
-		created, insErr := insertArchiveRunTx(ctx, tx, d.ArchiveRun(task.TaskID))
-		if insErr != nil {
-			return out, insErr
+		if taskID == "" {
+			task, taskErr := resolveDispatchArchiveTaskTx(ctx, tx, d)
+			if taskErr != nil {
+				return out, taskErr
+			}
+			taskID = task.TaskID
+			if getErr == nil {
+				// 历史遗留的未关联运行补上归属，其余字段保持原值。
+				if _, linkErr := tx.ExecContext(ctx,
+					`UPDATE archive_runs SET task_id = ?, updated_at = ? WHERE run_id = ? AND task_id = ''`,
+					taskID, time.Now().UnixMilli(), d.RunID); linkErr != nil {
+					return out, fmt.Errorf("补关联 archive_runs %s: %w", d.RunID, linkErr)
+				}
+			} else {
+				created, insErr := insertArchiveRunTx(ctx, tx, d.ArchiveRun(taskID))
+				if insErr != nil {
+					return out, insErr
+				}
+				if created {
+					out.Runs++
+				}
+			}
 		}
-		if created {
-			out.Runs++
-		}
-		if inv, ok := d.ArchiveInvocation(task.TaskID); ok {
+		// 委派原文与选型快照按唯一键去重，只补缺失项，已有记录（含真实修订）保持原样。
+		if inv, ok := d.ArchiveInvocation(taskID); ok {
 			invCreated, invErr := insertInvocationTx(ctx, tx, inv)
 			if invErr != nil {
 				return out, invErr
@@ -593,11 +613,13 @@ func (r *archiveRepo) BackfillFromDispatches(ctx context.Context, workspacePath 
 		}
 		if d.Coord != "" || d.ModelID != "" {
 			decCreated, decErr := insertDecisionTx(ctx, tx, ArchiveDecision{
-				TaskID: task.TaskID, RunID: d.RunID, Revision: 0,
+				TaskID: taskID, RunID: d.RunID, Revision: 0,
+				// 策略版本与候选快照留空，只搬运执行坐标，原因显式标记为不可复现。
 				ChosenJSON: archiveJSONObject(map[string]string{
 					"coord": d.Coord, "executor": d.Executor, "tier": d.Tier,
 					"modelSource": d.ModelSource, "modelId": d.ModelID, "reasoning": d.Reasoning,
 				}),
+				Reason:    archiveBackfillReason,
 				DecidedAt: d.StartedAt,
 			})
 			if decErr != nil {
@@ -614,13 +636,32 @@ func (r *archiveRepo) BackfillFromDispatches(ctx context.Context, workspacePath 
 	return out, nil
 }
 
+// archiveBackfillPendingTx 判断该范围内是否还有待补齐的下发：档案缺少该运行、运行尚未关联任务，
+// 或提示词、执行坐标尚未落成委派与快照。没有待补项时调用方直接返回，避免每次打开全量重写。
+func archiveBackfillPendingTx(ctx context.Context, tx *sql.Tx, workspacePath string) (bool, error) {
+	query := `SELECT EXISTS (
+		SELECT 1 FROM dispatches d
+		LEFT JOIN archive_runs ar ON ar.run_id = d.run_id
+		WHERE (? = '' OR d.workspace_path = ?) AND (
+			ar.run_id IS NULL OR ar.task_id = ''
+			OR (TRIM(d.prompt) <> '' AND NOT EXISTS (
+				SELECT 1 FROM archive_invocations i WHERE i.run_id = d.run_id))
+			OR ((d.coord <> '' OR d.model_id <> '') AND NOT EXISTS (
+				SELECT 1 FROM archive_decisions c WHERE c.run_id = d.run_id AND c.revision = 0))))`
+	var pending bool
+	if err := tx.QueryRowContext(ctx, query, workspacePath, workspacePath).Scan(&pending); err != nil {
+		return false, fmt.Errorf("检查待回填的下发: %w", err)
+	}
+	return pending, nil
+}
+
 // scanArchiveRunSQL 按 run_id 读取单条档案运行，不存在时返回包装 ErrNotFound 的错误。
 func scanArchiveRunSQL(ctx context.Context, tx *sql.Tx, runID string) (ArchiveRun, error) {
 	return getArchiveRunTx(ctx, tx, runID)
 }
 
 // resolveDispatchArchiveTaskTx 找到下发归属的档案任务，没有对应档案时按任务身份建档。
-// 清单与切片编号齐全的按清单任务归组，缺任一编号的按工作区独立成档，不与其他编号合并。
+// 清单与任务编号齐全的按清单任务归组，缺任一编号的按工作区独立成档，不按标题与其他编号合并。
 func resolveDispatchArchiveTaskTx(ctx context.Context, tx *sql.Tx, d Dispatch) (ArchiveTask, error) {
 	listID := strings.TrimSpace(d.ListID)
 	taskNo := strings.TrimSpace(d.SliceID)
@@ -631,16 +672,9 @@ func resolveDispatchArchiveTaskTx(ctx context.Context, tx *sql.Tx, d Dispatch) (
 		})
 	}
 	// 缺清单编号或任务编号时不按标题与其他编号合并，改为按工作区独立成档；
-	// 独立档的归档键取标题与提示词摘要，同一内容重发仍落到同一档。
-	standaloneNo := taskNo
-	if standaloneNo == "" {
-		standaloneNo = standaloneArchiveNo(d.Title, d.Prompt)
-	}
-	if standaloneNo == "" {
-		standaloneNo = "run-" + d.RunID
-	}
+	// 独立档的归档键取任务编号、受理请求键或 run_id，均为稳定标识，与正文和标题无关。
 	return upsertArchiveTaskTx(ctx, tx, ArchiveTask{
-		WorkspacePath: d.WorkspacePath, TaskNo: standaloneNo, Title: d.Title,
+		WorkspacePath: d.WorkspacePath, TaskNo: d.ArchiveStandaloneKey(), Title: d.Title,
 		Kind: ArchiveTaskStandalone, CreatedAt: d.StartedAt,
 	})
 }

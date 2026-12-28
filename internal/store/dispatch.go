@@ -288,6 +288,15 @@ func (d Dispatch) ArchiveInvocation(taskID string) (ArchiveInvocation, bool) {
 	}, true
 }
 
+// ArchiveStandaloneKey 返回独立任务的稳定归档键：优先任务编号，没有编号时用 run_id 各自成档，
+// 与受理侧独立任务的归档键保持同一约定；不以标题或提示词摘要归并，避免同名任务被错误合并。
+func (d Dispatch) ArchiveStandaloneKey() string {
+	if no := strings.TrimSpace(d.SliceID); no != "" {
+		return no
+	}
+	return "run-" + d.RunID
+}
+
 // insertDispatchRow 把一条任务记录写入 dispatches 表。
 func insertDispatchRow(ctx context.Context, ex sqlExecutor, d Dispatch) error {
 	_, err := ex.ExecContext(ctx,

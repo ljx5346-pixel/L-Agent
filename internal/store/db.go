@@ -1,12 +1,14 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -43,7 +45,11 @@ func (d *DB) Ledger() LedgerRepo { return NewLedgerRepo(d) }
 // OfficialEndpoints 返回官方 API 端点配置仓库；仓库不持有额外状态，可重复调用。
 func (d *DB) OfficialEndpoints() OfficialEndpointRepo { return NewOfficialEndpointRepo(d) }
 
-// Open 打开 state.db 并执行未应用的迁移。
+// archiveBackfillTimeout 是打开数据库后补齐历史档案回填的时限，避免异常数据拖住启动。
+const archiveBackfillTimeout = 60 * time.Second
+
+// Open 打开 state.db，执行未应用的迁移，并在升级后补齐历史档案回填。
+// 回填按 run_id 幂等，已关联的运行与已补齐的委派、快照不重写，重复打开新增关联为零。
 func Open(path string) (*DB, error) {
 	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	sdb, err := sql.Open("sqlite", dsn)
@@ -57,7 +63,22 @@ func Open(path string) (*DB, error) {
 		sdb.Close()
 		return nil, err
 	}
+	if err := db.backfillArchiveOnOpen(); err != nil {
+		sdb.Close()
+		return nil, err
+	}
 	return db, nil
+}
+
+// backfillArchiveOnOpen 在迁移完成后接通历史回填，覆盖已执行过 0014 的用户与异常重启后的补缺。
+// 工作区传空串表示回填全部工作区，已有关联与已有修订保持原样。
+func (d *DB) backfillArchiveOnOpen() error {
+	ctx, cancel := context.WithTimeout(context.Background(), archiveBackfillTimeout)
+	defer cancel()
+	if _, err := d.Archive().BackfillFromDispatches(ctx, ""); err != nil {
+		return fmt.Errorf("回填历史档案: %w", err)
+	}
+	return nil
 }
 
 // Close 关闭数据库连接。
