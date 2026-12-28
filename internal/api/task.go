@@ -29,6 +29,16 @@ const (
 	TaskResultModeJSONSchema = "json_schema"
 	// TaskMaxResultSchemaBytes 是自定义 JSON Schema 的最大字节数。
 	TaskMaxResultSchemaBytes = 65536
+	// TaskMaxTaskUIDLen 是跨项目任务唯一标识的最大长度（按码点计）。
+	TaskMaxTaskUIDLen = 160
+	// TaskMaxCategoryLen 是任务类别名称的最大长度（按码点计）。
+	TaskMaxCategoryLen = 100
+	// TaskMaxFactListItems 是技术栈、依赖、参考文件与验收条件等事实列表的单表项上限。
+	TaskMaxFactListItems = 128
+	// TaskMaxReviewCriteria 是单次评价允许携带的验收条目上限。
+	TaskMaxReviewCriteria = 128
+	// TaskMaxReviewNotesLen 是评价总结或备注的最大长度（按码点计）。
+	TaskMaxReviewNotesLen = 8000
 )
 
 // TaskRequestIDPattern 是请求键允许的字符集合：字母数字、点、下划线、连字符与冒号，1..TaskMaxRequestIDLen 个码点。
@@ -38,4 +48,19 @@ const TaskRequestIDPattern = `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`
 // TaskStatusActive 返回状态是否仍属活动（排队或运行中），供过滤与取消判定复用。
 func TaskStatusActive(status string) bool {
 	return status == DispatchStatusQueued || status == DispatchStatusRunning
+}
+
+// TaskExecutionSucceeded 返回运行状态是否为执行成功终态（不等同于交付完成或已评价）。
+func TaskExecutionSucceeded(status string) bool {
+	return status == DispatchStatusDone
+}
+
+// TaskDeliveryPartial 返回交付状态是否为部分完成。
+func TaskDeliveryPartial(status string) bool {
+	return status == DeliveryOutcomePartial
+}
+
+// TaskReviewEvaluated 返回评价状态是否为已评价或已纠正（排除未评价、空值与已撤销）。
+func TaskReviewEvaluated(status string) bool {
+	return status == ReviewStatusReviewed || status == ReviewStatusCorrected
 }

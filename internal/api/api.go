@@ -765,7 +765,15 @@ type DispatchSubmitParams struct {
 	// Executor 是执行器模板名（对应 config.yaml 的 executors 段），为空时按内置默认值处理。
 	Executor string `json:"executor,omitempty"`
 	// Coord 是整段下发坐标，按空白切分为参数后原样并入命令行；为空时取切片清单中的执行坐标。
+	// 仅兼容旧入口，请求中的坐标或档位字段不得授予自动路径的手动选型权限。
 	Coord string `json:"coord,omitempty"`
+	// TaskUID 与 TaskKind 区分独立任务与清单任务；TaskID 为新任务编号，与旧 SliceID 并存。
+	TaskUID  string `json:"taskUid,omitempty"`
+	TaskKind string `json:"taskKind,omitempty"`
+	TaskID   string `json:"taskId,omitempty"`
+	// Facts 与 Delegation 携带任务客观特征与委派正文快照。
+	Facts      *TaskFacts          `json:"facts,omitempty"`
+	Delegation *DelegationSnapshot `json:"delegation,omitempty"`
 }
 
 // DispatchRecord 是一条下发运行记录，对应 state.db.dispatches 的一行外加结果摘要。
@@ -811,6 +819,19 @@ type DispatchRecord struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 	// Seq 是受理顺序号，排队按它先到先服务。
 	Seq int64 `json:"seq,omitempty"`
+	// ===== 智能任务选型与任务档案扩展字段（旧记录缺省仍可读取）=====
+	TaskUID       string                     `json:"taskUid,omitempty"`
+	TaskKind      string                     `json:"taskKind,omitempty"`
+	TaskID        string                     `json:"taskId,omitempty"`
+	ParentRunID   string                     `json:"parentRunId,omitempty"`
+	Attempt       int                        `json:"attempt,omitempty"`
+	SelectionMode string                     `json:"selectionMode,omitempty"`
+	Decision      *SelectionDecisionSnapshot `json:"decision,omitempty"`
+	// DeliveryStatus 与 ReviewStatus 独立于 Status，分别表达交付结果与评价状态。
+	DeliveryStatus string            `json:"deliveryStatus,omitempty"`
+	ReviewStatus   string            `json:"reviewStatus,omitempty"`
+	ReviewGrade    string            `json:"reviewGrade,omitempty"`
+	LatestReview   *TaskReviewRecord `json:"latestReview,omitempty"`
 }
 
 // TaskSubmitParams 是通用任务提交的入参；prompt 与 promptFile 二选一。
@@ -847,6 +868,20 @@ type TaskSubmitParams struct {
 	ResultMode string `json:"resultMode,omitempty"`
 	// ResultSchema 是 json_schema 模式下的自定义 JSON Schema。
 	ResultSchema json.RawMessage `json:"resultSchema,omitempty"`
+	// ===== 智能任务选型与任务档案扩展字段（不包含任何手动选型授权标志）=====
+	// 以上 Tier、Coord、ModelSource、ModelID、Reasoning 仅保留旧 JSON 兼容，请求声明不能授予手动选型权限。
+	// TaskUID 是跨项目稳定任务标识；独立任务独立生成，清单任务按工作区+清单+任务编号归组。
+	TaskUID string `json:"taskUid,omitempty"`
+	// TaskKind 取 list 或 standalone。
+	TaskKind string `json:"taskKind,omitempty"`
+	// TaskID 是清单内任务编号（新术语），与旧 SliceID 并存兼容。
+	TaskID string `json:"taskId,omitempty"`
+	// ParentRunID 在返工、接力或重选时指向上一次运行。
+	ParentRunID string `json:"parentRunId,omitempty"`
+	// Facts 是主 Agent 提交的客观任务事实，供服务端按策略选型。
+	Facts *TaskFacts `json:"facts,omitempty"`
+	// Delegation 保存委派正文、技术栈、依赖、参考文件及验收条件快照。
+	Delegation *DelegationSnapshot `json:"delegation,omitempty"`
 }
 
 // TaskGetParams 是按 runId 取回一条运行记录。
@@ -856,6 +891,10 @@ type TaskGetParams struct {
 	WorkspacePath string `json:"workspacePath,omitempty"`
 	// IncludeResult 为 true 时附带结果文件原文，默认只返回摘要。
 	IncludeResult bool `json:"includeResult,omitempty"`
+	// IncludeDecision、IncludeReview 与 IncludeDelegation 控制是否附带选型决策、评价与委派快照。
+	IncludeDecision   bool `json:"includeDecision,omitempty"`
+	IncludeReview     bool `json:"includeReview,omitempty"`
+	IncludeDelegation bool `json:"includeDelegation,omitempty"`
 }
 
 // TaskListParams 是任务列表的分页入参。
@@ -868,6 +907,18 @@ type TaskListParams struct {
 	Limit  int `json:"limit"`
 	// RequestID 按幂等键过滤，便于核对回执。
 	RequestID string `json:"requestId,omitempty"`
+	// 以下为可选的任务档案筛选字段，省略时保持旧列表语义。
+	TaskUID        string `json:"taskUid,omitempty"`
+	TaskKind       string `json:"taskKind,omitempty"`
+	ListID         string `json:"listId,omitempty"`
+	TaskID         string `json:"taskId,omitempty"`
+	SliceID        string `json:"sliceId,omitempty"`
+	Category       string `json:"category,omitempty"`
+	DeliveryStatus string `json:"deliveryStatus,omitempty"`
+	ReviewStatus   string `json:"reviewStatus,omitempty"`
+	SelectionMode  string `json:"selectionMode,omitempty"`
+	ModelFamily    string `json:"modelFamily,omitempty"`
+	ModelVersion   string `json:"modelVersion,omitempty"`
 }
 
 // TaskListResult 是任务列表分页结果。
@@ -926,6 +977,24 @@ type TaskRecord struct {
 	Reused bool `json:"reused"`
 	// Health 是运行中任务的实时活性快照，仅在 task.wait 等探活返回中按需填充。
 	Health *TaskHealth `json:"health,omitempty"`
+	// ===== 智能任务选型与任务档案扩展字段（旧任务缺少时仍可读取）=====
+	// Status（执行状态）、DeliveryStatus（交付状态）与 ReviewStatus（评价状态）相互独立，
+	// 可分别表达执行成功（done）、交付部分完成（partial）和未评价（unreviewed）。
+	TaskUID        string                     `json:"taskUid,omitempty"`
+	TaskKind       string                     `json:"taskKind,omitempty"`
+	TaskID         string                     `json:"taskId,omitempty"`
+	ParentRunID    string                     `json:"parentRunId,omitempty"`
+	Attempt        int                        `json:"attempt,omitempty"`
+	SelectionMode  string                     `json:"selectionMode,omitempty"`
+	ModelFamily    string                     `json:"modelFamily,omitempty"`
+	ModelVersion   string                     `json:"modelVersion,omitempty"`
+	Facts          *TaskFacts                 `json:"facts,omitempty"`
+	Delegation     *DelegationSnapshot        `json:"delegation,omitempty"`
+	Decision       *SelectionDecisionSnapshot `json:"decision,omitempty"`
+	DeliveryStatus string                     `json:"deliveryStatus,omitempty"`
+	ReviewStatus   string                     `json:"reviewStatus,omitempty"`
+	ReviewGrade    string                     `json:"reviewGrade,omitempty"`
+	LatestReview   *TaskReviewRecord          `json:"latestReview,omitempty"`
 }
 
 // TaskUpdatedEvent 是 task.updated 的负载。

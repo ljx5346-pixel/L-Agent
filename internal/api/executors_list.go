@@ -38,6 +38,17 @@ type ExecutorsTierSaveParams struct {
 	ScoreSource       string   `json:"scoreSource"`
 	ScoreSourceNote   string   `json:"scoreSourceNote,omitempty"`
 	Readiness         string   `json:"readiness"`
+	// 可选选型元数据字段；省略时兼容旧档位保存契约。
+	Provider      string                 `json:"provider,omitempty"`
+	AccountID     string                 `json:"accountId,omitempty"`
+	ModelFamily   string                 `json:"modelFamily,omitempty"`
+	ModelID       string                 `json:"modelId,omitempty"`
+	Version       string                 `json:"version,omitempty"`
+	Reasoning     string                 `json:"reasoning,omitempty"`
+	RelativeCost  *RelativeCost          `json:"relativeCost,omitempty"`
+	MetricSources map[string]string      `json:"metricSources,omitempty"`
+	MetricScores  map[string]MetricValue `json:"metricScores,omitempty"`
+	Capabilities  []string               `json:"capabilities,omitempty"`
 }
 
 // ExecutorsTierDeleteParams 删除指定模板下的单个档位评分行。
@@ -99,6 +110,19 @@ type ExecutorTierItem struct {
 	Readiness string `json:"readiness"`
 	// UpdatedAt 是 Unix 毫秒。
 	UpdatedAt int64 `json:"updatedAt"`
+	// 以下为可选选型扩展字段；旧存储行缺省时为空/nil，不以旧价格或默认零值推定。
+	Provider      string                  `json:"provider,omitempty"`
+	AccountID     string                  `json:"accountId,omitempty"`
+	ModelFamily   string                  `json:"modelFamily,omitempty"`
+	ModelID       string                  `json:"modelId,omitempty"`
+	Version       string                  `json:"version,omitempty"`
+	Reasoning     string                  `json:"reasoning,omitempty"`
+	RelativeCost  *RelativeCost           `json:"relativeCost,omitempty"`
+	MetricSources map[string]string       `json:"metricSources,omitempty"`
+	MetricScores  map[string]MetricValue  `json:"metricScores,omitempty"`
+	Capabilities  []string                `json:"capabilities,omitempty"`
+	SampleSummary *EffectiveSampleSummary `json:"sampleSummary,omitempty"`
+	PolicyVersion *int                    `json:"policyVersion,omitempty"`
 }
 
 // ListExecutors 查 ExecutorRepo 的全量模板与评分并聚合为列表视图；只读，不做任何写操作。
