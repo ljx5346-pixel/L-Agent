@@ -5,6 +5,8 @@ import type { JsonValue } from '../api/types';
 export type PaneKind =
   | 'session'
   | 'slices'
+  | 'archive'
+  | 'replay'
   | 'logs'
   | 'terminal'
   | 'automation'
@@ -25,6 +27,10 @@ export interface PaneProps {
   /** 仅事件自动创建的窗格随该次运行结束关闭，手动打开的历史记录不绑定。 */
   autoRunId?: string;
   sliceId?: string;
+  /** 任务档案窗口当前定位的任务档案标识。 */
+  archiveTaskUid?: string;
+  /** 任务档案窗口当前定位的运行标识。 */
+  archiveRunId?: string;
   /** 当前窗格绑定的唯一日志流；空表示尚未选择文件或待重新接入的旧布局。 */
   logStreamId?: string;
   /** 托管外部运行的标识；它优先于 streamId 作为窗格去重键，普通内部任务不创建日志窗格。 */
@@ -305,6 +311,8 @@ export function openOrFocusLogPane(state: WorkspaceLayoutState, target: LogPaneT
 const VALID_PANE_KINDS: ReadonlySet<string> = new Set<PaneKind>([
   'session',
   'slices',
+  'archive',
+  'replay',
   'logs',
   'terminal',
   'automation',
@@ -319,7 +327,9 @@ const DOCK_ORDER: readonly DockArea[] = ['center', 'right', 'bottom'];
 
 const DEFAULT_TITLES: Record<PaneKind, string> = {
   session: '会话',
-  slices: '切片',
+  slices: '任务清单',
+  archive: '任务档案',
+  replay: '选型模拟',
   logs: '执行日志',
   terminal: '终端',
   automation: '定时任务',
@@ -2333,6 +2343,19 @@ function deserializePaneProps(raw: unknown): PaneProps | undefined {
   return hasEntry ? out : undefined;
 }
 
+/** 旧布局里定时任务与任务清单窗口的标题仍是改名前的中文名，恢复时统一换成当前名称，避免标签页残留旧称。 */
+function normalizePaneTitle(kind: PaneKind, savedTitle: string): string {
+  const trimmed = savedTitle.trim();
+  if (
+    trimmed === '' ||
+    (kind === 'automation' && trimmed === '自动化') ||
+    (kind === 'slices' && (trimmed === '切片' || trimmed === '切片清单'))
+  ) {
+    return defaultTitleForKind(kind);
+  }
+  return trimmed;
+}
+
 function deserializePaneWindow(raw: unknown, seenIds: Set<string>): PaneWindow | null {
   const rec = asRecord(raw);
   // 旧布局中的渠道窗格（kind === 'providers'）已收敛为全局弹窗，恢复时跳过并在上层折叠空分支。
@@ -2346,9 +2369,7 @@ function deserializePaneWindow(raw: unknown, seenIds: Set<string>): PaneWindow |
   }
   seenIds.add(id);
 
-  // 旧布局里定时任务窗口的标题仍是改名前的中文名，恢复时统一换成当前名称，避免标签页残留旧称。
-  const savedTitle = readString(rec.title)?.trim() ?? '';
-  const title = (kind === 'automation' && savedTitle === '自动化' ? '' : savedTitle) || defaultTitleForKind(kind);
+  const title = normalizePaneTitle(kind, readString(rec.title) ?? '');
   const closable = readBoolean(rec.closable) ?? true;
   const unread = readBoolean(rec.unread);
   const failed = readBoolean(rec.failed);
@@ -2548,7 +2569,7 @@ export function deserializeLayout(raw: unknown): WorkspaceLayoutState {
       paneId,
       popoutId,
       kind: pane.kind,
-      title: readString(pRec.title)?.trim() || pane.title,
+      title: normalizePaneTitle(pane.kind, readString(pRec.title) ?? pane.title),
       pane,
       source: isDockArea(sourceArea)
         ? { area: sourceArea, ...(sourceGroupId ? { groupId: sourceGroupId } : {}) }

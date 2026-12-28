@@ -1,7 +1,7 @@
 import './PlaceholderView.css';
 
 export interface PlaceholderViewProps {
-  /** 功能名称，如「切片」。 */
+  /** 功能名称，如「任务清单」。 */
   name: string;
   /** 提供该功能的里程碑编号，如「M2」。 */
   milestone: string;

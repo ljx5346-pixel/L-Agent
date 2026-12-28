@@ -1,6 +1,7 @@
 import type { ComponentType } from 'react';
 import {
   Activity as ActivityIcon,
+  Archive as ArchiveIcon,
   ArrowDownToLine as ArrowDownToLineIcon,
   Braces as BracesIcon,
   Check as CheckIcon,
@@ -93,8 +94,10 @@ type IconComponent = ComponentType<IconProps>;
 
 /** 会话 */
 export const MessageSquare: IconComponent = createIcon(MessageSquareIcon, 'MessageSquare');
-/** 切片清单 */
+/** 任务清单 */
 export const Layers: IconComponent = createIcon(LayersIcon, 'Layers');
+/** 任务档案 */
+export const Archive: IconComponent = createIcon(ArchiveIcon, 'Archive');
 /** 设计稿 */
 export const Design: IconComponent = createIcon(PenToolIcon, 'Design');
 /** VS Code 启动项 */
@@ -112,7 +115,7 @@ export const Plug: IconComponent = createIcon(PlugIcon, 'Plug');
 export const Cpu: IconComponent = createIcon(CpuIcon, 'Cpu');
 /** 微信 */
 export const MessageCircle: IconComponent = createIcon(MessageCircleIcon, 'MessageCircle');
-/** 文档 / 切片文件 */
+/** 文档 / 任务清单文件 */
 export const FileText: IconComponent = createIcon(FileTextIcon, 'FileText');
 /** 执行日志 */
 export const Logs: IconComponent = createIcon(ScrollTextIcon, 'Logs');

@@ -187,7 +187,7 @@ const DEMO_TABLE_COLUMNS: readonly TableColumn<SliceRow>[] = [
     width: '76px',
     render: (row) => <span className="ma-gallery__id-pill">{row.id}</span>,
   },
-  { key: 'name', title: '切片名称', render: (row) => row.name },
+  { key: 'name', title: '任务名称', render: (row) => row.name },
   {
     key: 'status',
     title: '状态',
@@ -632,7 +632,7 @@ export function GalleryView({ skin, onToggleSkin }: GalleryViewProps) {
             count={`${DEMO_LIST_ROWS.length} 行`}
             flush
           >
-            <div role="listbox" aria-label="切片列表样例">
+            <div role="listbox" aria-label="任务列表样例">
               {DEMO_LIST_ROWS.map((row) => (
                 <ListRow
                   key={row.id}

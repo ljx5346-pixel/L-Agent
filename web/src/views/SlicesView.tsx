@@ -30,6 +30,7 @@ import {
 import {
   Activity,
   AlertTriangle,
+  Archive,
   FolderOpen,
   Button,
   CheckCircle2,
@@ -51,20 +52,30 @@ import { useWidePane } from './useWidePane';
 import { InfoTip } from '../components/InfoTip';
 import './SlicesView.css';
 
-/** 切片窗口向 App 暴露的入口：App 把清单与下发相关事件转发到已打开的切片窗口。 */
+/** 任务清单窗口向 App 暴露的入口：App 把清单与下发相关事件转发到已打开的任务清单窗口。 */
 export interface SlicesViewHandle {
   applyEvent(topic: string, data: unknown): void;
   reload(): void;
 }
 
+/** 从任务清单跳转到任务档案时携带的定位信息；缺 taskUid 时由外层按 runId 或清单编号解析。 */
+export interface SliceArchiveTarget {
+  taskUid?: string;
+  listId?: string;
+  taskId: string;
+  runId?: string;
+}
+
 export interface SlicesViewProps {
   workspacePath: string;
-  /** 注册或注销切片窗口入口；App 在窗口卸载或切换目录时传入 null。 */
+  /** 注册或注销任务清单窗口入口；App 在窗口卸载或切换目录时传入 null。 */
   registerHandle: (handle: SlicesViewHandle | null) => void;
   /** 重连与事件溢出后由 App 递增，触发全量重拉。 */
   reloadToken: number;
   /** 外部运行：打开或聚焦按 runId 隔离的日志窗口；内部运行：复用其会话窗口。 */
   onOpenLog: (run: DispatchRecord) => void;
+  /** 按任务标识跳转到对应的任务档案详情；独立窗口可省略。 */
+  onOpenArchive?: (target: SliceArchiveTarget) => void;
   onNotify: (title: string, body: string) => void;
 }
 
@@ -252,7 +263,7 @@ function RunBadge({ run, now }: RunBadgeProps) {
   const active = running || run.status === DISPATCH_STATUS_QUEUED;
   const kind = runStatusKind(run);
   const elapsed = running ? (now - run.startedAt) / 1000 : run.elapsedSec;
-  // 已完成（含失败/取消/超时）的切片把执行耗时也带出来，排队中没有有效耗时故不展示。
+  // 已完成（含失败/取消/超时）的任务把执行耗时也带出来，排队中没有有效耗时故不展示。
   const finished = !active;
   const showElapsed = active || (finished && run.elapsedSec > 0);
   return (
@@ -284,7 +295,7 @@ function DelegationDetail({ listPath, detailPath }: { listPath: string; detailPa
 
   if (error) return <span role="alert">{error}</span>;
   if (body === undefined) return <>正在读取…</>;
-  return body.trim() ? <AssistantMarkdown text={body} compact /> : <>委派详情文件为空</>;
+  return body.trim() ? <AssistantMarkdown text={body} compact /> : <>委派任务详情文件为空</>;
 }
 
 export function SlicesView({
@@ -292,6 +303,7 @@ export function SlicesView({
   registerHandle,
   reloadToken,
   onOpenLog,
+  onOpenArchive,
 }: SlicesViewProps) {
   const { paneRef, wide } = useWidePane();
   const [sessions, setSessions] = useState<Map<string, SessionMeta>>(new Map());
@@ -353,7 +365,7 @@ export function SlicesView({
     } catch (err) {
       if (mountedRef.current) {
         setLoaded(true);
-        setNote(`读取切片清单失败：${errorText(err)}`);
+        setNote(`读取任务清单失败：${errorText(err)}`);
       }
     } finally {
       loadingRef.current = false;
@@ -445,7 +457,7 @@ export function SlicesView({
         return next;
       });
     }).catch(err => {
-      if (!cancelled) setNote(`读取切片续跑状态失败：${errorText(err)}`);
+      if (!cancelled) setNote(`读取任务续跑状态失败：${errorText(err)}`);
     });
     return () => { cancelled = true; };
   }, [failedSessions, workspacePath, reloadToken]);
@@ -506,6 +518,7 @@ export function SlicesView({
       return (
         item.id.toLowerCase().includes(q) ||
         plainText(item.description).toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
         item.model.toLowerCase().includes(q) ||
         item.coord.toLowerCase().includes(q) ||
         item.agent.toLowerCase().includes(q)
@@ -544,7 +557,7 @@ export function SlicesView({
     const canOpen = external ? run?.runId : run?.sessionId.trim();
     return (
       <dl className="ma-slices__details">
-        <dt>任务类型</dt><dd>{row.category || '—'}</dd>
+        <dt>任务类别</dt><dd>{row.category || '—'}</dd>
         <dt>{external ? '日志文件' : run ? '会话' : '最近运行'}</dt>
         <dd>
           {run && canOpen ? (
@@ -553,8 +566,27 @@ export function SlicesView({
             </Button>
           ) : run ? '暂不可用' : '暂无下发记录'}
         </dd>
+        {onOpenArchive && (run || activeList?.listId) && (
+          <>
+            <dt>任务档案</dt>
+            <dd>
+              <Button
+                size="sm"
+                icon={<Archive size={13} />}
+                onClick={() => onOpenArchive({
+                  taskUid: run?.taskUid,
+                  listId: activeList?.listId || run?.listId,
+                  taskId: row.id,
+                  runId: run?.runId,
+                })}
+              >
+                查看档案
+              </Button>
+            </dd>
+          </>
+        )}
         {row.detailPath && <>
-          <dt className="ma-slices__delegation">委派详情</dt>
+          <dt className="ma-slices__delegation">委派任务详情</dt>
           <dd className="ma-slices__delegation">
             <DelegationDetail key={row.detailPath} listPath={activeListId} detailPath={row.detailPath} />
           </dd>
@@ -579,7 +611,7 @@ export function SlicesView({
     <div ref={paneRef} className="ma-slices">
       <header className="ma-slices__topbar">
         <FileText size={16} aria-hidden="true" />
-        <h2 className="ma-slices__title">切片清单</h2>
+        <h2 className="ma-slices__title">任务清单</h2>
         <div className="ma-slices__scope" role="tablist" aria-label="清单范围">
           <button
             type="button"
@@ -603,7 +635,7 @@ export function SlicesView({
         </div>
         <select
           className="ma-slices__picker"
-          aria-label="切换切片清单"
+          aria-label="切换任务清单"
           value={activeListId}
           disabled={!lists.length}
           onChange={(event) => {
@@ -613,7 +645,7 @@ export function SlicesView({
             setSearchQuery('');
           }}
         >
-          {!lists.length && <option value="">切片清单</option>}
+          {!lists.length && <option value="">任务清单</option>}
           {scopeLists.map((list) => (
             <option key={list.filePath} value={list.filePath}>{list.fileName}</option>
           ))}
@@ -628,7 +660,7 @@ export function SlicesView({
       )}
       {!!lists.length && (
         <div className="ma-slices__tools">
-          <div className="ma-slices__filters" role="group" aria-label="按切片状态筛选">
+          <div className="ma-slices__filters" role="group" aria-label="按任务状态筛选">
             {statuses.map(({ key, label, count, icon: Icon }) => (
               <button
                 key={key}
@@ -644,8 +676,8 @@ export function SlicesView({
           <Input
             type="search"
             icon={<Search size={14} />}
-            aria-label="搜索切片"
-            placeholder="编号、描述、模型或角色"
+            aria-label="搜索任务"
+            placeholder="编号、描述、类别、模型或角色"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
           />
@@ -656,7 +688,7 @@ export function SlicesView({
         <div className="ma-slices__list">
           {!!filteredSlices.length && (
             <div className="ma-slices__columns" aria-hidden="true">
-              <span>编号</span><span>任务</span><span>{hasDispatch ? '当前状态' : '清单状态'}</span><span>执行模型</span><span>{hasDispatch ? '最近运行' : '任务类型'}</span>
+              <span>编号</span><span>任务</span><span>{hasDispatch ? '当前状态' : '清单状态'}</span><span>执行模型</span><span>{hasDispatch ? '最近运行' : '任务类别'}</span>
             </div>
           )}
           {filteredSlices.map((row) => {
@@ -698,17 +730,20 @@ export function SlicesView({
           })}
           {!filteredSlices.length && (
             <div className="ma-slices__empty">
-              {!loaded ? '正在读取切片清单…' : !lists.length ? (
+              {!loaded ? '正在读取任务清单…' : !lists.length ? (
                 <>
                   <Layers size={24} aria-hidden="true" />
                   <strong>
-                    当前目录没有切片清单{' '}
-                    <InfoTip label="清单查找位置" text="查找 Document/开发文档/切片清单-*.md 与 Document/归档/*/切片清单-*.md" />
+                    当前目录没有任务清单{' '}
+                    <InfoTip
+                      label="清单查找位置"
+                      text="查找 Document/开发文档/任务清单-*.md 与 Document/归档/*/任务清单-*.md（同时兼容历史 切片清单-*.md）"
+                    />
                   </strong>
                 </>
-              ) : !slices.length ? '清单中没有切片条目' : (
+              ) : !slices.length ? '清单中没有任务条目' : (
                 <>
-                  没有符合当前筛选条件的切片
+                  没有符合当前筛选条件的任务
                   <Button size="sm" onClick={() => {
                     setFilterKind('all');
                     setSearchQuery('');
@@ -719,8 +754,8 @@ export function SlicesView({
           )}
         </div>
         {wide && focused && (
-          <aside key={focused.id} className="ma-slices__inspector" aria-label="切片详情">
-            <h3 className="ma-slices__inspector-title">{focused.id} · 切片详情</h3>
+          <aside key={focused.id} className="ma-slices__inspector" aria-label="任务详情">
+            <h3 className="ma-slices__inspector-title">{focused.id} · 任务详情</h3>
             <p>{withCode(plainText(focused.description))}</p>
             {effectiveBucket(focused) === 'failed' && focused.latestRun?.errorMessage && <div className="ma-slices__note">{focused.latestRun.errorMessage}</div>}
             {renderDetails(focused)}

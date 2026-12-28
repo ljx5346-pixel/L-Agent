@@ -3,6 +3,7 @@
  * - 「模型与档位」页签：按执行器简洁列出模型档位，支持一键启用/禁用、行内编辑参数与新增/删除档位。
  * - 「选型策略」页签：维护评分权重、类别门槛与预算、样本限幅与返工升档上限，保存生成新版本。
  * - 「模型榜单」页签：服务端排序与筛选的基础能力、实战、性价比三榜。
+ * - 「选型模拟」页签：只读复算对比旧版、新版与关闭历史学习的选型差异。
  * - 「管理会话」页签：通过自然语言批量接入下发器或维护档位评分，不能代用户改策略。
  */
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
@@ -50,6 +51,7 @@ import {
   Dialog,
   Layers,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
   Settings,
@@ -69,6 +71,7 @@ import {
 import { CLIAccountsPanel } from './CLIAccountsPanel';
 import { ModelRanks } from './ModelRanks';
 import { SelectionPolicy } from './SelectionPolicy';
+import { SelectionReplay } from './SelectionReplay';
 import './ExecutorsView.css';
 
 /** 目前只有 claude、codex 支持账号快照切换。 */
@@ -90,6 +93,7 @@ const EXECUTOR_TABS = [
   { id: 'list', label: '模型与档位', Icon: Layers },
   { id: 'policy', label: '选型策略', Icon: Settings },
   { id: 'ranking', label: '模型榜单', Icon: Star },
+  { id: 'replay', label: '选型模拟', Icon: Play },
   { id: 'session', label: '管理会话', Icon: Cpu },
 ] as const;
 
@@ -343,10 +347,11 @@ function readinessOrder(tier: ExecutorTierItem) {
 }
 
 export interface ExecutorsViewProps {
+  workspacePath?: string;
   onNotify?: (title: string, body: string) => void;
 }
 
-export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
+export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
   const [activeTab, setActiveTab] = useState<typeof EXECUTOR_TABS[number]['id']>('list');
   const [hosts, setHosts] = useState<ExecutorHostGroup[]>([]);
   const [loading, setLoading] = useState(false);
@@ -1103,6 +1108,8 @@ export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
           {activeTab === 'policy' && <SelectionPolicy />}
 
           {activeTab === 'ranking' && <ModelRanks />}
+
+          {activeTab === 'replay' && <SelectionReplay workspacePath={workspacePath} />}
 
           {activeTab === 'list' && !loading && listError === '' && !allTemplates.length && (
             <div className="ma-executors__empty">

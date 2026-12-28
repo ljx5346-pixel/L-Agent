@@ -1,6 +1,7 @@
 import { TitleBar } from './layout/TitleBar';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { bootstrap, openNewWindow, openWorkspaceIn, type WorkspaceApp, rpc, setWindowTitle, subscribeEvents, switchWindowWorkspace } from './api/client';
+import { selectionArchiveList, selectionDecisionGet } from './api/selection';
 import {
   configurePopoutHostFromBootstrap,
   parseDisplayChangedEvent,
@@ -100,6 +101,8 @@ import {
   type ApiEvent,
   type ExternalMainAgentPreset,
   type LogStreamMeta,
+  type SelectionArchiveItem,
+  type SelectionArchiveRun,
   type TerminalMeta,
   type ToolConversation,
   type ApprovalPolicy,
@@ -186,7 +189,9 @@ import {
   type ProvidersViewHandle,
 } from './views/ProvidersView';
 import { SessionView, type SessionViewHandle } from './views/SessionView';
-import { SlicesView, type SlicesViewHandle } from './views/SlicesView';
+import { SlicesView, type SliceArchiveTarget, type SlicesViewHandle } from './views/SlicesView';
+import { TaskArchive, type TaskArchiveHandle } from './views/TaskArchive';
+import { SelectionReplay } from './views/executors/SelectionReplay';
 import { TerminalView, type TerminalViewHandle } from './views/TerminalView';
 import { WorkspacePicker } from './views/WorkspacePicker';
 import { WorkspaceSetup } from './views/WorkspaceSetup';
@@ -373,6 +378,18 @@ function renderNonDesignPopoutContent(host: PopoutHostInfo, _ready: boolean): Re
       );
     case 'slices':
       return <SlicesView workspacePath={host.workspacePath} registerHandle={noop} reloadToken={0} onNotify={noop} onOpenLog={noop} />;
+    case 'archive':
+      return (
+        <TaskArchive
+          workspacePath={host.workspacePath}
+          initialTaskUid={props.archiveTaskUid || undefined}
+          initialRunId={props.archiveRunId || undefined}
+          reloadToken={0}
+          onNotify={noop}
+        />
+      );
+    case 'replay':
+      return <SelectionReplay workspacePath={host.workspacePath} reloadToken={0} />;
     case 'automation':
       return <ScheduleView onNewTask={noop} onOpenSession={noop} onDeleteReported={noop} />;
     case 'weixin':
@@ -733,6 +750,7 @@ interface SlicesPaneBridgeProps {
   reloadToken: number;
   onNotify: (title: string, body: string) => void;
   onOpenLog: (run: RunLogTarget) => void;
+  onOpenArchive: (target: SliceArchiveTarget) => void;
 }
 
 function SlicesPaneBridge({
@@ -742,6 +760,7 @@ function SlicesPaneBridge({
   reloadToken,
   onNotify,
   onOpenLog,
+  onOpenArchive,
 }: SlicesPaneBridgeProps) {
   const registerHandle = useCallback(
     (handle: SlicesViewHandle | null) => {
@@ -757,6 +776,44 @@ function SlicesPaneBridge({
       reloadToken={reloadToken}
       onNotify={onNotify}
       onOpenLog={onOpenLog}
+      onOpenArchive={onOpenArchive}
+    />
+  );
+}
+
+interface TaskArchivePaneBridgeProps {
+  pane: PaneWindow;
+  workspacePath: string;
+  registerArchiveForPane: (paneId: string, handle: TaskArchiveHandle | null) => void;
+  reloadToken: number;
+  onNotify: (title: string, body: string) => void;
+  onOpenRun: (run: SelectionArchiveRun, task: SelectionArchiveItem) => void;
+}
+
+function TaskArchivePaneBridge({
+  pane,
+  workspacePath,
+  registerArchiveForPane,
+  reloadToken,
+  onNotify,
+  onOpenRun,
+}: TaskArchivePaneBridgeProps) {
+  const registerHandle = useCallback(
+    (handle: TaskArchiveHandle | null) => {
+      registerArchiveForPane(pane.id, handle);
+    },
+    [pane.id, registerArchiveForPane],
+  );
+
+  return (
+    <TaskArchive
+      workspacePath={workspacePath}
+      initialTaskUid={stringProp(pane.props?.archiveTaskUid)}
+      initialRunId={stringProp(pane.props?.archiveRunId)}
+      reloadToken={reloadToken}
+      registerHandle={registerHandle}
+      onNotify={onNotify}
+      onOpenRun={onOpenRun}
     />
   );
 }
@@ -1100,6 +1157,8 @@ export function App() {
     }
   }, [layout]);
   const slicesHandlesRef = useRef<Map<string, SlicesViewHandle>>(new Map());
+  const archiveHandlesRef = useRef<Map<string, TaskArchiveHandle>>(new Map());
+  const archiveJumpSeqRef = useRef(0);
   const logsHandlesRef = useRef<Map<string, LogWatchViewHandle>>(new Map());
   const providersHandleRef = useRef<ProvidersViewHandle | null>(null);
   const designHandlesRef = useRef<Map<string, DesignViewHandle>>(new Map());
@@ -1694,6 +1753,12 @@ export function App() {
         case 'open-slices':
           setLayout((prev) => openOrActivatePane(prev, 'slices'));
           return;
+        case 'open-archive':
+          setLayout((prev) => openOrActivatePane(prev, 'archive'));
+          return;
+        case 'open-replay':
+          setLayout((prev) => openOrActivatePane(prev, 'replay'));
+          return;
         case 'open-designs':
           openDesignDialog();
           return;
@@ -1810,6 +1875,105 @@ export function App() {
       slicesHandlesRef.current.delete(paneId);
     }
   }, []);
+
+  const registerArchiveForPane = useCallback((paneId: string, handle: TaskArchiveHandle | null) => {
+    if (handle) {
+      archiveHandlesRef.current.set(paneId, handle);
+    } else {
+      archiveHandlesRef.current.delete(paneId);
+    }
+  }, []);
+
+  /** 打开或聚焦任务档案窗格，并定位到指定任务与运行记录。 */
+  const focusArchiveTask = useCallback((taskUid: string, runId?: string) => {
+    const uid = taskUid.trim();
+    if (uid === '') {
+      return;
+    }
+    const normalizedRunId = runId?.trim() ?? '';
+    const existing = findFirstPaneByKind(layoutRef.current, 'archive');
+    setLayout((prev) => {
+      const target = findFirstPaneByKind(prev, 'archive');
+      if (target) {
+        const updated = updatePaneMeta(prev, target.id, {
+          props: {
+            archiveTaskUid: uid,
+            archiveRunId: normalizedRunId,
+          },
+        });
+        return focusPane({ ...updated, maximizedPaneId: null }, target.id);
+      }
+      return openOrActivatePane(prev, 'archive', {
+        props: {
+          archiveTaskUid: uid,
+          ...(normalizedRunId !== '' ? { archiveRunId: normalizedRunId } : {}),
+        },
+      });
+    });
+    if (existing) {
+      archiveHandlesRef.current.get(existing.id)?.selectTask(uid, normalizedRunId || undefined);
+    }
+  }, []);
+
+  /** 从任务清单跳转到对应任务档案：优先使用 taskUid，缺失时按 runId 决策详情或清单编号反查。 */
+  const openArchiveFromSlice = useCallback(
+    (target: SliceArchiveTarget) => {
+      const seq = ++archiveJumpSeqRef.current;
+      const workspace = pathRef.current;
+      const runId = target.runId?.trim() ?? '';
+      const directUid = target.taskUid?.trim() ?? '';
+      if (directUid !== '') {
+        focusArchiveTask(directUid, runId || undefined);
+        return;
+      }
+      if (workspace === '') {
+        notify('warn', '无法打开任务档案', '当前尚未打开工作目录');
+        return;
+      }
+      void (async () => {
+        let resolvedUid = '';
+        if (runId !== '') {
+          try {
+            const detail = await selectionDecisionGet({ workspacePath: workspace, runId });
+            resolvedUid = detail.taskUid?.trim() ?? '';
+          } catch {
+            // 决策详情暂不可用时回退按清单编号检索档案。
+          }
+        }
+        if (archiveJumpSeqRef.current !== seq || !mountedRef.current || pathRef.current !== workspace) {
+          return;
+        }
+        const listId = target.listId?.trim() ?? '';
+        if (resolvedUid === '' && listId !== '') {
+          try {
+            const res = await selectionArchiveList({ workspacePath: workspace, listId, limit: 200 });
+            const needle = target.taskId.trim().toLowerCase();
+            const matched = res.items.find(
+              (item) =>
+                (item.taskId ?? '').trim().toLowerCase() === needle ||
+                (item.taskNo ?? '').trim().toLowerCase() === needle,
+            );
+            resolvedUid = matched?.taskUid?.trim() ?? '';
+          } catch (err) {
+            if (archiveJumpSeqRef.current === seq && mountedRef.current && pathRef.current === workspace) {
+              notify('err', '查询任务档案失败', errorText(err));
+            }
+            return;
+          }
+        }
+        if (archiveJumpSeqRef.current !== seq || !mountedRef.current || pathRef.current !== workspace) {
+          return;
+        }
+        if (resolvedUid !== '') {
+          focusArchiveTask(resolvedUid, runId || undefined);
+          return;
+        }
+        const label = [listId, target.taskId].filter(Boolean).join(' / ');
+        notify('info', '未找到任务档案', `${label || '该任务'}尚未生成任务档案记录`);
+      })();
+    },
+    [focusArchiveTask, notify],
+  );
 
   const registerLogsForPane = useCallback((paneId: string, handle: LogWatchViewHandle | null) => {
     if (handle) {
@@ -2228,6 +2392,14 @@ export function App() {
       case 'logs': {
         const logRunId = stringProp(pane.props?.logRunId);
         return logRunId ? { logRunId } : {};
+      }
+      case 'archive': {
+        const archiveTaskUid = stringProp(pane.props?.archiveTaskUid);
+        const archiveRunId = stringProp(pane.props?.archiveRunId);
+        return {
+          ...(archiveTaskUid ? { archiveTaskUid } : {}),
+          ...(archiveRunId ? { archiveRunId } : {}),
+        };
       }
       default:
         return {};
@@ -3448,6 +3620,51 @@ export function App() {
     [notify],
   );
 
+  const notifyArchive = useCallback(
+    (title: string, body: string) => {
+      notify(title.includes('停止') ? 'warn' : 'ok', title, body);
+    },
+    [notify],
+  );
+
+  /** 任务档案中点击「查看运行」：同工作区按 runId 定位日志或会话，跨项目时明确提示。 */
+  const handleOpenArchiveRun = useCallback(
+    (run: SelectionArchiveRun, task: SelectionArchiveItem) => {
+      const currentWorkspace = pathRef.current;
+      const taskWorkspace = (task.workspacePath ?? '').trim();
+      if (
+        taskWorkspace !== '' &&
+        currentWorkspace !== '' &&
+        !sameWorkspacePath(taskWorkspace, currentWorkspace)
+      ) {
+        notify('info', '跨项目运行记录', `该运行属于 ${taskWorkspace}，请切换或打开对应目录后查看日志或会话`);
+        return;
+      }
+      void rpc(RPC_METHODS.DispatchGet, { runId: run.runId })
+        .then((res) => {
+          if (!mountedRef.current || pathRef.current !== currentWorkspace) {
+            return;
+          }
+          const record = parseDispatchRecord(res);
+          if (!record) {
+            notify('warn', '无法打开运行', '未获取到该运行的会话或日志记录');
+            return;
+          }
+          if (!isExternalTaskExecutor(record.executor) && record.sessionId.trim() === '') {
+            notify('warn', '无法打开会话', '该运行未关联可打开的会话');
+            return;
+          }
+          ensureRunLog(record);
+        })
+        .catch((err: unknown) => {
+          if (mountedRef.current) {
+            notify('err', '打开运行失败', errorText(err));
+          }
+        });
+    },
+    [ensureRunLog, notify],
+  );
+
   const toggleSkin = useCallback(() => {
     void switchSkin(cycleSkin(skin));
   }, [skin, switchSkin]);
@@ -3541,6 +3758,29 @@ export function App() {
             reloadToken={reloadToken}
             onNotify={notifyError}
             onOpenLog={ensureRunLog}
+            onOpenArchive={openArchiveFromSlice}
+          />
+        );
+      }
+      if (pane.kind === 'archive') {
+        return (
+          <TaskArchivePaneBridge
+            key={pane.id}
+            pane={pane}
+            workspacePath={path}
+            registerArchiveForPane={registerArchiveForPane}
+            reloadToken={reloadToken}
+            onNotify={notifyArchive}
+            onOpenRun={handleOpenArchiveRun}
+          />
+        );
+      }
+      if (pane.kind === 'replay') {
+        return (
+          <SelectionReplay
+            key={pane.id}
+            workspacePath={path}
+            reloadToken={reloadToken}
           />
         );
       }
@@ -3623,16 +3863,20 @@ export function App() {
       bindLogStream,
       clearSchedulePromptSeed,
       ensureRunLog,
+      handleOpenArchiveRun,
       handleScheduleDeleteReported,
       handleScheduleNewTask,
       handleSessionStatus,
       handleOpenScheduleTask,
+      notifyArchive,
       notifyError,
+      openArchiveFromSlice,
       openSchedulePane,
       openSessionPane,
       rememberSession,
       overlay,
       path,
+      registerArchiveForPane,
       registerLogsForPane,
       registerDesignForPane,
       updateDesignPane,

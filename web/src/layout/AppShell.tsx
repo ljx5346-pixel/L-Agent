@@ -7,6 +7,7 @@ import type { useRecentHistory } from './useRecentHistory';
 import {
   Activity,
   AgentMark,
+  Archive,
   ChevronDown,
   ChevronRight,
   Dialog,
@@ -17,6 +18,7 @@ import {
   Layers,
   MessageCircle,
   MessageSquare,
+  Play,
   Plug,
   RefreshCw,
   Settings,
@@ -43,7 +45,8 @@ export interface NavItem {
 export const NAV_ITEMS: readonly NavItem[] = [
   { id: 'session', name: '会话', group: 'workspace' },
   { id: 'terminal', name: '终端', group: 'workspace' },
-  { id: 'slices', name: '切片', group: 'views' },
+  { id: 'slices', name: '任务清单', group: 'views' },
+  { id: 'archive', name: '任务档案', group: 'views' },
   { id: 'logs', name: '执行日志', group: 'views' },
   { id: 'design', name: '设计稿', group: 'views' },
   { id: 'automation', name: '定时任务', group: 'general' },
@@ -60,6 +63,10 @@ function renderNavIcon(id: NavId): ReactNode {
       return <MessageSquare size={16} />;
     case 'slices':
       return <Layers size={16} />;
+    case 'archive':
+      return <Archive size={16} />;
+    case 'replay':
+      return <Play size={16} />;
     case 'design':
       return <Design size={16} />;
     case 'terminal':
@@ -219,7 +226,7 @@ function renderStatusIcon(key: string): ReactNode {
 function statusFieldHint(key: string): string | undefined {
   switch (key) {
     case 'wip':
-      return '点击跳转到切片窗口';
+      return '点击跳转到任务清单窗口';
     case 'quota':
       return '点击查看余量';
     case 'accounts':

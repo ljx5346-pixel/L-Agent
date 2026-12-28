@@ -12,7 +12,7 @@ import { Tag } from './Tag';
 export interface ApprovalCardProps {
   /** 请求审批的工具名称，显示于标题行。 */
   tool: string;
-  /** 所属切片或模式标签，为空时仅显示工具名。 */
+  /** 所属任务或模式标签，为空时仅显示工具名。 */
   slice?: string;
   /** 参数摘要；command 为空时作为命令块正文。 */
   summary?: string;
