@@ -25,6 +25,9 @@ func (d *DB) Sessions() SessionRepo { return NewSessionRepo(d) }
 // Dispatches 返回下发运行记录仓库；仓库不持有额外状态，可重复调用。
 func (d *DB) Dispatches() DispatchRepo { return NewDispatchRepo(d) }
 
+// Archive 返回用户级任务档案仓库；仓库不持有额外状态，可重复调用。
+func (d *DB) Archive() ArchiveRepo { return NewArchiveRepo(d) }
+
 // Providers 返回渠道配置、账号、聚合路由、续期日志与导入数据仓库；仓库不持有额外状态，可重复调用。
 func (d *DB) Providers() ProviderRepo { return NewProviderRepo(d) }
 

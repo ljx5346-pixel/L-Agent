@@ -259,6 +259,35 @@ type sqlExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// sqlRowQuerier 抽象 *sql.DB 与 *sql.Tx 共用的单行查询接口。
+type sqlRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// ArchiveRun 把一条下发记录投影为档案运行，挂到指定档案任务下。
+// 只搬运已落库的字段，缺失的结果状态与退出码保持原值，不按成功推定。
+func (d Dispatch) ArchiveRun(taskID string) ArchiveRun {
+	return ArchiveRun{
+		RunID: d.RunID, TaskID: taskID, RequestID: d.RequestID, RequestFingerprint: d.RequestFingerprint,
+		Executor: d.Executor, Tier: d.Tier, Coord: d.Coord, ModelSource: d.ModelSource,
+		ModelID: d.ModelID, Reasoning: d.Reasoning, Status: d.Status, ResultStatus: d.ResultStatus,
+		ExitCode: d.ExitCode, FilesChanged: d.FilesChanged, ErrorMessage: d.ErrorMessage,
+		StartedAt: d.StartedAt, FinishedAt: d.FinishedAt, ElapsedSec: d.ElapsedSec,
+	}
+}
+
+// ArchiveInvocation 把下发记录投影为委派原文；没有提示词正文时 ok 为 false，表示无可归档的委派。
+// 提示词是受理时快照，委派详情文档归档后仍可从这里读到原文。
+func (d Dispatch) ArchiveInvocation(taskID string) (ArchiveInvocation, bool) {
+	if strings.TrimSpace(d.Prompt) == "" {
+		return ArchiveInvocation{}, false
+	}
+	return ArchiveInvocation{
+		TaskID: taskID, RunID: d.RunID, RequestID: d.RequestID,
+		Prompt: d.Prompt, Tier: d.Tier, Executor: d.Executor, Coord: d.Coord,
+	}, true
+}
+
 // insertDispatchRow 把一条任务记录写入 dispatches 表。
 func insertDispatchRow(ctx context.Context, ex sqlExecutor, d Dispatch) error {
 	_, err := ex.ExecContext(ctx,
