@@ -66,9 +66,11 @@ type ExecutorScore struct {
 	TierName string
 	// Coord 是执行坐标，如 self --tier flash。
 	Coord string
-	// Price 与 TokenQuota 是相对参考值，用于比较划算程度与单模型上限。
+	// Price 与 TokenQuota 仅供旧接口展示，不参与单次预算计算。
 	Price      int
 	TokenQuota int
+	// Profile 只对应档位默认配置，渠道与账号覆盖通过 SelectionPolicyRepo 维护。
+	Profile SelectionCostProfile
 	// IntelligenceIndex 是智能指数，仅供参考、不参与选型；0 表示缺分。
 	IntelligenceIndex float64
 	// SWEAtlasQnA、TerminalBench、FrontierCode 是三项编码跑分，nil 表示缺分（表中记为 —）。
@@ -121,6 +123,17 @@ const executorTemplateColumns = `name, host_kind, command, args_json, stdin_args
 
 const executorScoreColumns = `template_name, tier_name, coord, price, token_quota, intelligence_index,
 	swe_atlas_qna, terminal_bench, frontier_code, score_source, score_source_note, readiness, updated_at`
+
+// 旧库的智能指数可为 NULL，非法整数价格仅在兼容接口显示为零，不能据此生成成本。
+const selectExecutorScores = `SELECT template_name, tier_name, coord,
+	CASE WHEN typeof(price) = 'integer' THEN price ELSE 0 END, token_quota, coalesce(intelligence_index, 0),
+	swe_atlas_qna, terminal_bench, frontier_code, score_source, score_source_note, readiness, updated_at,
+	p.policy_version, p.relative_cost, p.cost_source, p.legacy_price, p.details_json
+	FROM executor_scores AS s JOIN selection_cost_profiles AS p USING (template_name, tier_name)
+	WHERE p.provider = '' AND p.account_id = '' AND p.deleted = 0 AND p.policy_version = (
+		SELECT max(h.policy_version) FROM selection_cost_profiles AS h
+		WHERE h.template_name = s.template_name AND h.tier_name = s.tier_name
+		AND h.provider = '' AND h.account_id = '')`
 
 func (r *executorRepo) ListTemplates(ctx context.Context) ([]ExecutorTemplate, error) {
 	rows, err := r.db.QueryContext(ctx,
@@ -217,10 +230,10 @@ func (r *executorRepo) ListScores(ctx context.Context, templateName string) ([]E
 	)
 	if templateName == "" {
 		rows, err = r.db.QueryContext(ctx,
-			`SELECT `+executorScoreColumns+` FROM executor_scores ORDER BY template_name, tier_name`)
+			selectExecutorScores+` ORDER BY template_name, tier_name`)
 	} else {
 		rows, err = r.db.QueryContext(ctx,
-			`SELECT `+executorScoreColumns+` FROM executor_scores WHERE template_name = ? ORDER BY tier_name`,
+			selectExecutorScores+` AND template_name = ? ORDER BY tier_name`,
 			templateName)
 	}
 	if err != nil {
@@ -240,7 +253,7 @@ func (r *executorRepo) ListScores(ctx context.Context, templateName string) ([]E
 
 func (r *executorRepo) GetScore(ctx context.Context, templateName, tierName string) (ExecutorScore, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT `+executorScoreColumns+` FROM executor_scores WHERE template_name = ? AND tier_name = ?`,
+		selectExecutorScores+` AND template_name = ? AND tier_name = ?`,
 		templateName, tierName)
 	score, err := scanExecutorScore(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -266,8 +279,27 @@ func (r *executorRepo) SaveScore(ctx context.Context, score ExecutorScore) (Exec
 		return ExecutorScore{}, fmt.Errorf("%w: 评分 %s/%s 的 readiness 只接受 ready、disabled 或 stopped，实际为 %q",
 			ErrInvalidConfig, score.TemplateName, score.TierName, score.Readiness)
 	}
+	if score.Profile.Provider != "" || score.Profile.AccountID != "" {
+		return ExecutorScore{}, fmt.Errorf("%w: 渠道账号覆盖须通过 SaveCostProfile 保存", ErrInvalidConfig)
+	}
+	// 旧客户端不传选型字段。读取当前档位并与评分在同一事务发布，避免重置成本或丢失来源。
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ExecutorScore{}, err
+	}
+	defer tx.Rollback()
+	key := SelectionProfileKey{TemplateName: score.TemplateName, TierName: score.TierName}
+	profile, err := currentProfile(ctx, tx, key)
+	if err != nil {
+		return ExecutorScore{}, err
+	}
+	profile.applyScore(score)
+	score.Profile, err = insertCostProfile(ctx, tx, profile)
+	if err != nil {
+		return ExecutorScore{}, err
+	}
 	score.UpdatedAt = time.Now().UnixMilli()
-	_, err := r.db.ExecContext(ctx,
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO executor_scores (`+executorScoreColumns+`)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(template_name, tier_name) DO UPDATE SET coord = excluded.coord, price = excluded.price,
@@ -282,11 +314,16 @@ func (r *executorRepo) SaveScore(ctx context.Context, score ExecutorScore) (Exec
 	if err != nil {
 		return ExecutorScore{}, fmt.Errorf("写入 executor_scores %s/%s: %w", score.TemplateName, score.TierName, err)
 	}
-	return r.GetScore(ctx, score.TemplateName, score.TierName)
+	return score, tx.Commit()
 }
 
 func (r *executorRepo) DeleteScore(ctx context.Context, templateName, tierName string) error {
-	res, err := r.db.ExecContext(ctx,
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
 		`DELETE FROM executor_scores WHERE template_name = ? AND tier_name = ?`, templateName, tierName)
 	if err != nil {
 		return fmt.Errorf("删除评分 %s/%s: %w", templateName, tierName, err)
@@ -298,7 +335,18 @@ func (r *executorRepo) DeleteScore(ctx context.Context, templateName, tierName s
 	if n == 0 {
 		return fmt.Errorf("%w: 评分 %s/%s", ErrNotFound, templateName, tierName)
 	}
-	return nil
+	version, err := nextProfileVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO selection_cost_profiles
+		(template_name, tier_name, provider, account_id, policy_version, details_json, deleted)
+		SELECT template_name, tier_name, provider, account_id, ?, '{}', 1 FROM (`+profilesAtVersion+`)
+		WHERE template_name = ? AND tier_name = ?`, version, version-1, templateName, tierName)
+	if err != nil {
+		return fmt.Errorf("停用档位配置: %w", err)
+	}
+	return tx.Commit()
 }
 
 // marshalJSONColumn 把 Go 值编码为 JSON 列文本；nil 切片或映射回落到空列默认值，避免落库 NULL。
@@ -353,11 +401,17 @@ func scanExecutorScore(s rowScanner) (ExecutorScore, error) {
 	var (
 		out           ExecutorScore
 		swe, term, fc sql.NullFloat64
+		details       string
 	)
 	if err := s.Scan(&out.TemplateName, &out.TierName, &out.Coord, &out.Price, &out.TokenQuota,
 		&out.IntelligenceIndex, &swe, &term, &fc, &out.ScoreSource, &out.ScoreSourceNote,
-		&out.Readiness, &out.UpdatedAt); err != nil {
+		&out.Readiness, &out.UpdatedAt, &out.Profile.PolicyVersion, &out.Profile.RelativeCost,
+		&out.Profile.CostSource, &out.Profile.LegacyPrice, &details); err != nil {
 		return ExecutorScore{}, fmt.Errorf("读取 executor_scores 行: %w", err)
+	}
+	out.Profile.TemplateName, out.Profile.TierName = out.TemplateName, out.TierName
+	if err := json.Unmarshal([]byte(details), &out.Profile.SelectionProfileDetails); err != nil {
+		return ExecutorScore{}, fmt.Errorf("解析档位配置: %w", err)
 	}
 	out.SWEAtlasQnA = nullFloatToPtr(swe)
 	out.TerminalBench = nullFloatToPtr(term)

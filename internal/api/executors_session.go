@@ -49,7 +49,7 @@ const ExecutorAdminSystemPrompt = `你是 MyAgent 的下发器管理助手，专
 2. trial_run_executor：用候选模板试跑一个最小、无副作用的任务（如只原样返回 OK），验证外部 CLI 模板能否正确启动并拿到结果；严禁传入真实开发任务或任何写文件/改库/联网部署命令。
 3. trial_run_tier：检查 self 内部模型档位的连通性与最小请求响应（不要对 self 档位使用 probe_help 或 trial_run_executor）。
 4. write_executor_config：在关键参数确认后，将模板写入 executor_templates（按 name 新增或覆盖）。
-5. update_score_entry：将档位评分写入 executor_scores（按 template_name + tier_name 新增或覆盖）。
+5. update_score_entry：按 template_name 和 tier_name 保存档位评分及模型资料。仅在用户明确给出时填写正小数 relative_cost，不得用旧额度推算成本。用 metrics 分别记录各项基准版本、来源和依据。不得修改用户选型策略或写入手动豁免。
 6. web_search：用公开关键词搜索官方接入文档、模型页与评测榜单。
 7. web_fetch：读取公开网页原文，可用 offset 分段读取。
 8. list_executors：查询当前模板与档位。更新评分前先读取现有记录，保留用户未要求修改的字段。
@@ -245,10 +245,16 @@ func NewExecutorAdminSessionService(deps ExecutorAdminSessionDeps) (*ExecutorAdm
 	toolDeps := deps.ToolDeps
 	if toolDeps.ListExecutors == nil && deps.Executors != nil {
 		toolDeps.ListExecutors = func(ctx context.Context) (string, error) {
-			list, err := ListExecutors(ctx, deps.Executors)
+			templates, err := deps.Executors.ListTemplates(ctx)
 			if err != nil {
 				return "", err
 			}
+			scores, err := deps.Executors.ListScores(ctx, "")
+			if err != nil {
+				return "", err
+			}
+			list := BuildExecutorsList(templates, scores)
+			attachAdminProfiles(list, scores)
 			raw, err := json.Marshal(list)
 			return string(raw), err
 		}
@@ -270,6 +276,13 @@ func NewExecutorAdminSessionService(deps ExecutorAdminSessionDeps) (*ExecutorAdm
 	}
 	if toolDeps.UpdateScoreEntry == nil && deps.Executors != nil {
 		toolDeps.UpdateScoreEntry = func(ctx context.Context, entry core.ExecutorScoreInput) (core.ExecutorScoreInput, error) {
+			old, err := deps.Executors.GetScore(ctx, entry.TemplateName, entry.TierName)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return core.ExecutorScoreInput{}, err
+			}
+			if err == nil {
+				entry = entry.WithDefaults(fromStoreExecutorScore(old))
+			}
 			saved, err := deps.Executors.SaveScore(ctx, toStoreExecutorScore(entry))
 			if err != nil {
 				return core.ExecutorScoreInput{}, err
@@ -814,8 +827,32 @@ func fromStoreExecutorTemplate(in store.ExecutorTemplate) core.ExecutorTemplateI
 	}
 }
 
+func attachAdminProfiles(list ExecutorsListResult, scores []store.ExecutorScore) {
+	profiles := make(map[store.SelectionProfileKey]store.SelectionCostProfile, len(scores))
+	for _, score := range scores {
+		profiles[score.Profile.SelectionProfileKey] = score.Profile
+	}
+	for _, host := range list.Hosts {
+		for _, tpl := range host.Templates {
+			for i := range tpl.Tiers {
+				tier := &tpl.Tiers[i]
+				p := profiles[store.SelectionProfileKey{TemplateName: tpl.Name, TierName: tier.TierName}]
+				tier.ModelFamily, tier.ModelID = p.ModelFamily, p.ModelID
+				tier.Version, tier.Reasoning, tier.Capabilities = p.Version, p.Reasoning, p.Capabilities
+				tier.RelativeCost = &RelativeCost{Amount: p.RelativeCost, Known: p.RelativeCost != nil,
+					Source: p.CostSource, LegacyPrice: p.LegacyPrice}
+				tier.MetricScores = make(map[string]MetricValue, len(p.MetricScores))
+				for name, metric := range p.MetricScores {
+					tier.MetricScores[name] = MetricValue{Value: metric.Value, Known: metric.Value != nil,
+						Source: metric.Source, SourceNote: metric.SourceNote}
+				}
+			}
+		}
+	}
+}
+
 func toStoreExecutorScore(in core.ExecutorScoreInput) store.ExecutorScore {
-	return store.ExecutorScore{
+	score := store.ExecutorScore{
 		TemplateName:      in.TemplateName,
 		TierName:          in.TierName,
 		Coord:             in.Coord,
@@ -830,15 +867,36 @@ func toStoreExecutorScore(in core.ExecutorScoreInput) store.ExecutorScore {
 		Readiness:         in.Readiness,
 		UpdatedAt:         in.UpdatedAt,
 	}
+	p := &score.Profile
+	p.ModelFamily, p.ModelID = in.ModelFamily, in.ModelID
+	p.Version, p.Reasoning, p.Capabilities = in.Version, in.Reasoning, in.Capabilities
+	p.RelativeCost = in.RelativeCost
+	p.MetricScores = make(map[string]store.SelectionMetric, len(in.Metrics))
+	for name, m := range in.Metrics {
+		p.MetricScores[name] = store.SelectionMetric{Version: m.Version, Source: m.Source, SourceNote: m.SourceNote}
+	}
+	return score
 }
 
 func fromStoreExecutorScore(in store.ExecutorScore) core.ExecutorScoreInput {
+	p := in.Profile
+	metrics := make(map[string]core.ExecutorMetricInput, len(p.MetricScores))
+	for name, m := range p.MetricScores {
+		metrics[name] = core.ExecutorMetricInput{Version: m.Version, Source: m.Source, SourceNote: m.SourceNote}
+	}
 	return core.ExecutorScoreInput{
 		TemplateName:      in.TemplateName,
 		TierName:          in.TierName,
 		Coord:             in.Coord,
 		Price:             in.Price,
 		TokenQuota:        in.TokenQuota,
+		ModelFamily:       p.ModelFamily,
+		ModelID:           p.ModelID,
+		Version:           p.Version,
+		Reasoning:         p.Reasoning,
+		RelativeCost:      p.RelativeCost,
+		Capabilities:      p.Capabilities,
+		Metrics:           metrics,
 		IntelligenceIndex: in.IntelligenceIndex,
 		SWEAtlasQnA:       in.SWEAtlasQnA,
 		TerminalBench:     in.TerminalBench,

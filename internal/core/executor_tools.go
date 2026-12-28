@@ -67,22 +67,69 @@ type ExecutorTemplateInput struct {
 	UpdatedAt      int64             `json:"updated_at,omitempty"`
 }
 
-// ExecutorScoreInput 描述一条档位评分记录，字段与 store.ExecutorScore 一一对应。
-// 三项编码跑分使用指针以区分缺分（nil）与实测 0 分。
+// ExecutorMetricInput 的版本指评测基准版本，与下发模型版本独立。
+type ExecutorMetricInput struct {
+	Version    string `json:"version,omitempty"`
+	Source     string `json:"source,omitempty"`
+	SourceNote string `json:"source_note,omitempty"`
+}
+
+// ExecutorScoreInput 限定管理会话可写的档位字段，不能接受选型规则或人工豁免。
+// 旧价格、额度和相对成本省略时保留已有配置，三项编码跑分为 nil 时表示缺分。
 type ExecutorScoreInput struct {
-	TemplateName      string   `json:"template_name"`
-	TierName          string   `json:"tier_name"`
-	Coord             string   `json:"coord"`
-	Price             int      `json:"price"`
-	TokenQuota        int      `json:"token_quota"`
-	IntelligenceIndex float64  `json:"intelligence_index"`
-	SWEAtlasQnA       *float64 `json:"swe_atlas_qna"`
-	TerminalBench     *float64 `json:"terminal_bench"`
-	FrontierCode      *float64 `json:"frontier_code"`
-	ScoreSource       string   `json:"score_source"`
-	ScoreSourceNote   string   `json:"score_source_note,omitempty"`
-	Readiness         string   `json:"readiness"`
-	UpdatedAt         int64    `json:"updated_at,omitempty"`
+	TemplateName      string                         `json:"template_name"`
+	TierName          string                         `json:"tier_name"`
+	Coord             string                         `json:"coord"`
+	Price             int                            `json:"price"`
+	TokenQuota        int                            `json:"token_quota"`
+	RelativeCost      *float64                       `json:"relative_cost,omitempty"`
+	ModelFamily       string                         `json:"model_family,omitempty"`
+	ModelID           string                         `json:"model_id,omitempty"`
+	Version           string                         `json:"version,omitempty"`
+	Reasoning         string                         `json:"reasoning,omitempty"`
+	Capabilities      []string                       `json:"capabilities,omitempty"`
+	Metrics           map[string]ExecutorMetricInput `json:"metrics,omitempty"`
+	IntelligenceIndex float64                        `json:"intelligence_index"`
+	SWEAtlasQnA       *float64                       `json:"swe_atlas_qna"`
+	TerminalBench     *float64                       `json:"terminal_bench"`
+	FrontierCode      *float64                       `json:"frontier_code"`
+	ScoreSource       string                         `json:"score_source"`
+	ScoreSourceNote   string                         `json:"score_source_note,omitempty"`
+	Readiness         string                         `json:"readiness"`
+	UpdatedAt         int64                          `json:"updated_at,omitempty"`
+	provided          map[string]json.RawMessage
+}
+
+// WithDefaults 区分管理工具省略字段与显式传入零或 null。直接构造的记录仍按完整评分处理。
+func (e ExecutorScoreInput) WithDefaults(old ExecutorScoreInput) ExecutorScoreInput {
+	if e.provided == nil {
+		return e
+	}
+	if e.provided["coord"] == nil {
+		e.Coord = old.Coord
+	}
+	if e.provided["price"] == nil {
+		e.Price = old.Price
+	}
+	if e.provided["token_quota"] == nil {
+		e.TokenQuota = old.TokenQuota
+	}
+	if e.provided["intelligence_index"] == nil {
+		e.IntelligenceIndex = old.IntelligenceIndex
+	}
+	if e.provided["swe_atlas_qna"] == nil {
+		e.SWEAtlasQnA = old.SWEAtlasQnA
+	}
+	if e.provided["terminal_bench"] == nil {
+		e.TerminalBench = old.TerminalBench
+	}
+	if e.provided["frontier_code"] == nil {
+		e.FrontierCode = old.FrontierCode
+	}
+	if e.provided["score_source_note"] == nil {
+		e.ScoreSourceNote = old.ScoreSourceNote
+	}
+	return e
 }
 
 // ProbeCommandOutput 保存单条探测命令的原始输出与退出状态。
@@ -572,7 +619,7 @@ type updateScoreEntryTool struct {
 func (t *updateScoreEntryTool) Name() string { return ToolUpdateScoreEntry }
 
 func (t *updateScoreEntryTool) Description() string {
-	return "将一条档位评分记录写入 executor_scores 表（按 template_name + tier_name 新增或覆盖）。score_source 必填，取值语义：measured 为榜单实测分，user_given 为用户口头给定且未经榜单核对的分，folded 为按折算公式推导的暂定分；本工具只做字段格式校验并直接落盘，不对来源类型、折算方式或数值合理性做任何判断。"
+	return "按 template_name 和 tier_name 保存档位评分及模型资料。可逐项记录基准版本和来源。禁止修改用户选型策略或写入手动豁免。"
 }
 
 func (t *updateScoreEntryTool) Parameters() json.RawMessage {
@@ -581,13 +628,32 @@ func (t *updateScoreEntryTool) Parameters() json.RawMessage {
 		"properties": {
 			"entry": {
 				"type": "object",
-				"description": "待写入 executor_scores 的评分记录。所有数值与来源判断均由调用方模型决定后传入。",
+				"description": "省略的字段沿用已有值。编码跑分显式传 null 表示清除该项评分。",
 				"properties": {
 					"template_name": { "type": "string", "description": "所属模板名。" },
 					"tier_name": { "type": "string", "description": "档位名，同一模板下唯一。" },
 					"coord": { "type": "string", "description": "执行坐标（如 self --tier flash）。" },
-					"price": { "type": "integer", "description": "价格参考值。" },
-					"token_quota": { "type": "integer", "description": "单模型额度参考值。" },
+					"price": { "type": "integer", "description": "旧整数价格，仅供兼容。" },
+					"token_quota": { "type": "integer", "description": "旧额度，仅供兼容。" },
+					"relative_cost": { "type": "number", "exclusiveMinimum": 0, "description": "用户指定的档位相对成本，支持正小数。" },
+					"model_family": { "type": "string" },
+					"model_id": { "type": "string" },
+					"version": { "type": "string", "description": "模型版本。" },
+					"reasoning": { "type": "string", "description": "实际下发的推理档。" },
+					"capabilities": { "type": "array", "items": { "type": "string" } },
+					"metrics": {
+						"type": "object",
+						"propertyNames": { "enum": ["intelligence_index","swe_atlas_qna","terminal_bench","frontier_code"] },
+						"additionalProperties": {
+							"type": "object",
+							"properties": {
+								"version": { "type": "string" },
+								"source": { "type": "string", "enum": ["measured","user_given","folded","estimated","unknown","missing"] },
+								"source_note": { "type": "string" }
+							},
+							"additionalProperties": false
+						}
+					},
 					"intelligence_index": { "type": "number", "description": "智能指数（0 表示缺分）。" },
 					"swe_atlas_qna": { "type": ["number", "null"], "description": "SWE-Atlas QnA 跑分；null 表示缺分。" },
 					"terminal_bench": { "type": ["number", "null"], "description": "Terminal-Bench 跑分；null 表示缺分。" },
@@ -596,7 +662,8 @@ func (t *updateScoreEntryTool) Parameters() json.RawMessage {
 					"score_source_note": { "type": "string", "description": "来源说明（榜单出处、折算公式或补录依据）。" },
 					"readiness": { "type": "string", "enum": ["ready", "disabled", "stopped"], "description": "就绪状态：ready 可用 / disabled 禁用 / stopped 停用。" }
 				},
-				"required": ["template_name", "tier_name", "score_source", "readiness"]
+				"required": ["template_name", "tier_name", "score_source", "readiness"],
+				"additionalProperties": false
 			}
 		},
 		"required": ["entry"],
@@ -611,10 +678,35 @@ func (t *updateScoreEntryTool) Execute(ctx context.Context, args json.RawMessage
 	var in struct {
 		Entry ExecutorScoreInput `json:"entry"`
 	}
-	if err := decodeExecutorToolArgs(args, &in); err != nil {
-		return "", err
+	// 调用方可能跳过工具描述中的字段校验，越权参数必须在调用后端前拒绝。
+	decoder := json.NewDecoder(bytes.NewReader(args))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&in); err != nil {
+		return "", fmt.Errorf("评分参数解析失败: %w", err)
+	}
+	var fields struct {
+		Entry map[string]json.RawMessage `json:"entry"`
+	}
+	if err := json.Unmarshal(args, &fields); err != nil {
+		return "", fmt.Errorf("评分参数解析失败: %w", err)
 	}
 	entry := in.Entry
+	entry.provided = fields.Entry
+	if entry.RelativeCost != nil && *entry.RelativeCost <= 0 {
+		return "", errors.New("参数 entry.relative_cost 必须为正数")
+	}
+	for name, metric := range entry.Metrics {
+		switch name {
+		case "intelligence_index", "swe_atlas_qna", "terminal_bench", "frontier_code":
+		default:
+			return "", fmt.Errorf("未知评分指标 %q", name)
+		}
+		switch metric.Source {
+		case "", ScoreSourceMeasured, ScoreSourceUserGiven, ScoreSourceFolded, "estimated", "unknown", "missing":
+		default:
+			return "", fmt.Errorf("指标 %s 的来源无效", name)
+		}
+	}
 	entry.TemplateName = strings.TrimSpace(entry.TemplateName)
 	entry.TierName = strings.TrimSpace(entry.TierName)
 	entry.Coord = strings.TrimSpace(entry.Coord)
