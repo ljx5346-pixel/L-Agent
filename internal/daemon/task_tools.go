@@ -436,6 +436,26 @@ func (b *dispatchBackend) CatalogDispatch(ctx context.Context) (tools.DispatchCa
 	return out, nil
 }
 
+// PlanDispatch 按会话绑定工作区规划整份清单，保持工具层不依赖服务端协议类型。
+func (b *dispatchBackend) PlanDispatch(ctx context.Context, list string, raw json.RawMessage) (string, error) {
+	ws, _, err := b.resolveScope(ctx)
+	if err != nil {
+		return "", err
+	}
+	p := api.TaskPlanParams{WorkspacePath: ws, ListID: list}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p.Tasks); err != nil {
+		return "", rpc.InvalidParams(err.Error())
+	}
+	out, err := b.svc.planTasks(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(out)
+	return string(data), err
+}
+
 // SubmitDispatch 实现 tools.DispatchBackend：校验绑定工作区与发起会话后提交任务。
 // 自动委派不接受执行器、档位、模型或坐标，只传任务事实、委派快照与追踪标识。
 func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.DispatchSubmitRequest) (tools.DispatchStatus, error) {

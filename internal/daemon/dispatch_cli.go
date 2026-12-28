@@ -37,6 +37,7 @@ const (
 )
 
 const dispatchCLIUsage = `用法：
+  myagent dispatch plan --project <项目根> [--input <任务规划JSON文件，默认标准输入>]
   myagent dispatch --list <清单编号> --slice <切片编号> --project <项目根> --scratchpad <目录> --prompt-file <文件> [--facts <文件>] [--delegation <文件>] [--title <标题>] [--timeout <秒>]
   myagent dispatch wait [--project <工作目录>] [--mode all|any] [--timeout <秒>] [--no-result] [--run-id <runId> ...] [runId ...]
   myagent dispatch decision --run-id <runId>
@@ -92,11 +93,13 @@ type dispatchFlagValues struct {
 }
 
 // RunDispatchCLI 处理 dispatch 子命令及其后参数，返回进程退出码。
-// 首个参数为 wait、decision 或 review 时分别走只读等待、决策查询与验收评价路径；
+// plan 只保存选型。wait、decision 或 review 分别走等待、决策查询与验收评价路径。
 // 其余参数走旧提交并等待路径，参数与退出码遵循架构设计表 5-2、表 5-3。
 func RunDispatchCLI(args []string) int {
 	if len(args) > 0 {
 		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "plan":
+			return runTaskPlanCLI(args[1:])
 		case "wait":
 			return runDispatchWaitCLI(args[1:])
 		case "decision":

@@ -456,12 +456,7 @@ func (s *dispatchService) loadCurrentSelectionPolicy(ctx context.Context) (api.S
 	if err != nil {
 		return api.SelectionPolicyConfig{}, mapStoreError(err)
 	}
-	var policy api.SelectionPolicyConfig
-	if err := json.Unmarshal(version.ConfigJSON, &policy); err != nil {
-		return api.SelectionPolicyConfig{}, rpc.InvalidConfig(err.Error())
-	}
-	policy.PolicyHash = ""
-	return selection.NormalizePolicy(policy), nil
+	return decodePolicy(version)
 }
 
 // selectRetryTask 执行与原因匹配的重选策略：

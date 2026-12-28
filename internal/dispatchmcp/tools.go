@@ -219,6 +219,14 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 	})
 
 	addValidatedTool(s, &mcp.Tool{
+		Name:        "task_plan",
+		Description: "制作任务清单时批量选型并保存服务端决定，不下发。提交 listId 与 tasks（每项 taskId、facts），独立任务仅用 requestId 和 facts。返回模型与完整坐标，重复请求复用计划。",
+	}, func(ctx context.Context, in api.TaskPlanParams) (any, error) {
+		in.WorkspacePath = workspace
+		return rpc.Call(ctx, c, api.TaskPlan, in)
+	})
+
+	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_submit",
 		Description: "向当前绑定工作区下发任务，返回含 runId、requestId、reused 与服务端实际选中模型（tier、decision、selectionMode、decisionReason）的结构化记录。自动委派已收回指定模型权限：只能传任务事实 facts、委派快照 delegation 与追踪标识（taskUid、taskKind、taskId、parentRunId、listId/sliceId、requestId），执行器与模型档位由服务端按选型策略统一决定。prompt 与 promptFile 二选一（原样传递）；可选 title、scratchpad、timeoutSec、resultMode/resultSchema、metadata；提供 requestId 可在断线后取回同一运行而不重投；waitTimeoutSec 为 0 或省略时提交即返回，大于 0 时提交后限时等待并在 timedOut 中标明是否超时。旧客户端的 executor、tier、modelSource、modelId、reasoning、coord 一律报迁移错误，请改用 facts 与 delegation。",
 	}, func(ctx context.Context, in taskSubmitInput) (any, error) {

@@ -469,6 +469,9 @@ func (s *dispatchService) notifyStatus() {
 }
 
 func (s *dispatchService) RegisterRPC(r *rpc.Router) {
+	rpc.Register(r, api.TaskPlan, func(ctx context.Context, _ *rpc.Conn, p api.TaskPlanParams) (api.TaskPlanResult, error) {
+		return s.planTasks(ctx, p)
+	})
 	rpc.Register(r, api.DispatchSubmit, func(ctx context.Context, _ *rpc.Conn, p api.DispatchSubmitParams) (api.DispatchRecord, error) {
 		return s.submit(ctx, p)
 	})
@@ -560,27 +563,29 @@ func normalizeTaskIDs(listID, sliceID string) (string, string, error) {
 
 // dispatchPlan 是校验通过的受理参数；预留与启动阶段只读它，不再重复解析请求。
 type dispatchPlan struct {
-	selection    *taskSelection
-	project      string
-	tier         string
-	modelSource  string
-	modelID      string
-	reasoning    string
-	title        string
-	listID       string
-	sliceID      string
-	prompt       string
-	executor     string
-	origin       string
-	coord        string
-	metadata     string
-	template     executor.Template
-	logFormat    logwatch.Format
-	timeout      time.Duration
-	timeoutSet   bool
-	contract     *executor.ResultContract
-	resultMode   string
-	resultSchema string
+	planning        bool
+	unavailableTier string
+	selection       *taskSelection
+	project         string
+	tier            string
+	modelSource     string
+	modelID         string
+	reasoning       string
+	title           string
+	listID          string
+	sliceID         string
+	prompt          string
+	executor        string
+	origin          string
+	coord           string
+	metadata        string
+	template        executor.Template
+	logFormat       logwatch.Format
+	timeout         time.Duration
+	timeoutSet      bool
+	contract        *executor.ResultContract
+	resultMode      string
+	resultSchema    string
 }
 
 // submitRequest 在读取可变的清单、文件和选型依据之前查重。排队与立即执行共享一次受理。

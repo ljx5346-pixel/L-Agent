@@ -124,6 +124,12 @@ func rejectSelectionMetadata(raw []byte) error {
 }
 
 func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, req dispatchRequest) error {
+	// 清单下发只核验原决定。评价、价格和策略的后续变化留给下一次规划。
+	if !plan.planning && req.manual == nil {
+		if ok, err := s.usePlannedTask(ctx, plan, &req); ok || err != nil {
+			return err
+		}
+	}
 	facts, delegation, err := selectionFacts(plan, req)
 	if err != nil {
 		return err
@@ -133,12 +139,10 @@ func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, re
 	if err != nil {
 		return mapStoreError(err)
 	}
-	var policy api.SelectionPolicyConfig
-	if err := json.Unmarshal(version.ConfigJSON, &policy); err != nil {
-		return rpc.InvalidConfig(err.Error())
+	policy, err := decodePolicy(version)
+	if err != nil {
+		return err
 	}
-	policy.PolicyHash = ""
-	policy = selection.NormalizePolicy(policy)
 	profiles, err := policies.ListCostProfiles(ctx, version.Version)
 	if err != nil {
 		return mapStoreError(err)
@@ -175,15 +179,13 @@ func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, re
 	if snap.Selected == nil {
 		return selectionDenied(snap, snap.NoCandidateReason)
 	}
+	if plan.unavailableTier != "" {
+		snap.FallbackUsed = true
+		snap.Reason = "规划档位已不可用，重新选型（" + plan.unavailableTier + "）。" + snap.Reason
+	}
 	snap.TaskUID = strings.TrimSpace(req.TaskUID)
 	key := *snap.Selected
-	plan.executor, plan.tier, plan.coord = key.Executor, key.TierName, key.Coord
-	plan.modelID, plan.reasoning = key.ModelID, key.Reasoning
-	if plan.executor == dispatchExecutorSelf {
-		plan.modelSource = store.ModelSourceTier
-	}
 	plan.template = templates[key.Executor]
-	plan.logFormat = logFormatOf(plan.template, plan.executor != dispatchExecutorSelf)
 	delegation.CapturedAt = now
 	kind := api.TaskKindStandalone
 	if plan.listID != "" {
@@ -193,6 +195,7 @@ func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, re
 		SelectionDecisionSnapshot: snap, Delegation: &delegation, TaskKind: kind,
 		ParentRunID: strings.TrimSpace(req.ParentRunID),
 	}}
+	plan.bindSelection()
 	if plan.executor != dispatchExecutorSelf {
 		plan.selection.frozen.TemplateHash = externalTemplateHash(plan.template)
 	}
@@ -289,7 +292,7 @@ func selectionFacts(plan *dispatchPlan, req dispatchRequest) (api.TaskFacts, api
 			seen[k] = true
 		}
 	}
-	if err := validateTaskFiles(plan.project, &facts, &d); err != nil {
+	if err := validateTaskFiles(plan.project, &facts, &d, plan.planning); err != nil {
 		return facts, d, err
 	}
 	if err := selection.ValidateTaskFacts(facts); err != nil {
@@ -326,6 +329,10 @@ func bindTaskList(plan *dispatchPlan, facts *api.TaskFacts, d *api.DelegationSna
 		row, ok := rows[plan.sliceID]
 		if !ok {
 			break
+		}
+		// 用户指定只允许走桌面确认入口，备注不能授予指定任意坐标的权限。
+		if plan.planning && (strings.HasPrefix(row.remark, "用户指定 ") || strings.Contains(row.remark, "。用户指定 ")) {
+			return rpc.InvalidParams("用户指定任务请保留指定档位，单独通过桌面确认")
 		}
 		for _, file := range []struct{ supplied, expected string }{{d.ListFile, doc.filePath}, {d.DetailFile, doc.details[row.id]}} {
 			if file.supplied == "" {
@@ -374,7 +381,7 @@ func bindTaskList(plan *dispatchPlan, facts *api.TaskFacts, d *api.DelegationSna
 		}
 		for _, id := range facts.Dependencies {
 			dep, ok := rows[id]
-			if !ok || id == row.id || !strings.Contains(dep.status, "✅") && dep.status != "已完成" && dep.status != "done" {
+			if !ok || id == row.id || !plan.planning && !strings.Contains(dep.status, "✅") && dep.status != "已完成" && dep.status != "done" {
 				return rpc.InvalidParams("清单依赖无效或尚未完成：" + id)
 			}
 		}
@@ -413,7 +420,7 @@ func bindListedFiles(project, scope string, files *[]string) error {
 	return nil
 }
 
-func validateTaskFiles(project string, facts *api.TaskFacts, d *api.DelegationSnapshot) error {
+func validateTaskFiles(project string, facts *api.TaskFacts, d *api.DelegationSnapshot, planning bool) error {
 	if facts.HasReferenceImpl != nil && *facts.HasReferenceImpl && len(facts.ReferenceFiles) == 0 {
 		return rpc.InvalidParams("声明有参考实现时必须提供参考文件")
 	}
@@ -456,7 +463,8 @@ func validateTaskFiles(project string, facts *api.TaskFacts, d *api.DelegationSn
 		hasRef := true
 		facts.HasReferenceImpl = &hasRef
 	}
-	if err := check(d.ReadFiles, false); err != nil {
+	// 前置任务产出的文件在整批规划时可能尚未创建，下发时仍须存在。
+	if err := check(d.ReadFiles, planning); err != nil {
 		return err
 	}
 	if err := check(d.FilesScope, true); err != nil {

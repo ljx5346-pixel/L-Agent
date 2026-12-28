@@ -8,8 +8,9 @@ import (
 	"strings"
 )
 
-// dispatch 原生工具的 action 取值；保留原 submit/status/cancel，新增 catalog/get/list/wait/answer/decision/review。
+// plan 只保存清单选型，submit 才会创建运行。
 const (
+	DispatchActionPlan     = "plan"
 	DispatchActionCatalog  = "catalog"
 	DispatchActionSubmit   = "submit"
 	DispatchActionGet      = "get"
@@ -347,7 +348,7 @@ func (t *dispatchTool) Name() string { return ToolDispatch }
 
 func (t *dispatchTool) Description() string {
 	return "向统一执行器框架下发与回收任务（自动绑定当前工作区与发起会话）：" +
-		"catalog 查看可用执行器与模型目录；submit 提交普通或切片任务，只传任务事实 facts、委派 delegation 与追踪标识" +
+		"catalog 查看可用执行器与模型目录；plan 在制作清单时批量选型并保存，不下发；submit 提交任务并沿用计划，只传任务事实 facts、委派 delegation 与追踪标识" +
 		"（执行器与模型档位由服务端按选型策略统一决定，不接受任意模型、档位、坐标或绕过标志）；" +
 		"get 按 run_id 查询详情；list 列出本会话任务；wait 按 all 或 any 挂起等待单条或多条任务（支持限时，不轮询模型、不占执行名额）；" +
 		"status 兼容单条查询/等待；cancel 取消活动任务；answer 按 request_id 直接回答运行中 self 任务挂起的 ask_user 提问" +
@@ -362,9 +363,10 @@ func (t *dispatchTool) Parameters() json.RawMessage {
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["catalog", "submit", "get", "status", "list", "wait", "cancel", "answer", "decision", "review"],
+      "enum": ["catalog", "plan", "submit", "get", "status", "list", "wait", "cancel", "answer", "decision", "review"],
       "description": "要执行的动作"
     },
+    "tasks": { "type": "array", "items": {"type":"object"}, "description": "plan：提供 list 与多个 {taskId, facts}；独立任务省略 list，改用 {requestId, facts}" },
     "project": { "type": "string", "description": "submit：可选项目根路径；若提供必须与当前会话工作区一致" },
     "executor": { "type": "string", "description": "已废弃：自动委派不再接受指定执行器，请改传 facts 与 delegation，由服务端统一选型" },
     "tier": { "type": "string", "description": "已废弃：自动委派不再接受指定档位，请改传 facts 与 delegation，由服务端统一选型" },
@@ -421,6 +423,7 @@ func (t *dispatchTool) Parameters() json.RawMessage {
 // dispatchArgs 是 dispatch 工具的参数结构。
 // executor、tier、model_source、model_id、reasoning 与 coord 仅用于识别旧客户端并给出迁移提示。
 type dispatchArgs struct {
+	Tasks         json.RawMessage `json:"tasks"`
 	Action        string          `json:"action"`
 	Executor      string          `json:"executor"`
 	Tier          string          `json:"tier"`
@@ -490,6 +493,17 @@ func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	})
 
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case DispatchActionPlan:
+		if len(legacySelectionFields(args)) != 0 {
+			return "", fmt.Errorf("规划只接受清单编号和任务事实")
+		}
+		planner, ok := backend.(interface {
+			PlanDispatch(context.Context, string, json.RawMessage) (string, error)
+		})
+		if !ok {
+			return "", fmt.Errorf("当前下发后端未支持清单选型")
+		}
+		return planner.PlanDispatch(callCtx, args.ListID, args.Tasks)
 	case DispatchActionCatalog:
 		return runDispatchCatalog(callCtx, backend)
 	case DispatchActionSubmit:
@@ -511,7 +525,7 @@ func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	case DispatchActionReview:
 		return runDispatchReview(callCtx, backend, args)
 	default:
-		return "", fmt.Errorf("action 只接受 catalog、submit、get、status、list、wait、cancel、answer、decision 或 review，实际为 %q", args.Action)
+		return "", fmt.Errorf("action 只接受 catalog、plan、submit、get、status、list、wait、cancel、answer、decision 或 review，实际为 %q", args.Action)
 	}
 }
 
