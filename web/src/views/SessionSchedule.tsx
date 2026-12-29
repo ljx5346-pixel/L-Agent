@@ -1,18 +1,16 @@
 /**
- * 会话内定时任务界面：页头时钟入口、会话行标记与悬停任务、创建任务卡片、定时任务触发回合卡片，
- * 以及会话内任务页签（查看与编辑归属本会话的任务）。
+ * 会话内定时任务界面：会话行标记与悬停任务、创建任务卡片、定时任务触发回合卡片与独立窗口的任务详情。
  *
  * 移植自 DeepSeek Harness（DSH）packages/client/ui-schedule/src/client 下的
- * ScheduleCatalogAction.tsx、SessionScheduleMark.tsx、SessionScheduleHover.tsx、
+ * SessionScheduleMark.tsx、SessionScheduleHover.tsx、
  * ScheduleCreateCard.tsx、ScheduleTurnCard.tsx、schedule-create-card.ts、
  * schedule-turn.ts 与 session-schedule-state.ts（MIT License, Copyright (c) 2026 DeepSeek）。
  * 布局按定稿设计 d-cf7fbad4a4de729c；表单、规则校验与数据访问全部复用 ./schedule 的导出，
  * 本文件只补充会话侧的界面与展示规则。
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
-import { createPortal } from 'react-dom';
-import { Clock, Trash2 } from '../components';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { Clock } from '../components';
 import { asRecord, readArray, readNumber, readString } from '../api/parse';
 import type {
   ScheduleCatalogEntry,
@@ -22,7 +20,6 @@ import type {
 } from '../api/schedule';
 import {
   TaskDetail,
-  deleteTask,
   formatScheduleFrequency,
   nextRunParts,
   retryCatalog,
@@ -39,22 +36,8 @@ import { orderSessionScheduleRecords, selectSessionScheduleFacts } from './sessi
 import type { ChatFlowState, ChatItem } from './session/model';
 import './schedule/schedule.css';
 
-/** 会话内定时任务文案：键集与原版 schedule.catalog 词典一致，产品名统一为「定时任务」。 */
+/** 会话内定时任务文案：产品名统一为「定时任务」。 */
 const COPY = {
-  'trigger.label': '定时任务',
-  'trigger.one': '{count} 个定时任务',
-  'trigger.other': '{count} 个定时任务',
-  'list.loading': '正在加载定时任务…',
-  'list.error': '无法加载定时任务。',
-  'list.retry': '重试',
-  'list.aria': '已开启的定时任务',
-  'list.nextRun': '下次运行',
-  'list.open': '打开定时任务详情：{title}',
-  'list.overdue': '已逾期',
-  'delete.action': '删除',
-  'delete.pending': '正在删除…',
-  'delete.label': '删除定时任务：{title}',
-  'delete.failed': '无法删除任务',
   'mark.aria': '{count} 个定时任务',
   'hover.more': '另有 {count} 个任务',
   'card.open': '打开',
@@ -106,9 +89,6 @@ function s(key: SessionScheduleCopyKey, params?: Readonly<Record<string, string 
   });
 }
 
-/** 页头弹层的时钟刷新周期，与原版秒级倒计时一致。 */
-const SECOND_MS = 1_000;
-
 /** 列表相对时间的刷新周期，与任务管理页共用同一节拍。 */
 const RELATIVE_CLOCK_PERIOD_MS = 30_000;
 
@@ -131,33 +111,6 @@ function useScheduleClock(): number {
   return now;
 }
 
-/** 指针按下时落在容器与弹层之外则关闭弹层。 */
-function useDismissOnOutsidePointer(
-  rootRef: RefObject<HTMLElement | null>,
-  menuRef: RefObject<HTMLElement | null>,
-  open: boolean,
-  dismiss: () => void,
-): void {
-  useEffect(() => {
-    if (!open) {
-      return undefined;
-    }
-    const onPointerDown = (event: PointerEvent): void => {
-      const target = event.target as Node | null;
-      if (target === null) {
-        return;
-      }
-      if (rootRef.current?.contains(target) === true || menuRef.current?.contains(target) === true) {
-        return;
-      }
-      dismiss();
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    return () => { document.removeEventListener('pointerdown', onPointerDown, true); };
-  }, [open, dismiss, rootRef, menuRef]);
-}
-
-/* ==================== 对话创建卡片与触发回合 ==================== */
 
 /** 一条定时任务提醒记录，来自提醒消息里的 JSON 字段。 */
 export interface ScheduleReminderItem {
@@ -594,262 +547,6 @@ function CreateCardsBody({ cards, onOpenTask }: SessionScheduleCreateCardsProps)
   );
 }
 
-/* ==================== 页头时钟入口 ==================== */
-
-export interface SessionScheduleHeaderEntryProps {
-  /** 当前会话标识；为空串时不渲染入口。 */
-  readonly sessionId: string;
-  /** 会话是否处于打开状态；未打开时收起弹层且不渲染入口。缺省为 true。 */
-  readonly active?: boolean;
-  /** 打开指定任务的详情。 */
-  readonly onOpenTask: (taskId: string) => void;
-}
-
-/**
- * 会话页头的定时任务时钟入口。
- *
- * 原版行为逐项保留：首次读取成功前或没有已开启的关联任务时不渲染入口；只有一个任务且读取已落定时
- * 直接打开该任务详情，多个任务时展开弹层列出全部已开启任务，可打开或删除，读取失败时给出重试。
- * @param props - 会话标识、会话是否打开与打开任务回调。
- * @returns 时钟入口及其弹层，或什么都不渲染。
- */
-export function SessionScheduleHeaderEntry({
-  sessionId,
-  active = true,
-  onOpenTask,
-}: SessionScheduleHeaderEntryProps): ReactNode {
-  const catalog = useScheduleCatalog();
-  const { status, deleting } = catalog;
-  const facts = useMemo(() => selectSessionScheduleFacts(catalog, sessionId), [catalog, sessionId]);
-  const [open, setOpen] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
-  const [deleteFailed, setDeleteFailed] = useState(false);
-  const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLUListElement>(null);
-  const mounted = useRef(true);
-  const anchorName = `ma-session-schedule-${useId().replace(/:/g, '')}`;
-  const zone = useMemo(() => systemFrequencyZone(), []);
-  const dismiss = useCallback(() => { setOpen(false); }, []);
-
-  useDismissOnOutsidePointer(rootRef, menuRef, open, dismiss);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!open) {
-      return undefined;
-    }
-    setNow(Date.now());
-    const timer = window.setInterval(() => { setNow(Date.now()); }, SECOND_MS);
-    return () => { window.clearInterval(timer); };
-  }, [open]);
-
-  useEffect(() => {
-    if (active || !open) {
-      return;
-    }
-    setOpen(false);
-  }, [active, open]);
-
-  // 切换会话时收起弹层并清掉删除提示，避免上一个会话的状态残留。
-  useEffect(() => {
-    setOpen(false);
-    setDeleteFailed(false);
-  }, [sessionId]);
-
-  useEffect(() => {
-    if (!deleteFailed) {
-      return undefined;
-    }
-    const timer = window.setTimeout(() => { setDeleteFailed(false); }, 3000);
-    return () => { window.clearTimeout(timer); };
-  }, [deleteFailed]);
-
-  const rows = useMemo(() => orderSessionScheduleRecords(facts.records, now), [facts.records, now]);
-
-  useEffect(() => {
-    if (!open) {
-      setPosition(null);
-      return undefined;
-    }
-    const place = (): void => {
-      const anchor = triggerRef.current;
-      const menu = menuRef.current;
-      if (anchor === null || menu === null) {
-        return;
-      }
-      const rect = anchor.getBoundingClientRect();
-      const width = menu.offsetWidth > 0 ? menu.offsetWidth : 336;
-      const height = menu.offsetHeight > 0 ? menu.offsetHeight : 320;
-      const margin = 16;
-      const gap = 5;
-      const left = Math.min(Math.max(rect.left, margin), Math.max(margin, window.innerWidth - width - margin));
-      const below = rect.bottom + gap;
-      const above = rect.top - gap - height;
-      const fitsBelow = below + height <= window.innerHeight - margin;
-      setPosition({
-        top: fitsBelow || above < margin
-          ? Math.min(below, Math.max(margin, window.innerHeight - height - margin))
-          : above,
-        left,
-      });
-    };
-    place();
-    window.addEventListener('resize', place);
-    window.addEventListener('scroll', place, true);
-    return () => {
-      window.removeEventListener('resize', place);
-      window.removeEventListener('scroll', place, true);
-    };
-  }, [open, rows.length, status]);
-
-  if (!active) {
-    return null;
-  }
-  // 只有一个任务且读取已落定时直接打开详情；读取未落定前保持可展开，弹层里显示加载行。
-  const soleTask = status === 'ready' && facts.records.length === 1 ? facts.records[0] : undefined;
-  const expandable = soleTask === undefined || open;
-  // 入口只在有可打开的任务或读取失败可重试时出现：空的首读不应闪出随后消失的按钮。
-  if (facts.records.length === 0 && status !== 'error') {
-    return null;
-  }
-  const known = facts.records.length;
-  const triggerLabel = known === 0
-    ? s('trigger.label')
-    : s(known === 1 ? 'trigger.one' : 'trigger.other', { count: known });
-
-  const openTask = (id: string): void => {
-    setOpen(false);
-    onOpenTask(id);
-  };
-
-  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>): void => {
-    if (event.key !== 'Escape' || !open) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    setOpen(false);
-    triggerRef.current?.focus();
-  };
-
-  const remove = (id: string): void => {
-    void deleteTask(id).then((outcome) => {
-      if (outcome === 'failed' && mounted.current) {
-        setDeleteFailed(true);
-      }
-    });
-  };
-
-  const menu = open
-    ? createPortal(
-      <ul
-        ref={menuRef}
-        className="ma-session-schedule__menu"
-        style={{
-          top: position?.top ?? 0,
-          left: position?.left ?? 0,
-          visibility: position === null ? 'hidden' : undefined,
-        }}
-        aria-label={s('list.aria')}
-        onKeyDown={onKeyDown}
-      >
-        {status === 'loading' && <li className="ma-session-schedule__row" role="status">{s('list.loading')}</li>}
-        {status === 'error' && (
-          <li className="ma-session-schedule__row">
-            <span role="alert">{s('list.error')}</span>
-            <button type="button" className="ma-session-schedule__retry" onClick={() => { void retryCatalog(); }}>
-              {s('list.retry')}
-            </button>
-          </li>
-        )}
-        {deleteFailed && (
-          <li className="ma-session-schedule__row ma-session-schedule__row--danger" role="alert">
-            {s('delete.failed')}
-          </li>
-        )}
-        {rows.map((record) => {
-          const nextRunAt = taskNextRunAt(record);
-          const overdue = Date.parse(nextRunAt) <= now;
-          const nextRun = nextRunParts(nextRunAt, now);
-          return (
-            <li
-              key={record.id}
-              className={[
-                'ma-session-schedule__row',
-                'ma-session-schedule__row--task',
-                overdue ? 'ma-session-schedule__row--overdue' : '',
-              ].filter(Boolean).join(' ')}
-            >
-              <span className="ma-session-schedule__body">
-                <button
-                  type="button"
-                  className="ma-session-schedule__open"
-                  aria-label={s('list.open', { title: record.title })}
-                  onClick={() => { openTask(record.id); }}
-                >
-                  <span className="ma-session-schedule__title">{record.title}</span>
-                </button>
-                <span className={overdue ? 'ma-session-schedule__meta ma-session-schedule__meta--overdue' : 'ma-session-schedule__meta'}>
-                  {formatScheduleFrequency(record, zone)}
-                </span>
-                <span className={overdue ? 'ma-session-schedule__next ma-session-schedule__meta--overdue' : 'ma-session-schedule__next'}>
-                  <span>{`${s('list.nextRun')} `}</span>
-                  <time dateTime={nextRunAt}>{nextRun.absolute}</time>
-                  <span className="ma-session-schedule__relative">{nextRun.relative}</span>
-                </span>
-              </span>
-              <button
-                type="button"
-                className="ma-session-schedule__delete"
-                aria-label={s('delete.label', { title: record.title })}
-                title={s(deleting.includes(record.id) ? 'delete.pending' : 'delete.action')}
-                disabled={deleting.includes(record.id)}
-                onClick={() => { remove(record.id); }}
-              >
-                <Trash2 size={14} />
-              </button>
-            </li>
-          );
-        })}
-      </ul>,
-      document.body,
-    )
-    : null;
-
-  return (
-    <div ref={rootRef} className="ma-session-schedule__root" style={{ anchorName } as CSSProperties} onKeyDown={onKeyDown}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="ma-session-schedule__trigger"
-        data-schedule-reminder-entry=""
-        aria-expanded={expandable ? open : undefined}
-        aria-label={triggerLabel}
-        title={triggerLabel}
-        onClick={() => {
-          if (expandable) {
-            setNow(Date.now());
-            setOpen((value) => !value);
-            return;
-          }
-          setNow(Date.now());
-          openTask(soleTask.id);
-        }}
-      >
-        <Clock size={16} aria-hidden="true" />
-      </button>
-      {menu}
-    </div>
-  );
-}
-
-/* ==================== 会话行标记与悬停任务 ==================== */
 
 export interface SessionScheduleMarkProps {
   /** 会话标识。 */

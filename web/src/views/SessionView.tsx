@@ -97,7 +97,6 @@ import { ChatFlow } from './session/chat';
 import { TrajectoryView } from './session/trajectory';
 import {
   SessionScheduleCreateCards,
-  SessionScheduleHeaderEntry,
   SessionScheduleTab,
   SessionScheduleTurns,
   collectScheduleCreateCards,
@@ -1588,22 +1587,7 @@ export function SessionView({
             >
               轨迹
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'schedule'}
-              className={`ma-session__view-tab${viewMode === 'schedule' ? ' ma-session__view-tab--active' : ''}`}
-              onClick={() => setViewMode('schedule')}
-            >
-              定时任务
-            </button>
           </div>
-          {current && (
-            <SessionScheduleHeaderEntry
-              sessionId={current.id}
-              onOpenTask={openScheduleTask}
-            />
-          )}
           {current && stateLabel !== '就绪' && stateLabel !== '已完成' && (
             <span className="ma-session__state">{stateLabel}</span>
           )}
