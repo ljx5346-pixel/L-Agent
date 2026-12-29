@@ -35,20 +35,23 @@ var requestIDRegexp = regexp.MustCompile(api.TaskRequestIDPattern)
 type emptyInput struct{}
 
 type taskSubmitInput struct {
-	Prompt     string `json:"prompt,omitempty" jsonschema:"任务提示词正文（原样传递），与 promptFile 二选一"`
-	PromptFile string `json:"promptFile,omitempty" jsonschema:"任务提示词文件路径（相对当前工作区或绝对路径），与 prompt 二选一"`
-	Title      string `json:"title,omitempty" jsonschema:"可选任务标题，省略时从切片描述或提示词首行生成"`
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
+	Prompt        string `json:"prompt,omitempty" jsonschema:"任务提示词正文（原样传递），与 promptFile 二选一"`
+	PromptFile    string `json:"promptFile,omitempty" jsonschema:"任务提示词文件路径（相对目标工作区或绝对路径），与 prompt 二选一"`
+	Title         string `json:"title,omitempty" jsonschema:"可选任务标题，省略时从切片描述或提示词首行生成"`
 	// TaskUID、TaskKind、TaskID 与 ParentRunID 是任务身份与追踪标识，不参与选型。
-	TaskUID     string `json:"taskUid,omitempty" jsonschema:"可选跨项目稳定任务标识 taskUid，独立任务可省略"`
-	TaskKind    string `json:"taskKind,omitempty" jsonschema:"可选任务形态：list（清单任务）或 standalone（独立任务），省略按清单编号推断"`
-	TaskID      string `json:"taskId,omitempty" jsonschema:"可选清单内任务编号 taskId，与 sliceId 同时提供时须一致"`
-	ParentRunID string `json:"parentRunId,omitempty" jsonschema:"可选父运行 runId，返工、接力或重选时指向上一次运行"`
-	// Facts 与 Delegation 是自动委派唯一可传的选型依据。
+	TaskUID         string               `json:"taskUid,omitempty" jsonschema:"可选跨项目稳定任务标识 taskUid，独立任务可省略"`
+	TaskKind        string               `json:"taskKind,omitempty" jsonschema:"可选任务形态：list（清单任务）或 standalone（独立任务），省略按清单编号推断"`
+	TaskID          string               `json:"taskId,omitempty" jsonschema:"可选清单内任务编号 taskId，与 sliceId 同时提供时须一致"`
+	ParentRunID     string               `json:"parentRunId,omitempty" jsonschema:"可选父运行 runId，返工、接力或重选时指向上一次运行"`
+	UserAssignment  *api.UserAssignment  `json:"userAssignment,omitempty"`
+	AgentAssignment *api.AgentAssignment `json:"agentAssignment,omitempty"`
+
 	Facts      map[string]any `json:"facts,omitempty" jsonschema:"可选任务客观特征对象（category、taskType、techStack、difficulty、importance、riskLevel、verificationMode、acceptanceCriteria 等），服务端据此按策略统一选型；不得包含执行器、档位、模型或授权字段"`
 	Delegation map[string]any `json:"delegation,omitempty" jsonschema:"可选委派快照对象（prompt、promptFile、techStack、filesScope、readFiles、dependencies、acceptance 等）；不得包含执行器、档位、模型或授权字段"`
 	ListID     string         `json:"listId,omitempty" jsonschema:"可选切片清单编号，须与 sliceId 同时提供或同时省略"`
 	SliceID    string         `json:"sliceId,omitempty" jsonschema:"可选切片编号，须与 listId 同时提供或同时省略"`
-	Scratchpad string         `json:"scratchpad,omitempty" jsonschema:"可选日志与结果落盘目录（相对当前工作区或绝对路径）"`
+	Scratchpad string         `json:"scratchpad,omitempty" jsonschema:"可选日志与结果落盘目录（相对目标工作区或绝对路径）"`
 	TimeoutSec int            `json:"timeoutSec,omitempty" jsonschema:"任务空闲超时秒数（0..86400），0 或省略使用默认超时"`
 	RequestID  string         `json:"requestId,omitempty" jsonschema:"幂等请求键（以字母数字开头，仅含字母数字及 . _ - :）；断线后用原 requestId 重试可取回同一运行"`
 	ResultMode string         `json:"resultMode,omitempty" jsonschema:"结果约束模式：text（默认）、dev-pro 或 json_schema"`
@@ -57,21 +60,23 @@ type taskSubmitInput struct {
 	Metadata       map[string]any `json:"metadata,omitempty" jsonschema:"可选业务元数据对象，不得包含执行器、档位、模型或授权字段"`
 	WaitTimeoutSec int            `json:"waitTimeoutSec,omitempty" jsonschema:"可选提交后限时等待秒数（0..86400）；0 或省略则提交即返回，大于 0 则提交后最多等待该秒数并返回结果"`
 	// 以下字段已废弃，仅为识别旧客户端并给出明确迁移错误而保留声明；MCP SDK 会静默丢弃未声明入参，故须逐项列出。
-	Executor    string `json:"executor,omitempty" jsonschema:"已废弃：自动委派已收回指定执行器权限，传入即报迁移错误，请改传 facts 与 delegation"`
-	Tier        string `json:"tier,omitempty" jsonschema:"已废弃：自动委派已收回指定档位权限，传入即报迁移错误，请改传 facts 与 delegation"`
-	ModelSource string `json:"modelSource,omitempty" jsonschema:"已废弃：自动委派已收回指定模型来源权限，传入即报迁移错误，请改传 facts 与 delegation"`
-	ModelID     string `json:"modelId,omitempty" jsonschema:"已废弃：自动委派已收回指定模型标识权限，传入即报迁移错误，请改传 facts 与 delegation"`
-	Reasoning   string `json:"reasoning,omitempty" jsonschema:"已废弃：自动委派已收回指定推理强度权限，传入即报迁移错误，请改传 facts 与 delegation"`
-	Coord       string `json:"coord,omitempty" jsonschema:"已废弃：自动委派已收回指定执行坐标权限，传入即报迁移错误，请改传 facts 与 delegation"`
+	Executor    string `json:"executor,omitempty" jsonschema:"已废弃：请使用 userAssignment 或 agentAssignment"`
+	Tier        string `json:"tier,omitempty" jsonschema:"已废弃：请使用 userAssignment 或 agentAssignment"`
+	ModelSource string `json:"modelSource,omitempty" jsonschema:"已废弃：请使用 userAssignment 或 agentAssignment"`
+	ModelID     string `json:"modelId,omitempty" jsonschema:"已废弃：请使用 userAssignment 或 agentAssignment"`
+	Reasoning   string `json:"reasoning,omitempty" jsonschema:"已废弃：请使用 userAssignment 或 agentAssignment"`
+	Coord       string `json:"coord,omitempty" jsonschema:"已废弃：请使用 userAssignment 或 agentAssignment"`
 }
 
 // taskDecisionInput 是 task_decision 工具的入参。
 type taskDecisionInput struct {
-	RunID string `json:"runId" jsonschema:"要查询选型决策的任务运行标识 runId"`
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
+	RunID         string `json:"runId" jsonschema:"要查询选型决策的任务运行标识 runId"`
 }
 
 // taskReviewInput 是 task_review 工具的入参：提交结构化验收评价、修订或撤回。
 type taskReviewInput struct {
+	WorkspacePath  string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
 	RunID          string `json:"runId" jsonschema:"被验收的任务运行标识 runId"`
 	IdempotencyKey string `json:"idempotencyKey,omitempty" jsonschema:"幂等键；重复回报同一键返回既有记录且不重复加分"`
 	DeliveryStatus string `json:"deliveryStatus,omitempty" jsonschema:"交付状态：done、partial、blocked 或 failed，与执行状态、评价状态相互独立"`
@@ -129,18 +134,21 @@ type taskSubmitOutput struct {
 }
 
 type taskGetInput struct {
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
 	RunID         string `json:"runId" jsonschema:"任务运行标识 runId"`
 	IncludeResult *bool  `json:"includeResult,omitempty" jsonschema:"是否附带结果文件原文，默认 true"`
 }
 
 type taskListInput struct {
-	Status    string `json:"status,omitempty" jsonschema:"按状态过滤：queued、running、done、failed、timeout 或 cancelled"`
-	RequestID string `json:"requestId,omitempty" jsonschema:"按请求幂等键 requestId 过滤"`
-	Offset    int    `json:"offset,omitempty" jsonschema:"分页偏移量（0..100000）"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"每页返回条数（1..200，0 或省略时默认 50）"`
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
+	Status        string `json:"status,omitempty" jsonschema:"按状态过滤：queued、running、done、failed、timeout 或 cancelled"`
+	RequestID     string `json:"requestId,omitempty" jsonschema:"按请求幂等键 requestId 过滤"`
+	Offset        int    `json:"offset,omitempty" jsonschema:"分页偏移量（0..100000）"`
+	Limit         int    `json:"limit,omitempty" jsonschema:"每页返回条数（1..200，0 或省略时默认 50）"`
 }
 
 type taskWaitInput struct {
+	WorkspacePath   string   `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
 	RunID           string   `json:"runId,omitempty" jsonschema:"单条等待的任务 runId，可与 runIds 合并"`
 	RunIDs          []string `json:"runIds,omitempty" jsonschema:"批量等待的任务 runId 列表（最多 100 条）"`
 	Mode            string   `json:"mode,omitempty" jsonschema:"等待模式：all（默认，全部完成）或 any（任意一条完成即返回）"`
@@ -150,22 +158,25 @@ type taskWaitInput struct {
 }
 
 type taskCancelInput struct {
-	RunID string `json:"runId" jsonschema:"要取消的任务 runId"`
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
+	RunID         string `json:"runId" jsonschema:"要取消的任务 runId"`
 }
 
 type taskMessageInput struct {
-	RunID   string `json:"runId" jsonschema:"运行中 self 任务的 runId"`
-	Content string `json:"content" jsonschema:"补充给执行会话的纯文本指令"`
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
+	RunID         string `json:"runId" jsonschema:"运行中 self 任务的 runId"`
+	Content       string `json:"content" jsonschema:"补充给执行会话的纯文本指令"`
 }
 
 type taskAnswerInput struct {
-	RunID     string `json:"runId" jsonschema:"运行中 self 任务的 runId"`
-	RequestID string `json:"requestId" jsonschema:"待回答的提问请求标识，取自 task_wait/task_get 返回的 pending[].health.question.requestId"`
-	Answer    string `json:"answer" jsonschema:"回填给 ask_user 的回答正文；提问带 options 时建议原样填入其中一项"`
+	WorkspacePath string `json:"workspacePath,omitempty" jsonschema:"目标工作区路径，省略沿用当前工作区；跨项目时规划、提交与回收使用同一目标"`
+	RunID         string `json:"runId" jsonschema:"运行中 self 任务的 runId"`
+	RequestID     string `json:"requestId" jsonschema:"待回答的提问请求标识，取自 task_wait/task_get 返回的 pending[].health.question.requestId"`
+	Answer        string `json:"answer" jsonschema:"回填给 ask_user 的回答正文；提问带 options 时建议原样填入其中一项"`
 }
 
 type logWatchInput struct {
-	Path     string `json:"path,omitempty" jsonschema:"待独立观察的日志文件路径（相对当前工作区或绝对路径），与 streamId 至少提供一个"`
+	Path     string `json:"path,omitempty" jsonschema:"待独立观察的日志文件路径（相对目标工作区或绝对路径），与 streamId 至少提供一个"`
 	StreamID string `json:"streamId,omitempty" jsonschema:"已有独立观察流 streamId，用于续读增量日志行，与 path 至少提供一个"`
 	Format   string `json:"format,omitempty" jsonschema:"日志格式：auto、codex、claude、agy、agy-wsl、kimi、myagent、plain 或 raw，省略按 auto 处理"`
 	Title    string `json:"title,omitempty" jsonschema:"展示标题，省略取文件名"`
@@ -220,23 +231,25 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_plan",
-		Description: "制作任务清单时批量选型并保存服务端决定，不下发。提交 listId 与 tasks（每项 taskId、facts），独立任务仅用 requestId 和 facts。返回模型与完整坐标，重复请求复用计划。",
+		Description: "workspacePath 可指定其他项目，省略时使用当前工作区。制作任务清单时批量选型并保存服务端决定，不下发。提交 listId 与 tasks（每项 taskId、facts），独立任务用 requestId 和 facts。用户明确指派时在对应项增加 userAssignment（model 为目录档位名，instruction 为用户指令依据），优先于自动评分和旧计划。主 Agent 可用 agentAssignment（model 和 reason）调整自动推荐，不能覆盖用户指派。返回模型与完整坐标。",
 	}, func(ctx context.Context, in api.TaskPlanParams) (any, error) {
-		in.WorkspacePath = workspace
+		in.WorkspacePath = taskWorkspace(workspace, in.WorkspacePath)
 		return rpc.Call(ctx, c, api.TaskPlan, in)
 	})
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_submit",
-		Description: "向当前绑定工作区下发任务，返回含 runId、requestId、reused 与服务端实际选中模型（tier、decision、selectionMode、decisionReason）的结构化记录。自动委派已收回指定模型权限：只能传任务事实 facts、委派快照 delegation 与追踪标识（taskUid、taskKind、taskId、parentRunId、listId/sliceId、requestId），执行器与模型档位由服务端按选型策略统一决定。prompt 与 promptFile 二选一（原样传递）；可选 title、scratchpad、timeoutSec、resultMode/resultSchema、metadata；提供 requestId 可在断线后取回同一运行而不重投；waitTimeoutSec 为 0 或省略时提交即返回，大于 0 时提交后限时等待并在 timedOut 中标明是否超时。旧客户端的 executor、tier、modelSource、modelId、reasoning、coord 一律报迁移错误，请改用 facts 与 delegation。",
+		Description: "向目标工作区下发任务，返回含 runId、requestId、reused 与服务端实际选中模型（tier、decision、selectionMode、decisionReason）的结构化记录。可不经规划直接下发。用户明确指派用 userAssignment（model、instruction），主 Agent 调整推荐用 agentAssignment（model、reason），用户指派始终优先。可传任务事实 facts、委派快照 delegation 与追踪标识（taskUid、taskKind、taskId、parentRunId、listId/sliceId、requestId），未指派时由服务端自动选型。prompt 与 promptFile 二选一（原样传递）；可选 title、scratchpad、timeoutSec、resultMode/resultSchema、metadata；提供 requestId 可在断线后取回同一运行而不重投；waitTimeoutSec 为 0 或省略时提交即返回，大于 0 时提交后限时等待并在 timedOut 中标明是否超时。旧客户端的 executor、tier、modelSource、modelId、reasoning、coord 一律报迁移错误，请改用 facts 与 delegation。",
 	}, func(ctx context.Context, in taskSubmitInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		return handleTaskSubmit(ctx, c, workspace, in)
 	})
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_decision",
-		Description: "按 runId 查询当前绑定工作区内一次运行的选型决策证据：服务端实际选中的执行器与档位、模型族与版本、选型理由、策略版本、候选评估与当前有效评价。跨会话或跨工作区查询被拒绝。",
+		Description: "按 runId 查询目标工作区内一次运行的选型决策证据：服务端实际选中的执行器与档位、模型族与版本、选型理由、策略版本、候选评估与当前有效评价。workspacePath 须与任务目标一致。",
 	}, func(ctx context.Context, in taskDecisionInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		runID := strings.TrimSpace(in.RunID)
 		if runID == "" {
 			return nil, rpc.InvalidParams("runId 不能为空")
@@ -249,15 +262,17 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_review",
-		Description: "按 runId 提交当前绑定工作区内一次运行的结构化验收评价、修订或撤回，返回含 reviewId、revision、grade、reviewStatus 与 countsTowardSample 的记录。幂等键 idempotencyKey 重复提交返回既有记录且不重复加分；交付状态 deliveryStatus 与执行状态、评价状态相互独立；责任归因 responsibility 与补救动作 remediation 决定等级推导与是否计入模型能力样本（无补救且明确直接验收通过时可省略 responsibility，明确传 unknown 不计分）；criteria 为验收条目数组、evidence 为客观验收证据对象；void 为 true 时撤回有效评价。MCP 与委派会话只能提交 main_agent 评价且不可跨会话评价原生会话任务，用户纠正请经桌面端提交。",
+		Description: "按 runId 提交目标工作区内一次运行的结构化验收评价、修订或撤回，返回含 reviewId、revision、grade、reviewStatus 与 countsTowardSample 的记录。幂等键 idempotencyKey 重复提交返回既有记录且不重复加分；交付状态 deliveryStatus 与执行状态、评价状态相互独立；责任归因 responsibility 与补救动作 remediation 决定等级推导与是否计入模型能力样本（无补救且明确直接验收通过时可省略 responsibility，明确传 unknown 不计分）；criteria 为验收条目数组、evidence 为客观验收证据对象；void 为 true 时撤回有效评价。MCP 与委派会话只能提交 main_agent 评价且不可跨会话评价原生会话任务，用户纠正请经桌面端提交。",
 	}, func(ctx context.Context, in taskReviewInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		return handleTaskReview(ctx, c, workspace, in)
 	})
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_get",
-		Description: "按 runId 查询当前绑定工作区内的任务状态与结果，includeResult 控制是否附带结果原文（默认 true）。",
+		Description: "按 runId 查询目标工作区内的任务状态与结果，includeResult 控制是否附带结果原文（默认 true）。",
 	}, func(ctx context.Context, in taskGetInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		runID := strings.TrimSpace(in.RunID)
 		if runID == "" {
 			return nil, rpc.InvalidParams("runId 不能为空")
@@ -275,8 +290,9 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_list",
-		Description: "分页列出当前绑定工作区内的任务，支持按 status、requestId 过滤以及 offset、limit 分页。",
+		Description: "分页列出目标工作区内的任务，支持按 status、requestId 过滤以及 offset、limit 分页。",
 	}, func(ctx context.Context, in taskListInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		if in.Limit < 0 || in.Limit > api.TaskMaxListLimit {
 			return nil, rpc.InvalidParams(fmt.Sprintf("limit 须在 0..%d 之间，实际为 %d", api.TaskMaxListLimit, in.Limit))
 		}
@@ -304,8 +320,9 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_wait",
-		Description: "挂起等待当前绑定工作区内的单条或多条任务（runId 或 runIds）进入终态，不阻塞其他查询或取消调用；mode 取 all（默认）或 any，timeoutSec 限时等待，includeResult 控制是否附带结果原文（默认 true）。内置活性探测：若 self 任务等待人工审批/提问、流式僵死，或外部执行器（含 agy-wsl）连续 stallTimeoutSec（默认 300 秒）无输出且进程已死或 CPU 无活跃，将提前返回 stalled=true、probeReason 与 pending[].health 诊断信息（不会自动取消目标任务）。",
+		Description: "挂起等待目标工作区内的单条或多条任务（runId 或 runIds）进入终态，不阻塞其他查询或取消调用；mode 取 all（默认）或 any，timeoutSec 限时等待，includeResult 控制是否附带结果原文（默认 true）。内置活性探测：若 self 任务等待人工审批/提问、流式僵死，或外部执行器（含 agy-wsl）连续 stallTimeoutSec（默认 300 秒）无输出且进程已死或 CPU 无活跃，将提前返回 stalled=true、probeReason 与 pending[].health 诊断信息（不会自动取消目标任务）。",
 	}, func(ctx context.Context, in taskWaitInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		if err := validateWaitBounds(in.RunID, in.RunIDs, in.Mode, in.TimeoutSec); err != nil {
 			return nil, err
 		}
@@ -339,8 +356,9 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_cancel",
-		Description: "按 runId 取消当前绑定工作区内的排队中或运行中任务，返回最新任务记录。",
+		Description: "按 runId 取消目标工作区内的排队中或运行中任务，返回最新任务记录。",
 	}, func(ctx context.Context, in taskCancelInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		runID := strings.TrimSpace(in.RunID)
 		if runID == "" {
 			return nil, rpc.InvalidParams("runId 不能为空")
@@ -353,8 +371,9 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_message",
-		Description: "向当前绑定工作区内运行中 self 任务的执行会话补充纯文本指令（content），按 runId 投递。",
+		Description: "向目标工作区内运行中 self 任务的执行会话补充纯文本指令（content），按 runId 投递。",
 	}, func(ctx context.Context, in taskMessageInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		runID := strings.TrimSpace(in.RunID)
 		if runID == "" {
 			return nil, rpc.InvalidParams("runId 不能为空")
@@ -374,8 +393,9 @@ func RegisterTools(s *mcp.Server, c *rpc.Client, workspace string) {
 
 	addValidatedTool(s, &mcp.Tool{
 		Name:        "task_answer",
-		Description: "按 requestId 直接回答当前绑定工作区内运行中 self 任务挂起的 ask_user 提问；与 task_message 不同，task_message 只投递到下一轮 Turn 的输入队列，无法唤醒正阻塞在提问卡片上的任务，task_answer 才是 ask_user 真正等待的应答通道。requestId 从 task_wait/task_get 返回的 pending[].health.question 中获取。",
+		Description: "按 requestId 直接回答目标工作区内运行中 self 任务挂起的 ask_user 提问；与 task_message 不同，task_message 只投递到下一轮 Turn 的输入队列，无法唤醒正阻塞在提问卡片上的任务，task_answer 才是 ask_user 真正等待的应答通道。requestId 从 task_wait/task_get 返回的 pending[].health.question 中获取。",
 	}, func(ctx context.Context, in taskAnswerInput) (any, error) {
+		workspace := taskWorkspace(workspace, in.WorkspacePath)
 		runID := strings.TrimSpace(in.RunID)
 		if runID == "" {
 			return nil, rpc.InvalidParams("runId 不能为空")
@@ -423,10 +443,10 @@ func addValidatedTool[In any](s *mcp.Server, tool *mcp.Tool, fn func(context.Con
 }
 
 func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in taskSubmitInput) (any, error) {
-	// 自动委派已收回指定模型权限：旧强制选型参数一律给出明确的迁移错误。
+	// 提交沿用规划结果，旧强制选型参数一律给出明确的迁移错误。
 	if legacy := legacySelectionParams(in); len(legacy) > 0 {
 		return nil, rpc.InvalidParams(fmt.Sprintf(
-			"自动委派已收回指定模型权限：不再接受 %s，请改传 facts 与 delegation，由服务端按选型策略决定执行器与档位",
+			"提交阶段不接受 %s，请使用 userAssignment 或 agentAssignment",
 			strings.Join(legacy, "、")))
 	}
 	hasPrompt := strings.TrimSpace(in.Prompt) != ""
@@ -478,24 +498,25 @@ func handleTaskSubmit(ctx context.Context, c *rpc.Client, workspace string, in t
 	}
 
 	rec, err := rpc.Call(ctx, c, api.TaskSubmit, api.TaskSubmitParams{
-		WorkspacePath: workspace,
-		RequestID:     in.RequestID,
-		Prompt:        in.Prompt,
-		PromptFile:    strings.TrimSpace(in.PromptFile),
-		Title:         strings.TrimSpace(in.Title),
-		TaskUID:       strings.TrimSpace(in.TaskUID),
-		TaskKind:      strings.TrimSpace(in.TaskKind),
-		TaskID:        strings.TrimSpace(in.TaskID),
-		ParentRunID:   strings.TrimSpace(in.ParentRunID),
-		Facts:         facts,
-		Delegation:    delegation,
-		TimeoutSec:    in.TimeoutSec,
-		ListID:        strings.TrimSpace(in.ListID),
-		SliceID:       strings.TrimSpace(in.SliceID),
-		Scratchpad:    scratchpad,
-		Metadata:      metadata,
-		ResultMode:    strings.TrimSpace(in.ResultMode),
-		ResultSchema:  resultSchema,
+		WorkspacePath:  workspace,
+		RequestID:      in.RequestID,
+		Prompt:         in.Prompt,
+		PromptFile:     strings.TrimSpace(in.PromptFile),
+		Title:          strings.TrimSpace(in.Title),
+		TaskUID:        strings.TrimSpace(in.TaskUID),
+		TaskKind:       strings.TrimSpace(in.TaskKind),
+		TaskID:         strings.TrimSpace(in.TaskID),
+		ParentRunID:    strings.TrimSpace(in.ParentRunID),
+		UserAssignment: in.UserAssignment, AgentAssignment: in.AgentAssignment,
+		Facts:        facts,
+		Delegation:   delegation,
+		TimeoutSec:   in.TimeoutSec,
+		ListID:       strings.TrimSpace(in.ListID),
+		SliceID:      strings.TrimSpace(in.SliceID),
+		Scratchpad:   scratchpad,
+		Metadata:     metadata,
+		ResultMode:   strings.TrimSpace(in.ResultMode),
+		ResultSchema: resultSchema,
 	})
 	if err != nil {
 		return nil, err
@@ -934,4 +955,16 @@ func checkJSONValueKeys(dec *json.Decoder, topLevel bool) error {
 		}
 	}
 	return nil
+}
+
+// 每次调用单独解析目标，避免并行委派到不同项目时互相改变默认工作区。
+func taskWorkspace(base, target string) string {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return base
+	}
+	if filepath.IsAbs(target) {
+		return filepath.Clean(target)
+	}
+	return filepath.Join(base, target)
 }

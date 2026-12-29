@@ -4,15 +4,18 @@ import (
 	"fmt"
 	"os/exec"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 // job 封装一个带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Windows Job Object。
-// 子进程及其全部后代进程都留在该作业内：超时、取消或句柄关闭时整棵进程树一并终止。
+// 保留根进程句柄，用于取消时核对作业外后代的父子关系。
 type job struct {
 	handle windows.Handle
+	root   windows.Handle
+	pid    uint32
 }
 
 // newJob 创建匿名作业对象并设置关闭句柄即终止全部进程的限制。
@@ -38,15 +41,15 @@ func newJob() (*job, error) {
 
 // assign 把指定进程纳入作业；进程须处于挂起状态，避免其先行派生出逃逸作业的后代进程。
 func (j *job) assign(pid uint32) error {
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		return fmt.Errorf("打开进程 %d 失败: %w", pid, err)
 	}
-	defer windows.CloseHandle(h)
-
 	if err := windows.AssignProcessToJobObject(j.handle, h); err != nil {
+		_ = windows.CloseHandle(h)
 		return fmt.Errorf("把进程 %d 纳入 Job Object 失败: %w", pid, err)
 	}
+	j.root, j.pid = h, pid
 	return nil
 }
 
@@ -55,7 +58,55 @@ func (j *job) terminate() {
 	if j == nil || j.handle == 0 {
 		return
 	}
+	// 商店版 pwsh 启动的 cmd 可能在作业终止后仍占用输出管道，取消时补收这些后代。
+	beforeSnapshot := time.Now().UnixNano()
+	lookup := processChildren()
 	_ = windows.TerminateJobObject(j.handle, 1)
+	terminateDescendants(lookup, j.pid, j.root, beforeSnapshot)
+}
+
+func processChildren() map[uint32][]uint32 {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snapshot)
+	children := make(map[uint32][]uint32)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		children[entry.ParentProcessID] = append(children[entry.ParentProcessID], entry.ProcessID)
+	}
+	return children
+}
+
+// 快照中的 PID 可能已被复用，仅处理创建时间位于父进程生命周期内的子进程。
+func terminateDescendants(tree map[uint32][]uint32, pid uint32, parent windows.Handle, beforeSnapshot int64) {
+	if len(tree[pid]) == 0 {
+		return
+	}
+	var start, end, kernel, user windows.Filetime
+	if windows.GetProcessTimes(parent, &start, &end, &kernel, &user) != nil {
+		return
+	}
+	until := beforeSnapshot
+	if end != (windows.Filetime{}) {
+		until = min(until, end.Nanoseconds())
+	}
+	children := tree[pid]
+	delete(tree, pid)
+	for _, child := range children {
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, child)
+		if err != nil {
+			continue
+		}
+		var born, exited windows.Filetime
+		if windows.GetProcessTimes(h, &born, &exited, &kernel, &user) == nil && born.Nanoseconds() >= start.Nanoseconds() && born.Nanoseconds() <= until {
+			_ = windows.TerminateProcess(h, 1)
+			terminateDescendants(tree, child, h, beforeSnapshot)
+		}
+		_ = windows.CloseHandle(h)
+	}
 }
 
 // close 关闭作业句柄；KILL_ON_JOB_CLOSE 保证此时仍存活的进程全部终止。
@@ -64,6 +115,10 @@ func (j *job) close() {
 		return
 	}
 	_ = windows.CloseHandle(j.handle)
+	if j.root != 0 {
+		_ = windows.CloseHandle(j.root)
+		j.root = 0
+	}
 	j.handle = 0
 }
 

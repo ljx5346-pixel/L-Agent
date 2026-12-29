@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -120,6 +121,20 @@ func (s *sliceService) Start(context.Context) error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		// 历史清单在轮询协程补齐，不让磁盘扫描阻塞启动与任务下发。
+		ctx := context.Background()
+		spaces, err := store.NewWorkspaceRepo(s.d.db).List(ctx)
+		if err != nil {
+			s.logger.Warn("读取历史工作区失败", "err", err)
+		}
+		for _, ws := range spaces {
+			select {
+			case <-s.stop:
+				return
+			default:
+			}
+			s.importLists(ctx, ws.Path)
+		}
 		s.poll()
 	}()
 	return nil
@@ -197,7 +212,10 @@ func (s *sliceService) list(ctx context.Context, p api.SlicesListParams) (api.Sl
 // watchWorkspace 登记一个待轮询的工作目录并记录当前清单文件快照。
 func (s *sliceService) watchWorkspace(wsPath string) {
 	s.mu.Lock()
-	s.watch[wsPath] = sliceFileSignature(wsPath)
+	// 新工作区首次轮询也要导入已存在的清单。
+	if _, ok := s.watch[wsPath]; !ok {
+		s.watch[wsPath] = nil
+	}
 	s.mu.Unlock()
 }
 
@@ -233,6 +251,7 @@ func (s *sliceService) poll() {
 			s.mu.Lock()
 			s.watch[dir] = next
 			s.mu.Unlock()
+			s.importLists(context.Background(), dir)
 			s.d.bus.Publish(api.TopicSlicesChanged, api.SlicesChangedEvent{WorkspacePath: dir})
 		}
 	}
@@ -552,8 +571,15 @@ func parseTables(lines []string) []mdTable {
 		tables []mdTable
 		cur    *mdTable
 	)
-	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		// 有些旧清单在补充任务前留有空行，仅续接同列数的任务行。
+		if line == "" && cur != nil && cur.taskDescColumn() >= 0 && i+1 < len(lines) {
+			next := strings.TrimSpace(lines[i+1])
+			if strings.HasPrefix(next, "|") && len(splitRow(next)) == len(cur.header) && !strings.Contains(next, "编号 |") {
+				continue
+			}
+		}
 		if !strings.HasPrefix(line, "|") {
 			if cur != nil {
 				tables = append(tables, *cur)
@@ -562,6 +588,16 @@ func parseTables(lines []string) []mdTable {
 			continue
 		}
 		cells := splitRow(line)
+		// 早期描述可能直接换行，仅在拼接后恢复完整列数时消费下一行。
+		if cur != nil && len(cells) < len(cur.header) && i+1 < len(lines) && !strings.HasSuffix(line, "|") {
+			next := strings.TrimSpace(lines[i+1])
+			if !strings.HasPrefix(next, "|") && strings.HasSuffix(next, "|") {
+				if joined := splitRow(line + " " + next); len(joined) == len(cur.header) {
+					cells = joined
+					i++
+				}
+			}
+		}
 		switch {
 		case cur == nil:
 			// 表格首行即表头；单元格去掉 Markdown 强调符号，便于按列名匹配。
@@ -582,11 +618,28 @@ func parseTables(lines []string) []mdTable {
 func splitRow(line string) []string {
 	inner := strings.TrimPrefix(line, "|")
 	inner = strings.TrimSuffix(inner, "|")
-	parts := strings.Split(inner, "|")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, strings.TrimSpace(p))
+	// Markdown 转义和行内代码中的竖线属于字段内容，不能让后续模型与状态列错位。
+	var out []string
+	start := 0
+	code := false
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			if i+1 < len(inner) && (inner[i+1] == '|' || inner[i+1] == '`' || inner[i+1] == '\\') {
+				i++
+			}
+		case '`':
+			if code || strings.Contains(inner[i+1:], "`") {
+				code = !code
+			}
+		case '|':
+			if !code {
+				out = append(out, strings.TrimSpace(strings.ReplaceAll(inner[start:i], "\\|", "|")))
+				start = i + 1
+			}
+		}
 	}
+	out = append(out, strings.TrimSpace(strings.ReplaceAll(inner[start:], "\\|", "|")))
 	return out
 }
 
@@ -672,4 +725,53 @@ func compressTitle(desc string) string {
 	}
 	// 省略号占 1 字，正文只保留前 sliceTitleLimit-1 字，保证标题总长不超过上限。
 	return string(runes[:sliceTitleLimit-1]) + "…"
+}
+
+func (s *sliceService) importLists(ctx context.Context, project string) {
+	if _, err := importTaskLists(ctx, s.d.db, project); err != nil {
+		s.logger.Warn("补录历史清单失败", "project", project, "err", err)
+	}
+}
+
+// 只认清单中明确标注的运行号，归属仍由数据库核验。
+var listedRunID = regexp.MustCompile("(?i)\\brunId\\s*[:：=]\\s*`?([a-z0-9_-]+)")
+
+func importTaskLists(ctx context.Context, db *store.DB, project string) (int64, error) {
+	docs, err := loadAllSliceLists(project)
+	var count int64
+	for _, doc := range docs {
+		if doc.listID == "" || len(doc.slices) == 0 {
+			continue
+		}
+		info, e := os.Stat(doc.filePath)
+		if e != nil {
+			err = e
+			continue
+		}
+		// 旧清单没有逐任务时间，优先按本地归档批次排序，缺失时使用文件修改时间。
+		at := info.ModTime()
+		const layout = "200601021504"
+		if len(doc.archiveName) >= len(layout) {
+			if t, e := time.ParseInLocation(layout, doc.archiveName[:len(layout)], time.Local); e == nil {
+				at = t
+			}
+		}
+		tasks := make([]store.ArchiveTask, 0, len(doc.slices))
+		for _, row := range doc.slices {
+			title, _, _ := strings.Cut(row.description, "<br")
+			var runIDs []string
+			for _, m := range listedRunID.FindAllStringSubmatch(row.remark, -1) {
+				runIDs = append(runIDs, m[1])
+			}
+			tasks = append(tasks, store.ArchiveTask{WorkspacePath: project, ListID: doc.listID, TaskNo: row.id,
+				Title: strings.TrimSpace(title), ListedRunIDs: runIDs, Category: row.category, Stack: row.dirStack, CreatedAt: at.UnixMilli(),
+				ListedModel: row.model, ListedStatus: row.status, ListPath: doc.filePath})
+		}
+		n, e := db.ImportTaskList(ctx, tasks)
+		if e != nil {
+			return count, e
+		}
+		count += n
+	}
+	return count, err
 }

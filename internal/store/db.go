@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,8 +65,7 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 	if err := db.backfillArchiveOnOpen(); err != nil {
-		sdb.Close()
-		return nil, err
+		slog.Warn("历史档案待下次补录", "err", err)
 	}
 	return db, nil
 }

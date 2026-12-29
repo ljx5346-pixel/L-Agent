@@ -22,10 +22,12 @@ const (
 
 // 手动选型鉴权来源取值（仅服务端写入，绝不接受请求声明授予权限）。
 const (
-	SelectionAuthNone          = ""
-	SelectionAuthUserDesktop   = "user_desktop"
-	SelectionAuthUserCLI       = "user_cli"
-	SelectionAuthPolicyDefault = "policy_default"
+	SelectionAuthAgent           = "main_agent"
+	SelectionAuthNone            = ""
+	SelectionAuthUserInstruction = "user_instruction"
+	SelectionAuthUserDesktop     = "user_desktop"
+	SelectionAuthUserCLI         = "user_cli"
+	SelectionAuthPolicyDefault   = "policy_default"
 )
 
 // 任务重要性、难度与风险等级取值。
@@ -325,7 +327,7 @@ type CandidateDecision struct {
 }
 
 // SelectionDecisionSnapshot 固化一次选型或只读模拟的完整快照。
-// Authorized 与 AuthSource 仅由服务端按真实鉴权结果填写，请求声明不得授予手动选型权限。
+// 用户指派依据由主 Agent 转述，区别于已验证的桌面连接。
 type SelectionDecisionSnapshot struct {
 	DecisionID         string              `json:"decisionId,omitempty"`
 	RunID              string              `json:"runId,omitempty"`

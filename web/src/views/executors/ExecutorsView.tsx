@@ -44,10 +44,8 @@ import {
   Dialog,
   Layers,
   Loader2,
-  Play,
   Plus,
   RefreshCw,
-  Settings,
   Square,
   Star,
   Tag,
@@ -64,8 +62,6 @@ import {
 import { COST_SOURCE_LABELS, METRIC_LABELS, SCORE_SOURCE_LABELS, costAmount, costTrace } from '../../api/selection';
 import { CLIAccountsPanel } from './CLIAccountsPanel';
 import { ModelRanks } from './ModelRanks';
-import { SelectionPolicy } from './SelectionPolicy';
-import { SelectionReplay } from './SelectionReplay';
 import './ExecutorsView.css';
 
 /** 目前只有 claude、codex 支持账号快照切换。 */
@@ -85,9 +81,7 @@ const SCORE_COLUMNS = [
 
 const EXECUTOR_TABS = [
   { id: 'list', label: '模型与档位', Icon: Layers },
-  { id: 'policy', label: '选型策略', Icon: Settings },
-  { id: 'ranking', label: '模型榜单', Icon: Star },
-  { id: 'replay', label: '选型模拟', Icon: Play },
+  { id: 'ranking', label: '模型表现', Icon: Star },
   { id: 'session', label: '管理会话', Icon: Cpu },
 ] as const;
 
@@ -308,7 +302,7 @@ export interface ExecutorsViewProps {
   onNotify?: (title: string, body: string) => void;
 }
 
-export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
+export function ExecutorsView({ onNotify }: ExecutorsViewProps) {
   const [activeTab, setActiveTab] = useState<typeof EXECUTOR_TABS[number]['id']>('list');
   const [hosts, setHosts] = useState<ExecutorHostGroup[]>([]);
   const [loading, setLoading] = useState(false);
@@ -1314,11 +1308,7 @@ export function ExecutorsView({ workspacePath, onNotify }: ExecutorsViewProps) {
             <p className="ma-executors__error" role="alert">{listError}</p>
           )}
 
-          {activeTab === 'policy' && <SelectionPolicy />}
-
           {activeTab === 'ranking' && <ModelRanks />}
-
-          {activeTab === 'replay' && <SelectionReplay workspacePath={workspacePath} />}
 
           {activeTab === 'list' && !loading && listError === '' && !allTemplates.length && (
             <div className="ma-executors__empty">

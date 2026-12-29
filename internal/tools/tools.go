@@ -54,6 +54,7 @@ type SubagentRunner func(ctx context.Context, req SubagentRequest) (string, erro
 // DispatchContext 保存内置 dispatch 工具绑定的工作区与发起会话标识，
 // 由工具上下文注入并交给服务端核对，防止请求体伪造来源或跨工作区访问。
 type DispatchContext struct {
+	TargetProject string
 	WorkspacePath string
 	SessionID     string
 }
@@ -67,6 +68,7 @@ func WithDispatchContext(ctx context.Context, dc DispatchContext) context.Contex
 	}
 	return context.WithValue(ctx, dispatchContextKey{}, DispatchContext{
 		WorkspacePath: strings.TrimSpace(dc.WorkspacePath),
+		TargetProject: strings.TrimSpace(dc.TargetProject),
 		SessionID:     strings.TrimSpace(dc.SessionID),
 	})
 }

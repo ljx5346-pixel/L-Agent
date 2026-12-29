@@ -174,13 +174,16 @@ func (s *dispatchService) selectionCatalog(ctx context.Context, profiles []store
 			templates[row.Name] = executor.TemplateFromStore(row)
 		}
 	}
-	scores, err := s.d.executors.ListScores(ctx, "")
+	tiers, err := s.d.db.ExecutionTiers(ctx)
 	if err != nil {
 		return nil, nil, mapStoreError(err)
 	}
-	availability := make(map[store.SelectionProfileKey]string, len(scores))
-	for _, score := range scores {
-		availability[store.SelectionProfileKey{TemplateName: score.TemplateName, TierName: score.TierName}] = score.Readiness
+	availability := make(map[store.SelectionProfileKey]string, len(tiers))
+	for _, tier := range tiers {
+		availability[tier.SelectionProfileKey] = tier.Readiness
+	}
+	if profiles == nil {
+		profiles = tiers
 	}
 	inputs := make([]selection.CandidateInput, 0, len(profiles))
 	for _, p := range profiles {

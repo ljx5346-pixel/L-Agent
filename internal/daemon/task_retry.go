@@ -416,15 +416,13 @@ func (s *dispatchService) retryTaskLocked(ctx context.Context, normWS string, re
 		return recordStopped(res)
 	}
 
-	// 8. 读取当前选型策略并校验策略开关、总次数、原档返工、换渠道与升档上限。
+	// 重选仍受重试次数上限约束，策略不可读时使用内置上限。
 	policy, err := s.loadCurrentSelectionPolicy(ctx)
-	if err != nil {
-		return taskRetryResult{}, false, "", err
+	if err != nil || !policy.Enabled {
+		policy = api.DefaultSelectionPolicyConfig()
 	}
-	if req.manual == nil && !policy.Enabled {
-		res.Action = api.RetryActionAbort
-		res.Stopped = true
-		res.StopReason = "自动选型策略已禁用，停止自动重选"
+	if req.manual == nil && parentFrozen.ManualOverride && cls.action != api.RetryActionReworkSameTier {
+		res.Action, res.Stopped, res.StopReason = api.RetryActionAbort, true, "用户已指定档位，不能自动换档"
 		return recordStopped(res)
 	}
 	if stopReason := checkRetryCaps(policy.Retry, lineage.Counts, cls.action); stopReason != "" {
@@ -849,25 +847,18 @@ func (s *dispatchService) selectRetryTask(
 	cls retryClassification,
 	manual *desktopChoice,
 ) (*api.SelectionDecisionSnapshot, int, []string, []string, string, error) {
-	profiles, err := s.d.db.SelectionPolicies().ListCostProfiles(ctx, policy.Version)
+	profiles, err := s.d.db.SelectionPolicies().ListCostProfiles(ctx, 0)
 	if err != nil {
-		return nil, 0, nil, nil, "", mapStoreError(err)
+		profiles = nil
 	}
 	candidates, templates, err := s.selectionCatalog(ctx, profiles, policy)
 	if err != nil {
 		return nil, 0, nil, nil, "", err
 	}
-	samples, err := s.d.db.SelectionHistory().EffectiveReviewsAt(ctx, store.SelectionSampleQuery{})
+	_, records, now, err := s.loadSelectionFeedbackAt(ctx, store.SelectionSampleQuery{})
 	if err != nil {
-		return nil, 0, nil, nil, "", mapStoreError(err)
-	}
-	now := time.Now().UnixMilli()
-	for _, sample := range samples {
-		now = max(now, sample.CreatedAt)
-	}
-	records, err := s.selectionFeedback(ctx, samples, now)
-	if err != nil {
-		return nil, 0, nil, nil, "", err
+		records = nil
+		now = time.Now().UnixMilli()
 	}
 
 	facts := retryFacts(parentFrozen, parentRec)
@@ -931,6 +922,10 @@ func (s *dispatchService) selectRetryTask(
 					return &snap, escLevel, excludeKeys, excludePools, "原档位当前不可用，无法原档返工：" + detail, nil
 				}
 				applySelectedCandidate(&snap, selected, "原档返工："+cls.detail)
+				if parentFrozen.ManualOverride {
+					snap.ManualOverride, snap.SelectionMode = true, parentFrozen.SelectionMode
+					snap.Authorized, snap.AuthSource, snap.AuthNote = parentFrozen.Authorized, parentFrozen.AuthSource, parentFrozen.AuthNote
+				}
 			} else if snap.Selected == nil {
 				return &snap, escLevel, excludeKeys, excludePools, "无合格候选可执行返工：" + snap.NoCandidateReason, nil
 			}

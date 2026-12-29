@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -472,6 +473,15 @@ func queryRunningTasks(conn *connManager) (runningTaskSummary, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), exitCheckTimeout)
 	defer cancel()
+	tasks, err := rpc.Call(ctx, c, api.WindowExitTasks, api.Empty{})
+	if err == nil {
+		return runningTaskSummary{Sessions: tasks.Sessions, Dispatches: tasks.Dispatches}, nil
+	}
+	// 新窗口可能复用尚未升级的常驻服务，旧服务只能提供全局快照。
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != api.ErrMethodNotFound {
+		return runningTaskSummary{}, err
+	}
 	snap, err := rpc.Call(ctx, c, api.StatusSnapshot, api.Empty{})
 	if err != nil {
 		return runningTaskSummary{}, err

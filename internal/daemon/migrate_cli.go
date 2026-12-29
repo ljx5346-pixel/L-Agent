@@ -26,6 +26,7 @@ const (
 )
 
 const migrateCLIUsage = `用法：myagent migrate [--preview] [--source <DSH 数据根目录>] [--contacts <通讯录文件>]
+  --task-lists <项目目录>  仅补录本项目历史任务清单
   （无参数）  执行只读幂等迁移并打印中文摘要
   --preview   只读取并列出迁移来源与预计条目数，不写库
   --source    DSH 数据根目录，缺省 ~/.dsh（仅服务未运行时的离线路径生效）
@@ -37,6 +38,7 @@ func RunMigrateCLI(args []string) int {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { fmt.Fprintln(os.Stderr, migrateCLIUsage) }
+	lists := fs.String("task-lists", "", "补录本项目历史任务清单")
 	preview := fs.Bool("preview", false, "只预览迁移来源与预计条目数，不写库")
 	sourceDir := fs.String("source", "", "DSH 数据根目录，缺省 ~/.dsh")
 	contactsFile := fs.String("contacts", "", "DSH 微信通讯录文件，缺省 ~/skills/chatbot-contacts/contacts.json")
@@ -47,6 +49,29 @@ func RunMigrateCLI(args []string) int {
 		return migrateExitInvalid
 	}
 
+	if *lists != "" {
+		if *preview || *sourceDir != "" || *contactsFile != "" || fs.NArg() != 0 {
+			return migrateExitInvalid
+		}
+		project, err := normalizeWorkspace(*lists)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		db, err := store.Open(paths.StateDB())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer db.Close()
+		n, err := importTaskLists(context.Background(), db, project)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("新增或补齐 %d 条任务档案\n", n)
+		return 0
+	}
 	opts := migrate.Options{
 		SourceDir:    strings.TrimSpace(*sourceDir),
 		ContactsFile: strings.TrimSpace(*contactsFile),

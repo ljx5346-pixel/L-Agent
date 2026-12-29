@@ -1169,3 +1169,31 @@ func derefFloat(p *float64) float64 {
 	}
 	return *p
 }
+
+// SelectAvailable 在评分无法产生推荐时优先采用能力分最高的可执行档位，同分保持目录顺序。
+func SelectAvailable(snap *api.SelectionDecisionSnapshot, inputs []CandidateInput, required []string) {
+	var best *api.CandidateDecision
+	for i := range snap.Candidates {
+		c := &snap.Candidates[i]
+		for _, in := range inputs {
+			if in.Key != c.Candidate || in.Readiness != ReadinessReady || in.RateLimited || in.ExcludedByPolicy || in.ExcludedByRetry {
+				continue
+			}
+			caps := buildNormalizedSet(in.Capabilities)
+			if !isCapSuperset(caps, buildNormalizedSet(required)) {
+				continue
+			}
+			if best == nil || c.FinalScore != nil && (best.FinalScore == nil || *c.FinalScore > *best.FinalScore) {
+				best = c
+			}
+		}
+	}
+	if best == nil {
+		return
+	}
+	snap.Selected, snap.SelectedCost = &best.Candidate, &best.Cost
+	snap.SelectedBaseScore, snap.SelectedFinalScore = best.BaseScore, best.FinalScore
+	snap.FallbackUsed = true
+	snap.Reason = "常规评分未选出模型，按可用性与必要能力选择。" + snap.NoCandidateReason
+	snap.NoCandidateReason = ""
+}

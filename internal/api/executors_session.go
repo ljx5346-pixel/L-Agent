@@ -214,8 +214,17 @@ type ExecutorAdminSessionService struct {
 	tools      *core.Registry
 	toolNames  []string
 
-	mu       sync.Mutex
-	sessions map[string]*executorAdminSession
+	mu         sync.Mutex
+	sessions   map[string]*executorAdminSession
+	lastStates map[string]executorAdminLastState
+}
+
+const maxAdminLastStates = 32
+
+type executorAdminLastState struct {
+	status string
+	tier   string
+	model  string
 }
 
 type executorAdminSession struct {
@@ -304,6 +313,7 @@ func NewExecutorAdminSessionService(deps ExecutorAdminSessionDeps) (*ExecutorAdm
 		tools:      reg,
 		toolNames:  reg.Names(),
 		sessions:   make(map[string]*executorAdminSession),
+		lastStates: make(map[string]executorAdminLastState),
 	}, nil
 }
 
@@ -420,6 +430,7 @@ func (s *ExecutorAdminSessionService) Get(_ context.Context, p ExecutorsSessionG
 		s.mu.Unlock()
 		return res, nil
 	}
+	lastState, hasLastState := s.lastStates[sessID]
 	s.mu.Unlock()
 
 	// 未常驻内存时尝试只读打开已有日志；尚未创建会话时返回空闲占位视图。
@@ -442,10 +453,22 @@ func (s *ExecutorAdminSessionService) Get(_ context.Context, p ExecutorsSessionG
 	if tier == "" {
 		tier = defaultTier
 	}
+	status := SessionStatusIdle
+	model := ""
+	if hasLastState {
+		if lastState.status != "" {
+			status = lastState.status
+		}
+		if lastState.tier != "" {
+			tier = lastState.tier
+		}
+		model = lastState.model
+	}
 	return ExecutorsSessionGetResult{
 		SessionID: sessID,
-		Status:    SessionStatusIdle,
+		Status:    status,
 		Tier:      tier,
+		Model:     model,
 		ToolNames: s.ToolNames(),
 		LastSeq:   log.LastSeq(),
 		Events:    log.Events(p.AfterSeq),
@@ -480,6 +503,7 @@ func (s *ExecutorAdminSessionService) Reset(_ context.Context, p ExecutorsSessio
 		_ = sess.log.Close()
 		delete(s.sessions, sessID)
 	}
+	delete(s.lastStates, sessID)
 	s.mu.Unlock()
 
 	logPath := filepath.Join(s.sessionDir, sessID+".jsonl")
@@ -507,6 +531,7 @@ func (s *ExecutorAdminSessionService) Close() {
 		_ = sess.log.Close()
 		delete(s.sessions, id)
 	}
+	clear(s.lastStates)
 }
 
 func (s *ExecutorAdminSessionService) ensureSessionLocked(sessID string, cfg store.Config, client llm.Client, resolved llm.ResolvedTier) (*executorAdminSession, error) {
@@ -591,7 +616,24 @@ func (s *ExecutorAdminSessionService) executeTurn(ctx context.Context, sess *exe
 	}
 	sess.running = false
 	sess.status = nextStatus
+	var logToClose *session.Log
+	if cur, ok := s.sessions[sess.id]; ok && cur == sess {
+		delete(s.sessions, sess.id)
+		logToClose = sess.log
+		if len(s.lastStates) >= maxAdminLastStates {
+			clear(s.lastStates)
+		}
+		s.lastStates[sess.id] = executorAdminLastState{
+			status: nextStatus,
+			tier:   sess.tier,
+			model:  sess.model,
+		}
+	}
 	s.mu.Unlock()
+
+	if logToClose != nil {
+		_ = logToClose.Close()
+	}
 
 	return res, err
 }

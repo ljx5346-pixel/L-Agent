@@ -207,7 +207,9 @@ func (r TaskReview) Candidate() ReviewCandidate {
 
 // TaskReviewInput 是提交一次验收评价、修订、纠正或撤回的入参。
 type TaskReviewInput struct {
-	RunID string
+	// 后台延迟补写在本事务内检查全部历史，撤销过的评价也不得复活。
+	OnlyIfUnreviewed bool
+	RunID            string
 	// WorkspacePath 可选；提供时校验该运行确实归属此工作目录。
 	WorkspacePath string
 	// IdempotencyKey 是幂等键，同工作区同键重复提交返回既有记录且不增样本。
@@ -466,6 +468,15 @@ func (r *taskReviewRepo) Submit(ctx context.Context, in TaskReviewInput) (TaskRe
 	current, hasCurrent, err := effectiveReviewTx(ctx, tx, in.RunID)
 	if err != nil {
 		return TaskReview{}, false, err
+	}
+	if in.OnlyIfUnreviewed {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM task_reviews WHERE run_id=?)", in.RunID).Scan(&exists); err != nil {
+			return TaskReview{}, false, err
+		}
+		if exists {
+			return current, false, nil
+		}
 	}
 	// 纠正目标必须属于同一运行，避免跨运行改写历史。
 	if id := strings.TrimSpace(in.CorrectsReviewID); id != "" {

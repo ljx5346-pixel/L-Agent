@@ -141,6 +141,27 @@ func resumeMainThread(pid uint32) error {
 	}
 }
 
+// hideWindowFromTaskbarCB 是 EnumWindows 的包级回调单例，避免每次调用
+// syscall.NewCallback 永久占用 Go Windows 运行时固定 2000 槽位的全局回调表。
+var hideWindowFromTaskbarCB = syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+	target := uint32(lparam)
+	if target == 0 {
+		return 1
+	}
+	var wpid uint32
+	_, _, _ = procGetWindowThreadProcessID.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
+	if wpid != target {
+		return 1
+	}
+	before, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+	if before == 0 {
+		return 1
+	}
+	next := (before | wsExToolWindow | wsExNoActivate) &^ wsExAppWindow
+	_, _, _ = procSetWindowLongPtrW.Call(hwnd, gwlExStyle, next)
+	return 1
+})
+
 // hideWindowFromTaskbar 为指定 PID 的顶级窗口加上 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
 // 并移除 WS_EX_APPWINDOW，避免后台隐身会话在 Windows 任务栏闪烁。
 // 属于尽力而为的体验优化，失败时静默忽略。
@@ -148,20 +169,5 @@ func hideWindowFromTaskbar(pid int) {
 	if pid <= 0 {
 		return
 	}
-	target := uint32(pid)
-	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
-		var wpid uint32
-		_, _, _ = procGetWindowThreadProcessID.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
-		if wpid != target {
-			return 1
-		}
-		before, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
-		if before == 0 {
-			return 1
-		}
-		next := (before | wsExToolWindow | wsExNoActivate) &^ wsExAppWindow
-		_, _, _ = procSetWindowLongPtrW.Call(hwnd, gwlExStyle, next)
-		return 1
-	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
+	_, _, _ = procEnumWindows.Call(hideWindowFromTaskbarCB, uintptr(uint32(pid)))
 }

@@ -401,10 +401,10 @@ function SnapshotSummaryCard({
                 <div className="ma-sel__inline-tags">
                   {snapshot.selectionMode && (
                     <Tag variant={snapshot.selectionMode === 'manual' ? 'warn' : 'accent'}>
-                      {SELECTION_MODE_LABELS[snapshot.selectionMode]}
+                      {snapshot.authSource === 'main_agent' ? '主 Agent 指派' : SELECTION_MODE_LABELS[snapshot.selectionMode]}
                     </Tag>
                   )}
-                  {snapshot.manualOverride && <Tag variant="warn">人工例外</Tag>}
+                  {snapshot.manualOverride && snapshot.authSource !== 'main_agent' && <Tag>用户指定</Tag>}
                   {snapshot.escalated && <Tag variant="warn">已升档</Tag>}
                   {snapshot.fallbackUsed && <Tag variant="warn">已兜底</Tag>}
                   {snapshot.policyVersion ? <Tag>策略 v{snapshot.policyVersion}</Tag> : null}

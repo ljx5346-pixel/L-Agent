@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ljx5346-pixel/L-Agent/internal/api"
 	"github.com/ljx5346-pixel/L-Agent/internal/logwatch"
@@ -23,6 +24,14 @@ const (
 	defaultTailLimit = 500
 	// streamIDPrefix 是日志跟随流标识的前缀，后接自增序号。
 	streamIDPrefix = "log-"
+	// maxRetainedFinishedStreams 是内存中最多保留的已完成托管日志流数量，超限时按最久未访问淘汰。
+	maxRetainedFinishedStreams = 32
+	// finishedDetachedIdleTTL 是已结束且已解除观察的托管流在 detached 表中的最大保留时长。
+	finishedDetachedIdleTTL = 15 * time.Minute
+	// implicitStreamIdleTTL 是由 task.logs.tail 隐式打开的非托管文件流的最大空闲时长。
+	implicitStreamIdleTTL = 10 * time.Minute
+	// logwatchReapInterval 是后台清理过期/空闲日志流的巡检周期。
+	logwatchReapInterval = 2 * time.Minute
 )
 
 // logStream 是一条日志跟随流：元数据 + 底层跟随器。
@@ -31,12 +40,47 @@ type logStream struct {
 	// seq 是登记顺序，用于 logwatch.list 的稳定排序。
 	seq uint64
 	f   *logwatch.Follower
-	// managed 表示该流由托管运行经 openPush 登记，关闭订阅不销毁流本体，以便重新查看。
+	// managed 表示该流由托管运行经 openPush 登记，运行中关闭订阅不销毁流本体，以便重新查看。
 	managed bool
 
-	mu      sync.Mutex
-	meta    api.LogStreamMeta
-	nextSeq int64
+	mu         sync.Mutex
+	meta       api.LogStreamMeta
+	nextSeq    int64
+	finished   bool
+	implicit   bool
+	lastAccess time.Time
+}
+
+func (st *logStream) touch() {
+	st.mu.Lock()
+	st.lastAccess = time.Now()
+	st.mu.Unlock()
+}
+
+func (st *logStream) markFinished() {
+	st.mu.Lock()
+	st.finished = true
+	st.lastAccess = time.Now()
+	st.mu.Unlock()
+}
+
+func (st *logStream) isFinished() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.finished
+}
+
+func (st *logStream) setImplicit() {
+	st.mu.Lock()
+	st.implicit = true
+	st.lastAccess = time.Now()
+	st.mu.Unlock()
+}
+
+func (st *logStream) accessState() (finished, implicit bool, lastAccess time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.finished, st.implicit, st.lastAccess
 }
 
 // setStatus 更新流的跟随状态。
@@ -100,6 +144,7 @@ type logwatchService struct {
 	detached map[string]*logStream
 	nextSeq  uint64
 	stopped  bool
+	stopCh   chan struct{}
 }
 
 // newLogwatchService 创建日志跟随服务。
@@ -110,12 +155,16 @@ func newLogwatchService(d *deps) *logwatchService {
 		streams:  make(map[string]*logStream),
 		byRun:    make(map[string]string),
 		detached: make(map[string]*logStream),
+		stopCh:   make(chan struct{}),
 	}
 }
 
 func (*logwatchService) Name() string { return "logwatch" }
 
-func (*logwatchService) Start(context.Context) error { return nil }
+func (s *logwatchService) Start(ctx context.Context) error {
+	go s.reapLoop(ctx)
+	return nil
+}
 
 // Stop 关闭全部跟随器，防止后台轮询协程泄漏。
 func (s *logwatchService) Stop(context.Context) error {
@@ -125,6 +174,9 @@ func (s *logwatchService) Stop(context.Context) error {
 		return nil
 	}
 	s.stopped = true
+	if s.stopCh != nil {
+		close(s.stopCh)
+	}
 	streams := make([]*logStream, 0, len(s.streams))
 	for _, stream := range s.streams {
 		streams = append(streams, stream)
@@ -424,8 +476,116 @@ func (s *logwatchService) closeStream(streamID string) {
 	}
 }
 
+// markRunFinished 标记指定下发运行的托管日志流已结束，并在超出保留上限时淘汰最久未访问的已完成流。
+func (s *logwatchService) markRunFinished(runID string) {
+	id, ok := s.lookupByRun(runID)
+	if !ok {
+		return
+	}
+	if stream := s.lookupStream(id); stream != nil {
+		stream.markFinished()
+	}
+	s.reapStreams(time.Now())
+}
+
+func (s *logwatchService) reapLoop(ctx context.Context) {
+	ticker := time.NewTicker(logwatchReapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stopCh:
+			return
+		case now := <-ticker.C:
+			s.reapStreams(now)
+		}
+	}
+}
+
+// reapStreams 回收空闲超时的隐式跟随流、过期的已完成 detached 托管流以及超出上限的已完成流。
+func (s *logwatchService) reapStreams(now time.Time) {
+	type finishedCandidate struct {
+		id         string
+		stream     *logStream
+		inDetached bool
+		lastAccess time.Time
+	}
+
+	var toClose []*logStream
+	var finishedList []finishedCandidate
+
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	removeLocked := func(id string, st *logStream, inDetached bool) {
+		if inDetached {
+			delete(s.detached, id)
+		} else {
+			delete(s.streams, id)
+		}
+		if runID := st.runID(); runID != "" && s.byRun[runID] == id {
+			delete(s.byRun, runID)
+		}
+		toClose = append(toClose, st)
+	}
+
+	for id, st := range s.detached {
+		fin, _, last := st.accessState()
+		if fin && !last.IsZero() && now.Sub(last) >= finishedDetachedIdleTTL {
+			removeLocked(id, st, true)
+			continue
+		}
+		if fin {
+			finishedList = append(finishedList, finishedCandidate{id: id, stream: st, inDetached: true, lastAccess: last})
+		}
+	}
+	for id, st := range s.streams {
+		fin, imp, last := st.accessState()
+		if imp && !st.managed && !last.IsZero() && now.Sub(last) >= implicitStreamIdleTTL {
+			removeLocked(id, st, false)
+			continue
+		}
+		if st.managed && fin {
+			finishedList = append(finishedList, finishedCandidate{id: id, stream: st, inDetached: false, lastAccess: last})
+		}
+	}
+
+	if len(finishedList) > maxRetainedFinishedStreams {
+		// 优先淘汰 detached 中更久未访问的已完成流，其次淘汰活动表中最久未访问的已完成流。
+		slices.SortFunc(finishedList, func(a, b finishedCandidate) int {
+			if a.inDetached != b.inDetached {
+				if a.inDetached {
+					return -1
+				}
+				return 1
+			}
+			if a.lastAccess.Before(b.lastAccess) {
+				return -1
+			}
+			if a.lastAccess.After(b.lastAccess) {
+				return 1
+			}
+			return 0
+		})
+		excess := len(finishedList) - maxRetainedFinishedStreams
+		for i := 0; i < excess; i++ {
+			c := finishedList[i]
+			removeLocked(c.id, c.stream, c.inDetached)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, st := range toClose {
+		st.f.Close()
+	}
+}
+
 // close 实现 logwatch.close，流不存在时返回 -32031。
-// 托管流只解除观察，不关闭跟随器，任务继续运行且可重新查看。
+// 运行中的托管流只解除观察，不关闭跟随器，任务继续运行且可重新查看；
+// 已结束的托管流在客户端显式关闭时直接销毁释放内存。
 func (s *logwatchService) close(streamID string) error {
 	id := strings.TrimSpace(streamID)
 	if id == "" {
@@ -433,8 +593,8 @@ func (s *logwatchService) close(streamID string) error {
 	}
 	s.mu.Lock()
 	stream, ok := s.streams[id]
-	managed := ok && stream.managed
-	if managed {
+	keepDetached := ok && stream.managed && !stream.isFinished()
+	if keepDetached {
 		delete(s.streams, id)
 		s.detached[id] = stream
 	} else if ok {
@@ -449,7 +609,7 @@ func (s *logwatchService) close(streamID string) error {
 	if !ok {
 		return logwatchNotFound(id)
 	}
-	if managed {
+	if keepDetached {
 		return nil
 	}
 	stream.f.Close()
@@ -515,6 +675,7 @@ func (s *logwatchService) tail(p api.LogwatchTailParams) (api.LogwatchTailResult
 	if stream == nil {
 		return api.LogwatchTailResult{}, logwatchNotFound(id)
 	}
+	stream.touch()
 
 	return logTailPage(stream.f, p.AfterSeq, p.Limit)
 }

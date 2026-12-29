@@ -38,23 +38,26 @@ const (
 
 const dispatchCLIUsage = `用法：
   myagent dispatch plan --project <项目根> [--input <任务规划JSON文件，默认标准输入>]
-  myagent dispatch --list <清单编号> --slice <切片编号> --project <项目根> --scratchpad <目录> --prompt-file <文件> [--facts <文件>] [--delegation <文件>] [--title <标题>] [--timeout <秒>]
+  myagent dispatch (--list <清单编号> --slice <切片编号> | --request-id <独立任务请求键>) --project <项目根> --scratchpad <目录> --prompt-file <文件> [--user-model <档位> --instruction <指令> | --agent-model <档位> --reason <理由>] [--facts <文件>] [--delegation <文件>] [--title <标题>] [--timeout <秒>]
   myagent dispatch wait [--project <工作目录>] [--mode all|any] [--timeout <秒>] [--no-result] [--run-id <runId> ...] [runId ...]
   myagent dispatch decision --run-id <runId>
   myagent dispatch review --run-id <runId> --review-file <文件> [--idempotency-key <键>]`
 
 // dispatchCLIParams 是校验并归一化后的下发参数，字段与表 5-2 一一对应。
-// 自动委派已收回指定模型权限：不再携带档位，只带任务事实与委派快照。
+// 有指派时按名称解析目录档位，省略时沿用规划或自动选择。
 type dispatchCLIParams struct {
-	listID     string
-	sliceID    string
-	project    string
-	scratchpad string
-	promptFile string
-	factsFile  string
-	delegFile  string
-	title      string
-	timeoutSec int
+	userAssignment  *api.UserAssignment
+	agentAssignment *api.AgentAssignment
+	requestID       string
+	listID          string
+	sliceID         string
+	project         string
+	scratchpad      string
+	promptFile      string
+	factsFile       string
+	delegFile       string
+	title           string
+	timeoutSec      int
 }
 
 // dispatchCLISummary 是成功时 stdout 的唯一一行，固定 5 个字段。
@@ -78,18 +81,20 @@ func (e dispatchElapsed) MarshalJSON() ([]byte, error) {
 // dispatchFlagValues 保存命令行原始取值，由 resolve 完成必填校验与路径归一化。
 // tier、executor、coord 仅用于识别旧脚本并给出迁移提示，不再参与选型。
 type dispatchFlagValues struct {
-	tier       string
-	executor   string
-	coord      string
-	listID     string
-	sliceID    string
-	project    string
-	scratchpad string
-	promptFile string
-	factsFile  string
-	delegFile  string
-	title      string
-	timeoutSec int
+	userModel, agentModel, instruction, reason string
+	tier                                       string
+	executor                                   string
+	coord                                      string
+	requestID                                  string
+	listID                                     string
+	sliceID                                    string
+	project                                    string
+	scratchpad                                 string
+	promptFile                                 string
+	factsFile                                  string
+	delegFile                                  string
+	title                                      string
+	timeoutSec                                 int
 }
 
 // RunDispatchCLI 处理 dispatch 子命令及其后参数，返回进程退出码。
@@ -130,14 +135,19 @@ func newDispatchFlagSet() (*flag.FlagSet, *dispatchFlagValues) {
 	fs := flag.NewFlagSet("dispatch", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { fmt.Fprintln(os.Stderr, dispatchCLIUsage) }
-	fs.StringVar(&values.tier, "tier", "", "已废弃：自动委派已收回指定档位权限，传入即报迁移错误")
-	fs.StringVar(&values.executor, "executor", "", "已废弃：自动委派已收回指定执行器权限，传入即报迁移错误")
-	fs.StringVar(&values.coord, "coord", "", "已废弃：自动委派已收回指定执行坐标权限，传入即报迁移错误")
+	fs.StringVar(&values.tier, "tier", "", "已废弃：请使用 --user-model 或 --agent-model")
+	fs.StringVar(&values.executor, "executor", "", "已废弃：请使用 --user-model 或 --agent-model")
+	fs.StringVar(&values.coord, "coord", "", "已废弃：请使用 --user-model 或 --agent-model")
+	fs.StringVar(&values.requestID, "request-id", "", "幂等请求键，独立任务沿用规划时的请求键")
 	fs.StringVar(&values.listID, "list", "", "切片清单编号")
 	fs.StringVar(&values.sliceID, "slice", "", "切片编号")
 	fs.StringVar(&values.project, "project", "", "项目根绝对路径")
 	fs.StringVar(&values.scratchpad, "scratchpad", "", "日志与结果落盘目录")
 	fs.StringVar(&values.promptFile, "prompt-file", "", "下发 prompt 文件")
+	fs.StringVar(&values.userModel, "user-model", "", "用户明确指定的目录档位")
+	fs.StringVar(&values.instruction, "instruction", "", "用户指令依据")
+	fs.StringVar(&values.agentModel, "agent-model", "", "主 Agent 指定的目录档位")
+	fs.StringVar(&values.reason, "reason", "", "主 Agent 调整推荐的理由")
 	fs.StringVar(&values.factsFile, "facts", "", "任务事实 JSON 文件（相对项目根或绝对路径）")
 	fs.StringVar(&values.delegFile, "delegation", "", "委派快照 JSON 文件（相对项目根或绝对路径）")
 	fs.StringVar(&values.title, "title", "", "任务标题，留空取切片清单中的切片描述")
@@ -157,11 +167,18 @@ func (v *dispatchFlagValues) resolve() (dispatchCLIParams, error) {
 		}
 	}
 	if len(legacy) > 0 {
-		return dispatchCLIParams{}, fmt.Errorf("自动委派已收回指定模型权限：不再接受 %s，请改用 --facts 与 --delegation，由服务端按选型策略决定执行器与档位", strings.Join(legacy, "、"))
+		return dispatchCLIParams{}, fmt.Errorf("提交阶段不接受 %s，请使用 --user-model 或 --agent-model", strings.Join(legacy, "、"))
+	}
+	id := strings.TrimSpace(v.requestID)
+	if id != "" {
+		if err := validateRequestID(id); err != nil {
+			return dispatchCLIParams{}, err
+		}
+	}
+	if (strings.TrimSpace(v.listID) == "") != (strings.TrimSpace(v.sliceID) == "") || (id == "" && strings.TrimSpace(v.listID) == "") {
+		return dispatchCLIParams{}, fmt.Errorf("请同时提供 --list 和 --slice，独立任务请提供 --request-id")
 	}
 	required := []struct{ name, value string }{
-		{"--list", v.listID},
-		{"--slice", v.sliceID},
 		{"--project", v.project},
 		{"--scratchpad", v.scratchpad},
 		{"--prompt-file", v.promptFile},
@@ -207,7 +224,17 @@ func (v *dispatchFlagValues) resolve() (dispatchCLIParams, error) {
 		return dispatchCLIParams{}, delegErr
 	}
 
+	var user *api.UserAssignment
+	var agent *api.AgentAssignment
+	if v.userModel != "" || v.instruction != "" {
+		user = &api.UserAssignment{Model: v.userModel, Instruction: v.instruction}
+	}
+	if v.agentModel != "" || v.reason != "" {
+		agent = &api.AgentAssignment{Model: v.agentModel, Reason: v.reason}
+	}
 	return dispatchCLIParams{
+		userAssignment: user, agentAssignment: agent,
+		requestID:  id,
 		listID:     strings.TrimSpace(v.listID),
 		sliceID:    strings.TrimSpace(v.sliceID),
 		project:    project,
@@ -283,7 +310,7 @@ func subscribeDispatchFinished(c *rpc.Client) error {
 }
 
 // submitDispatch 提交一条下发，返回运行中的下发记录。
-// 自动委派不再传档位与坐标，只传任务事实与委派快照，由服务端按策略选型。
+// 指派只携带档位和依据，服务端负责解析。
 func submitDispatch(c *rpc.Client, p dispatchCLIParams) (api.DispatchRecord, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dispatchCLIRPCTimeout)
 	defer cancel()
@@ -296,13 +323,15 @@ func submitDispatch(c *rpc.Client, p dispatchCLIParams) (api.DispatchRecord, err
 		return api.DispatchRecord{}, err
 	}
 	return rpc.Call(ctx, c, api.DispatchSubmit, api.DispatchSubmitParams{
-		ListID:     p.listID,
-		SliceID:    p.sliceID,
-		Project:    p.project,
-		Scratchpad: p.scratchpad,
-		PromptFile: p.promptFile,
-		Title:      p.title,
-		TimeoutSec: p.timeoutSec,
+		RequestID:      p.requestID,
+		ListID:         p.listID,
+		SliceID:        p.sliceID,
+		Project:        p.project,
+		Scratchpad:     p.scratchpad,
+		PromptFile:     p.promptFile,
+		Title:          p.title,
+		TimeoutSec:     p.timeoutSec,
+		UserAssignment: p.userAssignment, AgentAssignment: p.agentAssignment,
 		Facts:      facts,
 		Delegation: delegation,
 	})

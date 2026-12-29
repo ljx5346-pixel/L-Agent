@@ -1557,6 +1557,7 @@ export interface SelectionPolicySaveParams {
 }
 
 export interface SelectionArchiveListParams {
+  listOnly?: boolean;
   /** 省略时检索全部项目。 */
   workspacePath?: string;
   category?: string;
@@ -1573,6 +1574,11 @@ export interface SelectionArchiveListParams {
 }
 
 export interface SelectionArchiveItem {
+  latestStatus?: string;
+  latestTier?: string;
+  listedModel?: string;
+  listedStatus?: string;
+  listPath?: string;
   taskUid: string;
   workspacePath?: string;
   listId?: string;

@@ -142,6 +142,7 @@ func (t *grepTool) Parameters() json.RawMessage {
   "type": "object",
   "properties": {
     "pattern": { "type": "string", "description": "Go 正则表达式" },
+    "encoding": ` + textEncodingSchema + `,
     "path": { "type": "string", "description": "搜索的文件或目录，默认工作目录" },
     "glob": { "type": "string", "description": "只搜索匹配该 glob 模式的文件" },
     "case_insensitive": { "type": "boolean", "description": "忽略大小写" },
@@ -155,6 +156,7 @@ func (t *grepTool) Parameters() json.RawMessage {
 func (t *grepTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
 	var args struct {
 		Pattern         string `json:"pattern"`
+		Encoding        string `json:"encoding"`
 		Path            string `json:"path"`
 		Glob            string `json:"glob"`
 		CaseInsensitive bool   `json:"case_insensitive"`
@@ -165,6 +167,9 @@ func (t *grepTool) Execute(_ context.Context, raw json.RawMessage) (string, erro
 		return "", err
 	}
 	if err := requireText("pattern", args.Pattern); err != nil {
+		return "", err
+	}
+	if err := validateEncoding(args.Encoding); err != nil {
 		return "", err
 	}
 	if args.ContextLines < 0 {
@@ -216,7 +221,7 @@ func (t *grepTool) Execute(_ context.Context, raw json.RawMessage) (string, erro
 			}
 		}
 		scanned++
-		n, scanErr := grepFile(&out, path, re, args.ContextLines, args.MaxMatches-total)
+		n, scanErr := grepFile(&out, path, re, args.ContextLines, args.MaxMatches-total, args.Encoding)
 		total += n
 		return scanErr
 	}
@@ -256,7 +261,7 @@ func (t *grepTool) Execute(_ context.Context, raw json.RawMessage) (string, erro
 }
 
 // grepFile 扫描单个文件并把命中行及其上下文写入 out，返回命中条数。
-func grepFile(out *strings.Builder, path string, re *regexp.Regexp, contextLines, budget int) (int, error) {
+func grepFile(out *strings.Builder, path string, re *regexp.Regexp, contextLines, budget int, encoding string) (int, error) {
 	if budget <= 0 {
 		return 0, nil
 	}
@@ -266,12 +271,8 @@ func grepFile(out *strings.Builder, path string, re *regexp.Regexp, contextLines
 	}
 	defer f.Close()
 
-	head := make([]byte, binarySniffBytes)
-	n, _ := f.Read(head)
-	if isBinary(head[:n]) {
-		return 0, nil
-	}
-	if _, err := f.Seek(0, 0); err != nil {
+	reader, err := textReader(f, encoding)
+	if err != nil {
 		return 0, nil
 	}
 
@@ -281,10 +282,13 @@ func grepFile(out *strings.Builder, path string, re *regexp.Regexp, contextLines
 		lineNo   int
 	)
 	// 单行上限放宽到 4 MiB，避免超长日志行导致整次扫描失败。
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
+		line, err := reader.decode(scanner.Bytes())
+		if err != nil {
+			return 0, nil
+		}
 		if re.MatchString(line) {
 			matchIdx = append(matchIdx, lineNo)
 			if len(matchIdx) >= budget {

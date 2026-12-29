@@ -392,11 +392,11 @@ export function DesignView({
 
   useEffect(() => {
     const workspace = workspacePath;
-    const currentLease = leaseRef.current;
-    leaseRef.current = '';
     return () => {
-      if (currentLease !== '' && workspace !== '') {
-        void releaseLease(workspace, currentLease);
+      const activeLease = leaseRef.current;
+      leaseRef.current = '';
+      if (activeLease !== '' && workspace !== '') {
+        void releaseLease(workspace, activeLease);
       }
     };
   }, [workspacePath, releaseLease]);

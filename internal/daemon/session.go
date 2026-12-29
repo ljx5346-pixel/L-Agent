@@ -41,8 +41,9 @@ import (
 const baseSystemPrompt = `你是 MyAgent，一个运行在本机 Windows 上的通用编程 Agent。
 工作目录由会话配置给出，工具中的相对路径以该目录为基准。
 工具使用约定：
+- 读取文件优先用 read，搜索文件内容优先用 grep，按路径模式查找文件优先用 glob；
 - 修改文件前先用 read 确认现状，优先用 edit 精确替换，避免整份覆盖；
-- shell 命令默认在 PowerShell 中执行，耗时较长的命令先说明预期耗时；
+- 构建、运行程序或组合命令用 shell，通常省略解释器参数，由工具优先选择 pwsh，耗时较长的命令先说明预期耗时；
 - 需要用户决策时使用 ask_user，不要自行假定；
 - 多步任务用 todo 维护进度，完成后同步更新。
 硬性禁止：不得连接远程服务器、不得执行部署或发布脚本、不得改写 git 历史——这些操作只能由主 Agent 实施。`
@@ -85,8 +86,9 @@ type sessionRun struct {
 	// 只有下发服务启动的实例持有任务，手动续聊不能继承先前的取消权限。
 	dispatch *dispatchRun
 	// 并行工具可能同时提问和审批，按同一顺序读取挂起集合并发布状态。
-	waitMu sync.Mutex
-	id     string
+	waitMu        sync.Mutex
+	id            string
+	workspacePath string
 	// owner 是任务分流的占用持有者（任务身份），收尾释放占用时用它；
 	// 非下发会话为空串，不参与分流也不释放。
 	owner  string
@@ -1897,15 +1899,16 @@ func (s *sessionService) beginRun(parent context.Context, row store.Session, pol
 	}
 	runCtx, cancel := context.WithCancel(parent)
 	run := &sessionRun{
-		dispatch:  dispatch,
-		id:        row.ID,
-		owner:     leaseOwnerOf(row),
-		ctx:       runCtx,
-		cancel:    cancel,
-		startedAt: time.Now(),
-		policy:    policy,
-		approvals: make(map[string]*pendingApproval),
-		questions: make(map[string]*pendingQuestion),
+		workspacePath: row.WorkspacePath,
+		dispatch:      dispatch,
+		id:            row.ID,
+		owner:         leaseOwnerOf(row),
+		ctx:           runCtx,
+		cancel:        cancel,
+		startedAt:     time.Now(),
+		policy:        policy,
+		approvals:     make(map[string]*pendingApproval),
+		questions:     make(map[string]*pendingQuestion),
 	}
 	// 计数器在登记运行的同一把锁内计入，Stop 的等待因此不会漏掉刚登记的 Turn。
 	s.wg.Add(1)
@@ -2283,6 +2286,12 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 
 	hooks := core.NewHookChain()
 	designTracker.attachPreApprovalHooks(hooks)
+	// PolicyBypass 会话（如 dispatch 执行器/子代理临时会话）不需要跨轮审批记忆，
+	// 避免在 s.approvals 中随下发次数无限累积条目。
+	var mem *approval.Memory
+	if run.policy != approval.PolicyBypass {
+		mem = s.approvalMemory(row.ID)
+	}
 	approver, err := approval.New(approval.Options{
 		Policy:        run.policy,
 		Mode:          row.Mode,
@@ -2290,7 +2299,7 @@ func (s *sessionService) newRunner(run *sessionRun, row store.Session, log *sess
 		ShellPrefixes: cfg.Approval.Allowlist.ShellPrefixes,
 		Slice:         approvalSlice(row),
 		Roots:         approvalRoots(row, loader),
-		Memory:        s.approvalMemory(row.ID),
+		Memory:        mem,
 		Prompter: approval.PrompterFunc(func(ctx context.Context, req approval.Request) (string, error) {
 			return s.promptApproval(ctx, run, log, req)
 		}),

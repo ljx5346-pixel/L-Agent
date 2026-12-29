@@ -360,6 +360,22 @@ func (s *Server) addConn(c *Conn) bool {
 	return true
 }
 
+// HasOtherClient 与断连回调使用相同的客户端分类，尚未选择工作区的桌面也算在线。
+func (s *Server) HasOtherClient(c *Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hasOtherClientLocked(c, c.ClientInfo().Client)
+}
+
+func (s *Server) hasOtherClientLocked(c *Conn, client string) bool {
+	for _, other := range s.conns {
+		if other != c && other.ClientInfo().Client == client {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) removeConn(id uint64) {
 	s.mu.Lock()
 	c := s.conns[id]
@@ -370,14 +386,7 @@ func (s *Server) removeConn(id uint64) {
 	}
 	if !s.closed {
 		if info := c.ClientInfo(); s.OnLastDisconnect != nil && info.Client != "" {
-			last := true
-			for _, other := range s.conns {
-				if other.ClientInfo().Client == info.Client {
-					last = false
-					break
-				}
-			}
-			if last {
+			if !s.hasOtherClientLocked(c, info.Client) {
 				s.OnLastDisconnect(info)
 			}
 		}

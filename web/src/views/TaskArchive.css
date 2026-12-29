@@ -1050,3 +1050,10 @@
     flex: 1 1 auto;
   }
 }
+
+.ma-archive__evidence > summary {
+  padding: 12px 0;
+  color: var(--text);
+  cursor: pointer;
+  font-weight: 600;
+}

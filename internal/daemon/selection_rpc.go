@@ -329,6 +329,7 @@ func (s *selectionService) listArchive(ctx context.Context, p api.SelectionArchi
 		ws = norm
 	}
 	tasks, total, err := s.d.db.Archive().ListTasks(ctx, store.ArchiveFilter{
+		ListOnly:      p.ListOnly,
 		WorkspacePath: ws, Category: strings.TrimSpace(p.Category), Stack: strings.TrimSpace(p.Stack),
 		Version: strings.TrimSpace(p.Version), ListID: strings.TrimSpace(p.ListID),
 		CreatedAfter: p.CreatedAfter, CreatedBefore: p.CreatedBefore, Offset: p.Offset, Limit: limit,
@@ -350,6 +351,8 @@ func (s *selectionService) listArchive(ctx context.Context, p api.SelectionArchi
 
 func archiveTaskItem(t store.ArchiveTask) api.SelectionArchiveItem {
 	item := api.SelectionArchiveItem{
+		LatestTier: t.LatestTier, LatestStatus: t.LatestStatus,
+		ListedModel: t.ListedModel, ListedStatus: t.ListedStatus, ListPath: t.ListPath,
 		TaskUID: t.TaskID, WorkspacePath: t.WorkspacePath, Title: t.Title, Kind: t.Kind,
 		Category: t.Category, Stack: t.Stack, Version: t.Version,
 		CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
@@ -383,7 +386,7 @@ func (s *selectionService) getArchive(ctx context.Context, p api.SelectionArchiv
 	detail.Runs = make([]api.SelectionArchiveRun, 0, len(runs))
 	for _, run := range runs {
 		item := api.SelectionArchiveRun{
-			RunID: run.RunID, TaskUID: taskUID, RequestID: run.RequestID,
+			RunID: run.RunID, TaskUID: run.TaskID, RequestID: run.RequestID,
 			Executor: run.Executor, Tier: run.Tier, Coord: run.Coord,
 			ModelSource: run.ModelSource, ModelID: run.ModelID, Reasoning: run.Reasoning,
 			Status: run.Status, ResultStatus: run.ResultStatus, ExitCode: run.ExitCode,
@@ -877,6 +880,10 @@ func (s *selectionService) submitReviewWithCaller(ctx context.Context, caller re
 		}
 	}
 	saved, created, err := s.d.db.TaskReviews().Submit(ctx, input)
+	if err != nil && kind == api.ReviewerKindMainAgent && !input.Void && input.CorrectsReviewID == "" &&
+		!errors.Is(err, store.ErrInvalidConfig) && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotFound) && s.retryReview(input) {
+		return api.TaskReviewRecord{RunID: runID, ReviewStatus: api.ReviewStatusUnreviewed, Summary: "评价暂未入库，已安排后台补写，可继续回收任务"}, nil
+	}
 	if err != nil {
 		return api.TaskReviewRecord{}, mapReviewStoreError(err)
 	}
@@ -893,6 +900,44 @@ func (s *selectionService) submitReviewWithCaller(ctx context.Context, caller re
 		}
 	}
 	return out, nil
+}
+
+// retryReview 仅补录尚无评价的运行，延迟到达的评价不再触发返工或覆盖后续修订。
+func (s *selectionService) retryReview(input store.TaskReviewInput) bool {
+	svc := s.dispatches
+	if svc == nil {
+		return false
+	}
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if svc.stopped {
+		return false
+	}
+	svc.takeoverWG.Add(1)
+	input.OnlyIfUnreviewed = true
+	go func() {
+		defer svc.takeoverWG.Done()
+		// 短暂写锁通常在数秒内释放，有限退避避免故障期间持续争用数据库。
+		for _, delay := range []time.Duration{time.Second, 3 * time.Second, 9 * time.Second} {
+			select {
+			case <-svc.stopCh:
+				return
+			case <-time.After(delay):
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			saved, created, err := s.d.db.TaskReviews().Submit(ctx, input)
+			cancel()
+			if err != nil {
+				svc.logger.Warn("后台补写验收评价失败", "run", input.RunID, "err", err)
+				continue
+			}
+			if created {
+				s.d.bus.Publish(api.TopicTaskReviewChanged, api.TaskReviewChangedEvent{RunID: saved.RunID, TaskUID: saved.TaskID, WorkspacePath: saved.WorkspacePath, ReviewID: saved.ReviewID, Revision: saved.Revision, ReviewStatus: saved.ReviewStatus, Grade: saved.Grade, ReviewerKind: saved.ReviewerKind, UpdatedAt: saved.UpdatedAt})
+			}
+			return
+		}
+	}()
+	return true
 }
 
 // shouldTriggerReviewTakeover 判定一条新建验收评价是否符合自动返工触发条件：

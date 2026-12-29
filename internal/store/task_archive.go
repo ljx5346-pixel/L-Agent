@@ -27,7 +27,7 @@ const (
 
 // archiveTaskColumns 是任务表的列清单，SELECT 与扫描顺序必须一致，kind 由 standalone 推导。
 const archiveTaskColumns = `task_id, workspace_path, list_id, task_no, title, standalone,
-	category, stack, version, created_at, updated_at`
+	category, stack, version, created_at, updated_at, listed_model, listed_status, list_path`
 
 // archiveRunColumns 是运行表的列清单。
 const archiveRunColumns = `run_id, task_id, request_id, request_fingerprint, executor, tier, coord,
@@ -53,7 +53,12 @@ const (
 // ArchiveTask 是一条任务档案记录，对应 archive_tasks 的一行。
 // 任务身份按工作区隔离：不同工作区的同名清单与任务号各自成档，不跨项目合并。
 type ArchiveTask struct {
-	TaskID string
+	// 列表投影只读真实运行，清单标记不参与计算。
+	LatestStatus, LatestTier            string
+	ListedModel, ListedStatus, ListPath string
+	// 仅导入时有值，独立下发的原始任务身份保持不变。
+	ListedRunIDs []string
+	TaskID       string
 	// WorkspacePath 是归一化后的工作目录路径。
 	WorkspacePath string
 	// ListID 与 TaskNo 是清单编号与任务编号；独立任务的 ListID 为空。
@@ -161,6 +166,7 @@ type ArchiveBackfillResult struct {
 
 // ArchiveFilter 是任务档案分页查询的过滤条件；零值表示不按该维度过滤。
 type ArchiveFilter struct {
+	ListOnly      bool
 	WorkspacePath string
 	Category      string
 	Stack         string
@@ -270,10 +276,10 @@ func upsertArchiveTaskTx(ctx context.Context, tx *sql.Tx, t ArchiveTask) (Archiv
 		createdAt = now
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO archive_tasks (`+archiveTaskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO archive_tasks (`+archiveTaskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT DO NOTHING`,
 		archiveTaskID(p, listID, taskNo, kind), p, listID, taskNo, t.Title, boolInt(kind == ArchiveTaskStandalone),
-		t.Category, t.Stack, t.Version, createdAt, now); err != nil {
+		t.Category, t.Stack, t.Version, createdAt, now, t.ListedModel, t.ListedStatus, t.ListPath); err != nil {
 		return ArchiveTask{}, fmt.Errorf("写入 archive_tasks %s: %w", archiveTaskID(p, listID, taskNo, kind), err)
 	}
 	// 冲突时归档标识不变，按身份定位既有行再刷新可变字段。
@@ -703,6 +709,9 @@ func (r *archiveRepo) ListTasks(ctx context.Context, f ArchiveFilter) ([]Archive
 		where = append(where, "version = ?")
 		args = append(args, f.Version)
 	}
+	if f.ListOnly {
+		where = append(where, "standalone = 0")
+	}
 	if f.ListID != "" {
 		if f.ListID == ArchiveTaskStandalone {
 			where = append(where, "standalone = 1")
@@ -731,15 +740,21 @@ func (r *archiveRepo) ListTasks(ctx context.Context, f ArchiveFilter) ([]Archive
 	}
 	pageArgs := append(append([]any{}, args...), limit, f.Offset)
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT `+archiveTaskColumns+` FROM archive_tasks WHERE `+clause+`
-		 ORDER BY created_at DESC, task_id DESC LIMIT ? OFFSET ?`, pageArgs...)
+		`WITH page AS (SELECT `+archiveTaskColumns+` FROM archive_tasks WHERE `+clause+`
+ ORDER BY created_at DESC, list_id, task_no, task_id LIMIT ? OFFSET ?)
+ SELECT page.*,coalesce(last.status,''),coalesce(last.tier,'') FROM page
+ LEFT JOIN archive_runs last ON last.run_id=(
+ SELECT r.run_id FROM archive_runs r WHERE r.task_id=page.task_id
+ OR r.run_id IN (SELECT run_id FROM archive_list_links WHERE task_id=page.task_id)
+ ORDER BY r.started_at DESC,r.run_id DESC LIMIT 1)
+ ORDER BY page.created_at DESC,page.list_id,page.task_no,page.task_id`, pageArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询 archive_tasks: %w", err)
 	}
 	defer rows.Close()
 	var list []ArchiveTask
 	for rows.Next() {
-		t, scanErr := scanArchiveTask(rows)
+		t, scanErr := readArchiveTask(rows, true)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -753,8 +768,8 @@ func (r *archiveRepo) ListTasks(ctx context.Context, f ArchiveFilter) ([]Archive
 
 func (r *archiveRepo) ListRuns(ctx context.Context, taskID string) ([]ArchiveRun, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT `+archiveRunColumns+` FROM archive_runs WHERE task_id = ?
-		 ORDER BY started_at ASC, run_id ASC`, taskID)
+		`SELECT `+archiveRunColumns+` FROM archive_runs WHERE task_id = ? OR run_id IN (SELECT run_id FROM archive_list_links WHERE task_id=?)
+		 ORDER BY started_at ASC, run_id ASC`, taskID, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("查询 archive_runs %s: %w", taskID, err)
 	}
@@ -829,13 +844,19 @@ func (r *archiveRepo) ListTasksByRun(ctx context.Context, runID string) ([]Archi
 	return list, rows.Err()
 }
 
-func scanArchiveTask(s rowScanner) (ArchiveTask, error) {
+func scanArchiveTask(s rowScanner) (ArchiveTask, error) { return readArchiveTask(s, false) }
+
+func readArchiveTask(s rowScanner, withLatest bool) (ArchiveTask, error) {
 	var (
 		out        ArchiveTask
 		standalone int
 	)
-	if err := s.Scan(&out.TaskID, &out.WorkspacePath, &out.ListID, &out.TaskNo, &out.Title,
-		&standalone, &out.Category, &out.Stack, &out.Version, &out.CreatedAt, &out.UpdatedAt); err != nil {
+	fields := []any{&out.TaskID, &out.WorkspacePath, &out.ListID, &out.TaskNo, &out.Title,
+		&standalone, &out.Category, &out.Stack, &out.Version, &out.CreatedAt, &out.UpdatedAt, &out.ListedModel, &out.ListedStatus, &out.ListPath}
+	if withLatest {
+		fields = append(fields, &out.LatestStatus, &out.LatestTier)
+	}
+	if err := s.Scan(fields...); err != nil {
 		return ArchiveTask{}, fmt.Errorf("读取 archive_tasks 行: %w", err)
 	}
 	if standalone != 0 {
@@ -878,4 +899,59 @@ func scanArchiveDecision(s rowScanner) (ArchiveDecision, error) {
 	}
 	out.ManualOverride = manual != 0
 	return out, nil
+}
+
+// ImportTaskList 每份清单独立提交，避免批量扫描占用写锁。实际下发的字段优先于清单。
+func (db *DB) ImportTaskList(ctx context.Context, tasks []ArchiveTask) (int64, error) {
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var count int64
+	for _, t := range tasks {
+		res, err := tx.ExecContext(ctx, `INSERT INTO archive_tasks
+ (task_id,workspace_path,list_id,task_no,title,category,stack,created_at,updated_at,listed_model,listed_status,list_path)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(workspace_path,list_id,task_no) WHERE standalone=0 DO UPDATE SET
+ listed_model=excluded.listed_model,listed_status=excluded.listed_status,list_path=excluded.list_path,
+ (title,category,stack)=(SELECT
+ CASE WHEN live AND title<>'' THEN title ELSE excluded.title END,
+ CASE WHEN live AND category<>'' THEN category ELSE excluded.category END,
+ CASE WHEN live AND stack<>'' THEN stack ELSE excluded.stack END
+ FROM (SELECT EXISTS(SELECT 1 FROM archive_runs r WHERE r.task_id=archive_tasks.task_id) AS live))
+ WHERE (listed_model,listed_status,list_path)<>(excluded.listed_model,excluded.listed_status,excluded.list_path)
+ OR (title,category,stack)<>(excluded.title,excluded.category,excluded.stack)
+ AND NOT EXISTS(SELECT 1 FROM archive_runs r WHERE r.task_id=archive_tasks.task_id)
+ OR category='' AND excluded.category<>'' OR stack='' AND excluded.stack<>'' OR title='' AND excluded.title<>'' `,
+			archiveTaskID(t.WorkspacePath, t.ListID, t.TaskNo, ArchiveTaskList), t.WorkspacePath, t.ListID, t.TaskNo, t.Title, t.Category, t.Stack, t.CreatedAt, t.CreatedAt, t.ListedModel, t.ListedStatus, t.ListPath)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		count += n
+		// 仅关联同一工作区内的独立下发，普通清单任务直接按归档键读取。
+
+		var id string
+		if err := tx.QueryRowContext(ctx, "SELECT task_id FROM archive_tasks WHERE workspace_path=? AND list_id=? AND task_no=? AND standalone=0", t.WorkspacePath, t.ListID, t.TaskNo).Scan(&id); err != nil {
+			return 0, err
+		}
+		raw, err := json.Marshal(t.ListedRunIDs)
+		if err != nil {
+			return 0, err
+		}
+		// 清单修订后只移除失效的展示关联，原运行及评价不变。
+		if _, err := tx.ExecContext(ctx, `DELETE FROM archive_list_links WHERE task_id=? AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE value=run_id)`, id, string(raw)); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO archive_list_links(task_id,run_id)
+ SELECT ?,r.run_id FROM archive_runs r JOIN archive_tasks a ON r.task_id=a.task_id
+ WHERE r.run_id IN (SELECT value FROM json_each(?)) AND a.workspace_path=? AND a.standalone=1`, id, string(raw), t.WorkspacePath); err != nil {
+			return 0, err
+		}
+	}
+	return count, tx.Commit()
 }

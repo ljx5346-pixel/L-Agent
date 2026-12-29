@@ -189,6 +189,31 @@ type Service struct {
 type creditRun struct {
 	rec          *Reconciler
 	baselineDone chan struct{}
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+}
+
+func (r *creditRun) stop() {
+	if r == nil || r.stopCh == nil {
+		return
+	}
+	r.stopOnce.Do(func() {
+		close(r.stopCh)
+	})
+}
+
+// Close 停止所有进行中的后台积分采样协程，避免服务退出或重载时协程滞留。
+func (s *Service) Close() {
+	s.mu.Lock()
+	runs := make([]*creditRun, 0, len(s.creditRuns))
+	for id, run := range s.creditRuns {
+		runs = append(runs, run)
+		delete(s.creditRuns, id)
+	}
+	s.mu.Unlock()
+	for _, run := range runs {
+		run.stop()
+	}
 }
 
 // New 创建账本服务；Repo 必填。
@@ -650,6 +675,7 @@ func (s *Service) registerCreditReconcile(taskID string) {
 	run := &creditRun{
 		rec:          NewReconciler(s.now),
 		baselineDone: make(chan struct{}),
+		stopCh:       make(chan struct{}),
 	}
 	s.creditRuns[taskID] = run
 	go func() {
@@ -670,7 +696,11 @@ func (s *Service) registerCreditReconcile(taskID string) {
 func (s *Service) sampleCreditsLoop(taskID string, run *creditRun) {
 	rec := run.rec
 	// 等待基线采样落地后再开始定时/到期采样，避免与基线并发乱序。
-	<-run.baselineDone
+	select {
+	case <-run.baselineDone:
+	case <-run.stopCh:
+		return
+	}
 
 	ticker := time.NewTicker(s.creditInterval)
 	defer ticker.Stop()
@@ -710,6 +740,8 @@ func (s *Service) sampleCreditsLoop(taskID string, run *creditRun) {
 
 	for {
 		select {
+		case <-run.stopCh:
+			return
 		case <-ticker.C:
 			if !running() {
 				return
@@ -811,6 +843,7 @@ func (s *Service) finishCreditReconcile(ctx context.Context, taskID string) {
 	if run == nil {
 		return
 	}
+	run.stop()
 	// 等基线采样落地后再采收尾快照（对照 JetHub session-credits.ts 的 await round.before）。
 	<-run.baselineDone
 	usedProviders := s.usedCreditProviders(taskID)

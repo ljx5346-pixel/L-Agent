@@ -69,6 +69,7 @@ type SelectionPolicySaveParams struct {
 
 // SelectionArchiveListParams 是跨项目任务档案检索的过滤与分页参数；workspacePath 留空表示不限定项目。
 type SelectionArchiveListParams struct {
+	ListOnly      bool   `json:"listOnly,omitempty"`
 	WorkspacePath string `json:"workspacePath,omitempty"`
 	Category      string `json:"category,omitempty"`
 	Stack         string `json:"stack,omitempty"`
@@ -83,6 +84,11 @@ type SelectionArchiveListParams struct {
 
 // SelectionArchiveItem 是任务档案列表中的一条任务摘要。
 type SelectionArchiveItem struct {
+	LatestTier    string `json:"latestTier,omitempty"`
+	LatestStatus  string `json:"latestStatus,omitempty"`
+	ListedModel   string `json:"listedModel,omitempty"`
+	ListedStatus  string `json:"listedStatus,omitempty"`
+	ListPath      string `json:"listPath,omitempty"`
 	TaskUID       string `json:"taskUid"`
 	WorkspacePath string `json:"workspacePath,omitempty"`
 	ListID        string `json:"listId,omitempty"`
@@ -379,25 +385,25 @@ type TaskSubmitManualParams struct {
 // 在 api.TaskReviewSubmitParams 的基础上补充主 Agent 补救量字段，供 S07 存储层推导等级与样本。
 // 幂等键重复提交返回既有记录；用户纠正可覆盖主 Agent 评价，撤回后不计入有效样本。
 type SelectionReviewSubmitParams struct {
-	WorkspacePath           string                  `json:"workspacePath,omitempty"`
-	RunID                   string                  `json:"runId"`
-	IdempotencyKey          string                  `json:"idempotencyKey,omitempty"`
-	DeliveryStatus          string                  `json:"deliveryStatus,omitempty"`
-	Responsibility          string                  `json:"responsibility,omitempty"`
-	Remediation             string                  `json:"remediation,omitempty"`
-	RemediationRounds       int                     `json:"remediationRounds,omitempty"`
-	RemediationFilesChanged int                     `json:"remediationFilesChanged,omitempty"`
-	RemediationElapsedSec   float64                 `json:"remediationElapsedSec,omitempty"`
-	ReviewerKind            string                  `json:"reviewerKind,omitempty"`
+	WorkspacePath           string  `json:"workspacePath,omitempty"`
+	RunID                   string  `json:"runId"`
+	IdempotencyKey          string  `json:"idempotencyKey,omitempty"`
+	DeliveryStatus          string  `json:"deliveryStatus,omitempty"`
+	Responsibility          string  `json:"responsibility,omitempty"`
+	Remediation             string  `json:"remediation,omitempty"`
+	RemediationRounds       int     `json:"remediationRounds,omitempty"`
+	RemediationFilesChanged int     `json:"remediationFilesChanged,omitempty"`
+	RemediationElapsedSec   float64 `json:"remediationElapsedSec,omitempty"`
+	ReviewerKind            string  `json:"reviewerKind,omitempty"`
 	// ReviewerID 仅保留字段兼容；服务端一律从可信连接或已绑定会话推导，忽略请求自报值。
-	ReviewerID              string                  `json:"reviewerId,omitempty"`
-	ReviewerVersion         string                  `json:"reviewerVersion,omitempty"`
-	Criteria                []ReviewCriterionResult `json:"criteria,omitempty"`
-	Evidence                *ReviewEvidence         `json:"evidence,omitempty"`
-	Summary                 string                  `json:"summary,omitempty"`
-	Notes                   string                  `json:"notes,omitempty"`
-	ActualCandidate         *ModelCandidateKey      `json:"actualCandidate,omitempty"`
-	CorrectsReviewID        string                  `json:"correctsReviewId,omitempty"`
-	Void                    bool                    `json:"void,omitempty"`
-	VoidReason              string                  `json:"voidReason,omitempty"`
+	ReviewerID       string                  `json:"reviewerId,omitempty"`
+	ReviewerVersion  string                  `json:"reviewerVersion,omitempty"`
+	Criteria         []ReviewCriterionResult `json:"criteria,omitempty"`
+	Evidence         *ReviewEvidence         `json:"evidence,omitempty"`
+	Summary          string                  `json:"summary,omitempty"`
+	Notes            string                  `json:"notes,omitempty"`
+	ActualCandidate  *ModelCandidateKey      `json:"actualCandidate,omitempty"`
+	CorrectsReviewID string                  `json:"correctsReviewId,omitempty"`
+	Void             bool                    `json:"void,omitempty"`
+	VoidReason       string                  `json:"voidReason,omitempty"`
 }

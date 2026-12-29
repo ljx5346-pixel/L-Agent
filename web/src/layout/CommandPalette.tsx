@@ -11,7 +11,6 @@ export type CommandId =
   | 'new-logs'
   | 'open-slices'
   | 'open-archive'
-  | 'open-replay'
   | 'open-designs'
   | 'open-providers'
   | 'open-settings'
@@ -58,7 +57,6 @@ export const PALETTE_COMMANDS: readonly PaletteCommand[] = [
   { id: 'open-session', name: '切换到会话窗口', shortcut: '', group: '视图导航' },
   { id: 'open-slices', name: '切换到任务清单窗口', shortcut: '', group: '视图导航' },
   { id: 'open-archive', name: '切换到任务档案窗口', shortcut: '', group: '视图导航' },
-  { id: 'open-replay', name: '打开选型模拟窗口', shortcut: '', group: '视图导航' },
   { id: 'open-designs', name: '打开本地设计稿', shortcut: '', group: '视图导航' },
   { id: 'open-providers', name: '打开渠道中心', shortcut: '', group: '视图导航' },
   { id: 'open-logs', name: '切换日志窗口', shortcut: '', group: '视图导航' },

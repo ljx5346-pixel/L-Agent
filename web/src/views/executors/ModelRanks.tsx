@@ -10,7 +10,6 @@ import {
   SELECTION_QUERY_TEXT_MAX,
   createSelectionQuery,
   executorsList,
-  selectionPolicyList,
   selectionRanks,
   subscribeSelectionEvents,
 } from '../../api/selection';
@@ -25,7 +24,6 @@ import {
   type RankBoard,
   type ExecutorsListResult,
   type ExecutorTierSelectionFields,
-  type SelectionPolicyVersionItem,
   type SelectionRanksResult,
 } from '../../api/types';
 import { AlertTriangle, Button, RefreshCw, Tag } from '../../components';
@@ -43,7 +41,7 @@ const BOARD_TABS = [
   {
     id: 'track_record',
     label: '实战榜',
-    hint: '按历史验收的加权通过净比例比较，质量、耗时、可靠性与有效样本分列呈现',
+    hint: '仅统计有有效验收评价的运行。历史清单中的完成标记不计入通过率。',
     sortNote: '净通过比例降序，无样本排最后',
   },
   {
@@ -405,19 +403,16 @@ function buildColumns(board: RankBoard, sources: Map<string, TierSource>): Board
 }
 
 export function ModelRanks() {
-  const [board, setBoard] = useState<RankBoard>('capability');
+  const [board, setBoard] = useState<RankBoard>('track_record');
   const [category, setCategory] = useState('');
   const [stack, setStack] = useState('');
   const [version, setVersion] = useState('');
-  const [policyVersion, setPolicyVersion] = useState('');
   const [offset, setOffset] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
   const [result, setResult] = useState<SelectionRanksResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [policyVersions, setPolicyVersions] = useState<SelectionPolicyVersionItem[]>([]);
   const [sources, setSources] = useState<Map<string, TierSource>>(() => new Map());
-  const [policyError, setPolicyError] = useState('');
   const [sourceError, setSourceError] = useState('');
   const ranksQueryRef = useRef(createSelectionQuery());
 
@@ -426,14 +421,12 @@ export function ModelRanks() {
     setResult(null);
     setLoading(true);
     setError('');
-    const parsedVersion = policyVersion.trim() === '' ? undefined : Number(policyVersion);
     return ranksQueryRef.current.run(
       (signal) => selectionRanks({
         board,
         category: category.trim() || undefined,
         stack: stack.trim() || undefined,
         version: version.trim() || undefined,
-        policyVersion: parsedVersion !== undefined && Number.isFinite(parsedVersion) ? parsedVersion : undefined,
         offset,
         limit: PAGE_SIZE,
       }, signal),
@@ -450,18 +443,13 @@ export function ModelRanks() {
         setLoading(false);
       },
     );
-  }, [board, category, stack, version, policyVersion, offset, refreshKey]);
+  }, [board, category, stack, version, offset, refreshKey]);
 
-  // 档位来源（含渠道/账号覆盖）、更新时间与策略版本列表只在刷新时重取。
+  // 档位来源（含渠道/账号覆盖）和更新时间只在刷新时重取。
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    setPolicyError('');
     setSourceError('');
-    void selectionPolicyList(signal).then(
-      res => { if (!signal.aborted) setPolicyVersions(res.versions); },
-      err => { if (!signal.aborted) setPolicyError(`策略版本加载失败：${errorText(err)}`); },
-    );
     void executorsList({ signal }).then(
       res => { if (!signal.aborted) setSources(readTierSources(res)); },
       err => {
@@ -516,7 +504,7 @@ export function ModelRanks() {
 
           <div className="ma-sel-bar__actions">
             <span className="ma-executors__summary">
-              {result && `共 ${total} 条 · 策略 v${result.board.policyVersion}`}
+              {result && `共 ${total} 条`}
             </span>
             <Button
               size="sm"
@@ -561,27 +549,13 @@ export function ModelRanks() {
               onChange={(event) => applyFilter(setVersion, event.target.value)}
             />
           </label>
-          <label className="ma-sel-field ma-sel-field--narrow">
-            <span title="按策略版本复算榜单；留空取最新已提交版本">策略版本</span>
-            <select
-              value={policyVersion}
-              onChange={(event) => applyFilter(setPolicyVersion, event.target.value)}
-            >
-              <option value="">最新已提交</option>
-              {policyVersions.map((item) => (
-                <option key={item.version} value={String(item.version)}>
-                  v{item.version}
-                </option>
-              ))}
-            </select>
-          </label>
         </div>
       </div>
 
-      {(policyError || sourceError) && (
+      {sourceError && (
         <p className="ma-sel-notice ma-sel-notice--warn" role="status">
           <AlertTriangle size={14} aria-hidden="true" />
-          <span>{[policyError, sourceError].filter(Boolean).join(' · ')}</span>
+          <span>{sourceError}</span>
         </p>
       )}
 

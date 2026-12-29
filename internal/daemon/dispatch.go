@@ -128,6 +128,10 @@ const resultSchemaJSON = `{
 
 // dispatchRequest 保留调用方的原始正文或文件名，避免幂等重试依赖文件仍然存在。
 type dispatchRequest struct {
+	// 省略空指派，升级前提交的请求重试时仍使用原指纹。
+	UserAssignment  *api.UserAssignment  `json:"userAssignment,omitempty"`
+	AgentAssignment *api.AgentAssignment `json:"agentAssignment,omitempty"`
+
 	TaskID, TaskUID, TaskKind, ParentRunID string
 	Facts                                  *api.TaskFacts
 	Delegation                             *api.DelegationSnapshot
@@ -389,7 +393,7 @@ func (*dispatchService) Name() string { return "dispatch" }
 // Start 把本服务登记为状态栏的数据源，WIP 项由运行中下发数填充；
 // 启动时先执行一次重启恢复，把无句柄遗留运行标为中断并推进队列。
 func (s *dispatchService) Start(ctx context.Context) error {
-	// 各仓库自行提交事务。受理必须在同一连接原子写入下发、档案和决策，复用 daemon 已迁移的本地库。
+	// 正常受理在同一连接原子写入下发、档案和决策。
 	// 父运行校验可能先读后写，提前取得写锁，避免并发评价提交导致 WAL 读事务无法升级。
 	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(paths.StateDB())+"?mode=rw&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
@@ -398,8 +402,7 @@ func (s *dispatchService) Start(ctx context.Context) error {
 	db.SetMaxOpenConns(1)
 	s.selectionDB = db
 	if err := s.syncArchiveStatus(ctx, ""); err != nil {
-		db.Close()
-		return err
+		s.logger.Warn("启动时补齐任务状态失败", "err", err)
 	}
 	if s.status != nil {
 		s.status.RegisterSource(s)
@@ -446,6 +449,26 @@ func (s *dispatchService) waitRuns(ctx context.Context) {
 	case <-done:
 	case <-ctx.Done():
 	}
+}
+
+// exitTasks 以空目录表示全局范围。分别读取两张运行表，避免嵌套持有下发锁和会话锁。
+func (s *dispatchService) exitTasks(workspace string) api.WindowExitTasksResult {
+	var result api.WindowExitTasksResult
+	s.mu.Lock()
+	for _, run := range s.runs {
+		if workspace == "" || strings.EqualFold(run.workspacePath, workspace) {
+			result.Dispatches++
+		}
+	}
+	s.mu.Unlock()
+	s.sessions.mu.Lock()
+	for _, run := range s.sessions.running {
+		if workspace == "" || strings.EqualFold(run.workspacePath, workspace) {
+			result.Sessions++
+		}
+	}
+	s.sessions.mu.Unlock()
+	return result
 }
 
 // WIP 实现 WIPSource，返回本进程当前运行中的下发任务数。
@@ -520,28 +543,29 @@ func (s *dispatchService) submit(ctx context.Context, p api.DispatchSubmitParams
 	if strings.TrimSpace(p.PromptFile) == "" {
 		return api.DispatchRecord{}, rpc.InvalidParams("promptFile 不能为空")
 	}
-	// 旧 dispatch.submit 语义保持不变：清单与切片编号仍为必填。
-	if strings.TrimSpace(p.ListID) == "" || (strings.TrimSpace(p.SliceID) == "" && strings.TrimSpace(p.TaskID) == "") {
-		return api.DispatchRecord{}, rpc.InvalidParams("listId 与 sliceId 不能为空")
+	if strings.TrimSpace(p.ListID) == "" && strings.TrimSpace(p.RequestID) == "" {
+		return api.DispatchRecord{}, rpc.InvalidParams("请提供清单编号与任务编号，独立任务请提供 requestId")
 	}
 	rec, _, err := s.submitRequest(ctx, dispatchRequest{
-		Tier:         p.Tier,
-		Executor:     p.Executor,
-		Coord:        p.Coord,
-		ListID:       p.ListID,
-		SliceID:      p.SliceID,
-		Project:      p.Project,
-		Scratchpad:   p.Scratchpad,
-		legacyPrompt: true,
-		PromptFile:   p.PromptFile,
-		TaskID:       p.TaskID,
-		TaskUID:      p.TaskUID,
-		TaskKind:     p.TaskKind,
-		Facts:        p.Facts,
-		Delegation:   p.Delegation,
-		Title:        p.Title,
-		TimeoutSec:   p.TimeoutSec,
-		Origin:       store.DispatchOriginRPC,
+		RequestID:      p.RequestID,
+		Tier:           p.Tier,
+		Executor:       p.Executor,
+		Coord:          p.Coord,
+		ListID:         p.ListID,
+		SliceID:        p.SliceID,
+		Project:        p.Project,
+		Scratchpad:     p.Scratchpad,
+		legacyPrompt:   true,
+		PromptFile:     p.PromptFile,
+		TaskID:         p.TaskID,
+		TaskUID:        p.TaskUID,
+		TaskKind:       p.TaskKind,
+		UserAssignment: p.UserAssignment, AgentAssignment: p.AgentAssignment,
+		Facts:      p.Facts,
+		Delegation: p.Delegation,
+		Title:      p.Title,
+		TimeoutSec: p.TimeoutSec,
+		Origin:     store.DispatchOriginRPC,
 		// 旧 CLI 沿用 dev-pro 六字段结果契约，格式错误退出码保持为 3。
 		ResultMode: executor.ResultModeDevPro,
 	})
@@ -568,6 +592,9 @@ func normalizeTaskIDs(listID, sliceID string) (string, string, error) {
 // dispatchPlan 是校验通过的受理参数；预留与启动阶段只读它，不再重复解析请求。
 type dispatchPlan struct {
 	planning        bool
+	assignment      *api.UserAssignment
+	agentAssignment *api.AgentAssignment
+	desktopAssigned bool
 	unavailableTier string
 	selection       *taskSelection
 	project         string
@@ -714,6 +741,7 @@ func (s *dispatchService) validateRequest(ctx context.Context, req dispatchReque
 	plan := dispatchPlan{
 		project: project, title: title, listID: listID, sliceID: sliceID, prompt: prompt,
 		origin: req.Origin, metadata: metadata,
+		assignment: req.UserAssignment, agentAssignment: req.AgentAssignment,
 		timeout:      timeout,
 		timeoutSet:   timeoutExplicit,
 		contract:     contract,
@@ -1041,10 +1069,7 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 	if plan.timeoutSet {
 		plan.timeout = time.Duration(activated.TimeoutSec) * time.Second
 	}
-	frozen, err := s.readSelection(ctx, activated.RunID)
-	if err != nil {
-		return s.failReserved(activated, err, true)
-	}
+	frozen := s.optionalSelection(ctx, activated.RunID)
 	if key := frozen.Selected; key != nil {
 		if key.Executor != plan.executor || key.TierName != plan.tier || key.Coord != plan.coord ||
 			key.ModelID != plan.modelID || key.Reasoning != plan.reasoning {
@@ -1067,7 +1092,7 @@ func (s *dispatchService) startQueuedRun(ctx context.Context, rec store.Dispatch
 	}
 	plan.logFormat = logFormatOf(plan.template, plan.executor != dispatchExecutorSelf)
 	if err := s.syncArchiveStatus(ctx, activated.RunID); err != nil {
-		return s.failReserved(activated, err, true)
+		s.logger.Warn("同步排队任务档案失败", "run", activated.RunID, "err", err)
 	}
 	s.publishTaskUpdated(activated)
 	if err := s.startReservedRun(ctx, activated, plan, true); err != nil {
@@ -1633,8 +1658,10 @@ func (s *dispatchService) finishRun(run *dispatchRun, finish store.DispatchFinis
 		}
 	}
 	s.publishTaskUpdated(rec)
-	// 日志流不随下发收尾关闭：内存直推流不启后台协程，保留登记可让日志窗口在任务结束后
-	// 继续 logwatch.tail 读完整缓冲；由客户端显式 logwatch.close 或服务 Stop 统一释放。
+	// 标记托管日志流已完成，纳入有限容量 LRU/TTL 回收池：客户端短期仍可回看，显式关闭或超限时立即释放。
+	if s.logs != nil {
+		s.logs.markRunFinished(rec.RunID)
+	}
 	// 登记表在终态事件广播前撤销：WIP 计数与状态栏随之立刻回落。
 	s.releaseRun(run.runID)
 

@@ -275,6 +275,7 @@ func (p *Provider) refresh(
 	}
 	env := parseEnvelope(raw, status)
 	if status == http.StatusUnauthorized || env.Code == authVerifyError {
+		p.ForgetConfirmed(decoded.AccessToken)
 		return nil, core.NewAuthExpiredError(providerID, acc.ID, "",
 			"登录态已过期，请在渠道中心重新登录该账号",
 			errors.New(env.errorText("续期被拒绝")))
@@ -289,6 +290,9 @@ func (p *Provider) refresh(
 	if accessToken == "" {
 		return nil, core.NewTransientNetworkError(providerID, status, false,
 			"续期响应缺少访问令牌，系统将自动重试", errors.New("missing access_token"))
+	}
+	if decoded.AccessToken != "" && decoded.AccessToken != accessToken {
+		p.ForgetConfirmed(decoded.AccessToken)
 	}
 	next.AccessToken = accessToken
 	// 服务端可能不返回新 refresh_token，此时必须保留旧值。

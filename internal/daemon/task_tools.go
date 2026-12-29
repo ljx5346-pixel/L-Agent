@@ -201,7 +201,9 @@ type scopedDispatchBackend struct {
 }
 
 func (s *scopedDispatchBackend) wrapCtx(ctx context.Context) context.Context {
+	dc, _ := tools.DispatchContextFrom(ctx)
 	return tools.WithDispatchContext(ctx, tools.DispatchContext{
+		TargetProject: dc.TargetProject,
 		WorkspacePath: s.workspacePath,
 		SessionID:     s.sessionID,
 	})
@@ -273,7 +275,7 @@ func (b *dispatchBackend) resolveScope(ctx context.Context) (string, string, err
 			return "", "", rpc.InvalidParams(ctxErr.Error())
 		}
 		if !strings.EqualFold(normWS, ctxWS) {
-			return "", "", rpc.InvalidParams("工具上下文工作区与已绑定工作区不一致，拒绝跨工作区访问")
+			return "", "", rpc.InvalidParams("工具上下文与发起会话的来源工作区不一致")
 		}
 	}
 
@@ -296,7 +298,12 @@ func (b *dispatchBackend) resolveScope(ctx context.Context) (string, string, err
 		return "", "", rpc.InvalidParams("仅交互主会话允许调用任务下发工具，禁止执行器与子会话递归分发")
 	}
 	if !strings.EqualFold(sess.WorkspacePath, normWS) {
-		return "", "", rpc.InvalidParams("会话所属工作区与请求工作区不一致，拒绝跨工作区访问")
+		return "", "", rpc.InvalidParams("会话所属工作区与绑定的来源工作区不一致")
+	}
+	// 来源校验只约束发起会话。目标项目独立决定任务目录和计划归属。
+	if dc.TargetProject != "" {
+		target, err := normalizeWorkspace(dc.TargetProject)
+		return target, sess.ID, err
 	}
 	return normWS, sess.ID, nil
 }
@@ -436,7 +443,7 @@ func (b *dispatchBackend) CatalogDispatch(ctx context.Context) (tools.DispatchCa
 	return out, nil
 }
 
-// PlanDispatch 按会话绑定工作区规划整份清单，保持工具层不依赖服务端协议类型。
+// PlanDispatch 按目标工作区规划整份清单，保持工具层不依赖服务端协议类型。
 func (b *dispatchBackend) PlanDispatch(ctx context.Context, list string, raw json.RawMessage) (string, error) {
 	ws, _, err := b.resolveScope(ctx)
 	if err != nil {
@@ -457,15 +464,16 @@ func (b *dispatchBackend) PlanDispatch(ctx context.Context, list string, raw jso
 }
 
 // SubmitDispatch 实现 tools.DispatchBackend：校验绑定工作区与发起会话后提交任务。
-// 自动委派不接受执行器、档位、模型或坐标，只传任务事实、委派快照与追踪标识。
+// 结构化指派只选择目录档位，执行命令由服务端解析。
 func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.DispatchSubmitRequest) (tools.DispatchStatus, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
 	if err != nil {
 		return tools.DispatchStatus{}, err
 	}
 	if strings.TrimSpace(req.Project) != "" {
-		if wsErr := checkWorkspaceScope(req.Project, wsPath); wsErr != nil {
-			return tools.DispatchStatus{}, wsErr
+		wsPath, err = normalizeWorkspace(req.Project)
+		if err != nil {
+			return tools.DispatchStatus{}, err
 		}
 	}
 	prompt, err := resolveTaskPrompt(wsPath, req.Prompt, req.PromptFile)
@@ -481,12 +489,13 @@ func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.Dispatch
 		return tools.DispatchStatus{}, err
 	}
 	rec, created, submitErr := b.svc.submitRequest(ctx, dispatchRequest{
-		ListID:          req.ListID,
-		SliceID:         req.SliceID,
-		TaskID:          req.TaskID,
-		TaskUID:         req.TaskUID,
-		TaskKind:        req.TaskKind,
-		ParentRunID:     req.ParentRunID,
+		ListID:         req.ListID,
+		SliceID:        req.SliceID,
+		TaskID:         req.TaskID,
+		TaskUID:        req.TaskUID,
+		TaskKind:       req.TaskKind,
+		ParentRunID:    req.ParentRunID,
+		UserAssignment: req.UserAssignment, AgentAssignment: req.AgentAssignment,
 		Facts:           facts,
 		Delegation:      delegation,
 		Project:         wsPath,
@@ -519,10 +528,7 @@ func (b *dispatchBackend) SubmitDispatch(ctx context.Context, req tools.Dispatch
 // statusWithDecision 把存储记录转成工具摘要，并合入服务端选型快照中的模型与理由。
 func (b *dispatchBackend) statusWithDecision(ctx context.Context, rec store.Dispatch, resultJSON json.RawMessage, reused bool) (tools.DispatchStatus, error) {
 	out := toToolDispatchStatusFromTask(toTaskRecord(rec, resultJSON, reused))
-	frozen, err := b.svc.readSelection(ctx, rec.RunID)
-	if err != nil {
-		return tools.DispatchStatus{}, err
-	}
+	frozen := b.svc.optionalSelection(ctx, rec.RunID)
 	out.SelectionMode = frozen.SelectionMode
 	if frozen.Selected != nil {
 		out.ModelFamily, out.ModelVersion = frozen.Selected.ModelFamily, frozen.Selected.Version
@@ -580,7 +586,7 @@ func trimRawJSON(raw json.RawMessage) json.RawMessage {
 	return trimmed
 }
 
-// GetDispatch 实现 tools.DispatchBackend：按 runId 获取绑定工作区与发起会话内的任务详情。
+// GetDispatch 实现 tools.DispatchBackend：按 runId 获取目标工作区与发起会话内的任务详情。
 func (b *dispatchBackend) GetDispatch(ctx context.Context, runID string, includeResult bool) (tools.DispatchStatus, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
 	if err != nil {
@@ -629,7 +635,7 @@ func (b *dispatchBackend) AnswerDispatch(ctx context.Context, runID, requestID, 
 	return toToolDispatchStatusFromTask(toTaskRecord(latest, nil, false)), nil
 }
 
-// ListDispatches 实现 tools.DispatchBackend：列出当前发起会话在绑定工作区内的任务分页结果。
+// ListDispatches 实现 tools.DispatchBackend：列出当前发起会话在目标工作区内的任务分页结果。
 func (b *dispatchBackend) ListDispatches(ctx context.Context, req tools.DispatchListRequest) (tools.DispatchListResult, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
 	if err != nil {
@@ -704,7 +710,7 @@ func (s *dispatchService) listSessionTasks(ctx context.Context, wsPath, sessionI
 	return matched, nil
 }
 
-// WaitDispatches 实现 tools.DispatchBackend：挂起等待绑定工作区与发起会话内的单条或多条任务。
+// WaitDispatches 实现 tools.DispatchBackend：挂起等待目标工作区与发起会话内的单条或多条任务。
 func (b *dispatchBackend) WaitDispatches(ctx context.Context, req tools.DispatchWaitRequest) (tools.DispatchWaitResult, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
 	if err != nil {
@@ -794,8 +800,8 @@ func (b *dispatchBackend) CancelDispatch(ctx context.Context, runID string) (too
 	return toToolDispatchStatusFromTask(cancelled), nil
 }
 
-// GetDecision 实现 tools.DispatchBackend：返回绑定工作区与会话内一次运行的选型决策证据。
-// 跨会话或跨工作区查询一律拒绝，保证发起会话只能看到自己的运行。
+// GetDecision 实现 tools.DispatchBackend：返回目标工作区与会话内一次运行的选型决策证据。
+// 发起会话只能查询自己在目标项目下发的运行。
 func (b *dispatchBackend) GetDecision(ctx context.Context, req tools.DispatchDecisionRequest) (tools.DispatchDecision, error) {
 	wsPath, sessionID, err := b.resolveScope(ctx)
 	if err != nil {

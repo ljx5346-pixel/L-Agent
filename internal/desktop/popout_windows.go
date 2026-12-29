@@ -461,6 +461,18 @@ type popoutWindow struct {
 	closeHandler  *comCallbackObject
 	failHandler   *comCallbackObject
 	pinner        runtime.Pinner
+	ctrlPending   bool
+
+	navToken         int64
+	navRegistered    bool
+	permToken        int64
+	permRegistered   bool
+	newWinToken      int64
+	newWinRegistered bool
+	closeToken       int64
+	closeRegistered  bool
+	failToken        int64
+	failRegistered   bool
 
 	mu            sync.Mutex
 	lastNormal    WindowRect
@@ -899,10 +911,19 @@ func (p *popoutWindow) initCOMCallbacks() {
 	p.pinner.Pin(p.failHandler)
 }
 
+func (p *popoutWindow) releaseCOMCallbacks() {
+	if p.comID != 0 {
+		unregisterWinOwner(p.comID)
+		p.comID = 0
+	}
+	p.pinner.Unpin()
+}
+
 func (p *popoutWindow) createController(env *comWebViewEnv) error {
 	if env == nil || p.isClosingOrDestroyed() {
 		return errors.New("独立窗口已取消创建")
 	}
+	p.ctrlPending = true
 	hr, _, _ := syscall.SyscallN(
 		env.vtbl.CreateCoreWebView2Controller,
 		uintptr(unsafe.Pointer(env)),
@@ -910,6 +931,7 @@ func (p *popoutWindow) createController(env *comWebViewEnv) error {
 		uintptr(unsafe.Pointer(p.ctrlHandler)),
 	)
 	if int32(hr) < 0 {
+		p.ctrlPending = false
 		return fmt.Errorf("创建 WebView2 控制器失败（0x%08X）", uint32(hr))
 	}
 	return nil
@@ -922,7 +944,12 @@ func (p *popoutWindow) onEnvReady(env *comWebViewEnv) {
 }
 
 func (p *popoutWindow) onControllerCreated(res uintptr, ctrl *comWebViewController) {
+	p.ctrlPending = false
 	if int32(res) < 0 || ctrl == nil {
+		if p.isDestroyed() {
+			p.releaseCOMCallbacks()
+			return
+		}
 		p.failAndDestroyOnUIThread(fmt.Sprintf("创建独立窗口 WebView2 控制器失败（0x%08X）", uint32(res)))
 		return
 	}
@@ -931,6 +958,9 @@ func (p *popoutWindow) onControllerCreated(res uintptr, ctrl *comWebViewControll
 		syscall.SyscallN(ctrl.vtbl.Close, uintptr(unsafe.Pointer(ctrl)))
 		syscall.SyscallN(ctrl.vtbl.Release, uintptr(unsafe.Pointer(ctrl)))
 		p.settleOpenWaiters(PopoutWindowInfo{}, false, errors.New("独立窗口在就绪前已关闭"))
+		if p.isDestroyed() {
+			p.releaseCOMCallbacks()
+		}
 		return
 	}
 
@@ -1020,37 +1050,78 @@ func (p *popoutWindow) registerWebViewEvents() {
 	if p.webview == nil {
 		return
 	}
-	var token int64
-	syscall.SyscallN(
+	if hr, _, _ := syscall.SyscallN(
 		p.webview.vtbl.AddNavigationCompleted,
 		uintptr(unsafe.Pointer(p.webview)),
 		uintptr(unsafe.Pointer(p.navHandler)),
-		uintptr(unsafe.Pointer(&token)),
-	)
-	syscall.SyscallN(
+		uintptr(unsafe.Pointer(&p.navToken)),
+	); int32(hr) >= 0 {
+		p.navRegistered = true
+	}
+	if hr, _, _ := syscall.SyscallN(
 		p.webview.vtbl.AddPermissionRequested,
 		uintptr(unsafe.Pointer(p.webview)),
 		uintptr(unsafe.Pointer(p.permHandler)),
-		uintptr(unsafe.Pointer(&token)),
-	)
-	syscall.SyscallN(
+		uintptr(unsafe.Pointer(&p.permToken)),
+	); int32(hr) >= 0 {
+		p.permRegistered = true
+	}
+	if hr, _, _ := syscall.SyscallN(
 		p.webview.vtbl.AddNewWindowRequested,
 		uintptr(unsafe.Pointer(p.webview)),
 		uintptr(unsafe.Pointer(p.newWinHandler)),
-		uintptr(unsafe.Pointer(&token)),
-	)
-	syscall.SyscallN(
+		uintptr(unsafe.Pointer(&p.newWinToken)),
+	); int32(hr) >= 0 {
+		p.newWinRegistered = true
+	}
+	if hr, _, _ := syscall.SyscallN(
 		p.webview.vtbl.AddWindowCloseRequested,
 		uintptr(unsafe.Pointer(p.webview)),
 		uintptr(unsafe.Pointer(p.closeHandler)),
-		uintptr(unsafe.Pointer(&token)),
-	)
-	syscall.SyscallN(
+		uintptr(unsafe.Pointer(&p.closeToken)),
+	); int32(hr) >= 0 {
+		p.closeRegistered = true
+	}
+	if hr, _, _ := syscall.SyscallN(
 		p.webview.vtbl.AddProcessFailed,
 		uintptr(unsafe.Pointer(p.webview)),
 		uintptr(unsafe.Pointer(p.failHandler)),
-		uintptr(unsafe.Pointer(&token)),
-	)
+		uintptr(unsafe.Pointer(&p.failToken)),
+	); int32(hr) >= 0 {
+		p.failRegistered = true
+	}
+}
+
+func (p *popoutWindow) unregisterWebViewEvents() {
+	if p.webview == nil {
+		return
+	}
+	if p.navRegistered {
+		syscall.SyscallN(p.webview.vtbl.RemoveNavigationCompleted, uintptr(unsafe.Pointer(p.webview)), uintptr(p.navToken))
+		p.navRegistered = false
+	}
+	if p.permRegistered {
+		syscall.SyscallN(p.webview.vtbl.RemovePermissionRequested, uintptr(unsafe.Pointer(p.webview)), uintptr(p.permToken))
+		p.permRegistered = false
+	}
+	if p.newWinRegistered {
+		syscall.SyscallN(p.webview.vtbl.RemoveNewWindowRequested, uintptr(unsafe.Pointer(p.webview)), uintptr(p.newWinToken))
+		p.newWinRegistered = false
+	}
+	if p.closeRegistered {
+		syscall.SyscallN(p.webview.vtbl.RemoveWindowCloseRequested, uintptr(unsafe.Pointer(p.webview)), uintptr(p.closeToken))
+		p.closeRegistered = false
+	}
+	if p.failRegistered {
+		syscall.SyscallN(p.webview.vtbl.RemoveProcessFailed, uintptr(unsafe.Pointer(p.webview)), uintptr(p.failToken))
+		p.failRegistered = false
+	}
+}
+
+func (p *popoutWindow) isDestroyed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.destroyed
 }
 
 func (p *popoutWindow) resizeWebView() {
@@ -1178,6 +1249,7 @@ func (p *popoutWindow) cleanupOnDestroy() {
 	p.mgr.unregister(p)
 
 	if p.webview != nil {
+		p.unregisterWebViewEvents()
 		syscall.SyscallN(p.webview.vtbl.Release, uintptr(unsafe.Pointer(p.webview)))
 		p.webview = nil
 	}
@@ -1190,11 +1262,11 @@ func (p *popoutWindow) cleanupOnDestroy() {
 		p.cleanupIcon()
 		p.cleanupIcon = nil
 	}
-	if p.comID != 0 {
-		unregisterWinOwner(p.comID)
-		p.comID = 0
+	// 若 CreateCoreWebView2Controller 仍在异步在途，延迟到 onControllerCreated 回调落地后再
+	// 注销 comID 与 Unpin，确保迟到的 controller 能被正确 Close/Release 且不发生 UAF。
+	if !p.ctrlPending {
+		p.releaseCOMCallbacks()
 	}
-	p.pinner.Unpin()
 	p.hwnd = 0
 
 	if !opened && !failed {

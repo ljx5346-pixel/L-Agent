@@ -9,8 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
 )
 
 // shellDefaultTimeout 是 shell 工具未指定超时时的默认时限。
@@ -47,21 +51,41 @@ func (w *capWriter) Len() int { return w.buf.Len() }
 
 func (w *capWriter) String() string {
 	data := w.buf.Bytes()
+	var text strings.Builder
+	// 同一流可由多个程序写入，不让某一行的本机编码污染其他 UTF-8 行。
+	if !utf8.Valid(data) {
+		for {
+			i := bytes.IndexByte(data, '\n')
+			if i < 0 {
+				break
+			}
+			text.WriteString(decodeShellOutput(data[:i+1]))
+			data = data[i+1:]
+		}
+	}
 	// 64 KiB 截断可能切开最后一个汉字，不能因此把前面完整的 UTF-8 误判为本机编码。
 	if w.truncated && !utf8.Valid(data) {
-		for n := 1; n < utf8.UTFMax && n < len(data); n++ {
+		for n := 1; n < utf8.UTFMax && n <= len(data); n++ {
 			tail := data[len(data)-n:]
 			if !utf8.FullRune(tail) && utf8.Valid(data[:len(data)-n]) {
 				data = data[:len(data)-n]
 				break
 			}
 		}
+		// 按非 EOF 解码时短输入只表示末尾还有未闭合的 GB18030 字符。
+		if !utf8.Valid(data) {
+			dst := make([]byte, len(data)*utf8.UTFMax)
+			_, used, err := simplifiedchinese.GB18030.NewDecoder().Transform(dst, data, false)
+			if err == transform.ErrShortSrc {
+				data = data[:used]
+			}
+		}
 	}
-	text := decodeShellOutput(data)
+	text.WriteString(decodeShellOutput(data))
 	if w.truncated {
-		text += fmt.Sprintf("\n... [输出已截断：单流上限 %d 字节] ...", w.limit)
+		fmt.Fprintf(&text, "\n... [输出已截断：单流上限 %d 字节] ...", w.limit)
 	}
-	return text
+	return text.String()
 }
 
 type shellTool struct{ ts *toolset }
@@ -69,7 +93,7 @@ type shellTool struct{ ts *toolset }
 func (t *shellTool) Name() string { return ToolShell }
 
 func (t *shellTool) Description() string {
-	return "在 Windows Job Object 托管下执行命令行，整棵子进程树在超时或取消时被强制终止。shell 取 powershell（默认）、pwsh 或 bash。"
+	return "执行构建、运行程序或组合命令，超时或取消时终止整棵子进程树。读取文件、搜索内容、查找路径优先分别用 read、grep、glob。PowerShell 默认按 UTF-8 读取文本。"
 }
 
 func (t *shellTool) Parameters() json.RawMessage {
@@ -77,7 +101,7 @@ func (t *shellTool) Parameters() json.RawMessage {
   "type": "object",
   "properties": {
     "command": { "type": "string", "description": "要执行的命令行" },
-    "shell": { "type": "string", "enum": ["powershell", "pwsh", "bash"], "description": "解释器，默认 powershell" },
+    "shell": { "type": "string", "enum": ["powershell", "pwsh", "bash"], "description": "通常省略，自动优先使用 pwsh，找不到时使用 Windows PowerShell 5.1。显式指定时只使用指定解释器。" },
     "cwd": { "type": "string", "description": "工作目录，默认会话工作目录" },
     "timeout_sec": { "type": "integer", "description": "超时秒数，默认 120" }
   },
@@ -107,7 +131,7 @@ func (t *shellTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 		return "", fmt.Errorf("工作目录不存在或不是目录: %s", cwd)
 	}
 
-	name, argv, err := shellCommandLine(strings.ToLower(strings.TrimSpace(args.Shell)), args.Command)
+	cmd, err := shellCommand(strings.ToLower(strings.TrimSpace(args.Shell)), args.Command)
 	if err != nil {
 		return "", err
 	}
@@ -115,8 +139,9 @@ func (t *shellTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSec)*time.Second)
 	defer cancel()
 
-	cmd := exec.Command(name, argv...)
 	cmd.Dir = cwd
+	// 后代可能继承输出管道，限制主进程退出后 os/exec 等待管道关闭的时间。
+	cmd.WaitDelay = killGrace / 2
 	stdout := &capWriter{limit: outputCapBytes}
 	stderr := &capWriter{limit: outputCapBytes}
 	cmd.Stdout = stdout
@@ -126,6 +151,7 @@ func (t *shellTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	if startErr != nil {
 		return "", fmt.Errorf("启动命令失败: %w", startErr)
 	}
+	defer job.close()
 
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
@@ -144,12 +170,10 @@ func (t *shellTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 		select {
 		case runErr = <-waitDone:
 		case <-time.After(killGrace):
-			runErr = errors.New("进程树未在宽限时间内退出")
+			// Wait 未完成时复制协程仍可能写缓冲区，不能并发读取。
+			return "", fmt.Errorf("%w：进程树未在宽限时间内退出", runCtx.Err())
 		}
 	}
-	// 关闭作业句柄后仍存活的进程由 KILL_ON_JOB_CLOSE 兜底终止，不会留下孤儿进程。
-	job.close()
-
 	var b strings.Builder
 	if stdout.Len() > 0 {
 		b.WriteString(stdout.String())
@@ -176,19 +200,65 @@ func (t *shellTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	return b.String(), nil
 }
 
-// shellCommandLine 按解释器类型拼出可执行文件与参数。
-func shellCommandLine(shell, command string) (string, []string, error) {
-	// Windows PowerShell 重定向到管道时默认使用 OEM 代码页，统一双向管道的文本编码。
-	if shell == "" || shell == "powershell" || shell == "pwsh" {
-		command = "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + command
+// 默认解释器在首次使用时按守护进程的 PATH 选定，所有会话共用。
+var defaultPowerShell = sync.OnceValue(func() string {
+	if path, err := exec.LookPath("pwsh.exe"); err == nil {
+		return path
 	}
+	return "powershell"
+})
+
+// Windows PowerShell 5.1 读取无 BOM 文件时使用系统代码页，管道编码无法纠正已误读的文本。
+// 只设置读取命令的默认值，保留显式 -Encoding 和各版本的写入行为。
+const powerShellPrefix = `[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8'
+$PSDefaultParameterValues['Select-String:Encoding'] = 'UTF8'
+`
+
+// 先解析审批过的完整原文，防止状态检查令残缺脚本变得可执行。
+// 调用运算符会掩盖块内最后一条命令的失败，必须在块内读取 $?，显式 exit 则直接保留。
+// 命名块外不允许普通语句，检查放在最后一个执行块的右花括号前。
+const powerShellBootstrap = powerShellPrefix + `& (& {
+try {
+    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false, $true), $false)
+    try { $source = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    $ast = [scriptblock]::Create($source).Ast
+    $check = [Environment]::NewLine + 'if (-not $?) { exit 1 }' + [Environment]::NewLine
+    $last = $ast.EndBlock
+    if (!$last) { $last = $ast.ProcessBlock }
+    if (!$last) { $last = $ast.BeginBlock }
+    if ($last -and !$last.Unnamed) {
+        $source = $source.Insert($last.Extent.EndOffset - 1, $check)
+    } elseif ($last) {
+        $source += $check
+    }
+    [scriptblock]::Create($source)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+})`
+
+// 每次调用独占一个输入管道，正文不经过 Windows 命令行长度限制和参数转义。
+func shellCommand(shell, command string) (*exec.Cmd, error) {
 	switch shell {
-	case "", "powershell":
-		return "powershell", []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
-	case "pwsh":
-		return "pwsh", []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+	case "":
+		shell = defaultPowerShell()
+	case "powershell", "pwsh":
 	case "bash":
-		return "bash", []string{"-c", command}, nil
+		return exec.Command("bash", "-c", command), nil
+	default:
+		return nil, fmt.Errorf("不支持的 shell %q，只接受 powershell、pwsh 或 bash", shell)
 	}
-	return "", nil, fmt.Errorf("不支持的 shell %q，只接受 powershell、pwsh 或 bash", shell)
+	cmd := exec.Command(shell, "-NoProfile", "-NonInteractive", "-Command", powerShellBootstrap)
+	cmd.Stdin = strings.NewReader(command)
+	cmd.Env = os.Environ()
+	// Python 在重定向时可能沿用本机代码页，显式配置始终优先。
+	for _, setting := range []string{"PYTHONUTF8=1", "PYTHONIOENCODING=utf-8"} {
+		key, _, _ := strings.Cut(setting, "=")
+		if _, ok := os.LookupEnv(key); !ok {
+			cmd.Env = append(cmd.Env, setting)
+		}
+	}
+	return cmd, nil
 }

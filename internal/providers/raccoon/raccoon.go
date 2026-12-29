@@ -440,12 +440,26 @@ func (p *Provider) supportsImage(modelID string) bool {
 	return supportsImage(modelID)
 }
 
+// maxConfirmedTokens 限制进程内已确认令牌去重集合的最大容量，兜底防无界增长。
+const maxConfirmedTokens = 1024
+
 // markConfirmed 记录一次成功的业务会话确认。
 func (p *Provider) markConfirmed(token string) {
 	if token == "" {
 		return
 	}
 	p.mu.Lock()
+	if len(p.confirmed) >= maxConfirmedTokens {
+		nowMs := p.now().UnixMilli()
+		for tok := range p.confirmed {
+			if exp := jwtExpiresAtMs(tok); exp > 0 && exp <= nowMs {
+				delete(p.confirmed, tok)
+			}
+		}
+		if len(p.confirmed) >= maxConfirmedTokens {
+			clear(p.confirmed)
+		}
+	}
 	p.confirmed[token] = struct{}{}
 	p.mu.Unlock()
 }

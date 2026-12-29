@@ -26,8 +26,11 @@ func (s *dispatchService) taskAnswer(ctx context.Context, p api.TaskAnswerParams
 	if err != nil {
 		return result, mapDispatchGetError(err, p.RunID)
 	}
-	if err := checkWorkspaceScope(p.WorkspacePath, rec.WorkspacePath); err != nil {
-		return result, err
+	// 原生会话按运行归属定位跨项目任务，外部调用仍须提供对应目标目录。
+	if sourceSessionID == "" {
+		if err := checkWorkspaceScope(p.WorkspacePath, rec.WorkspacePath); err != nil {
+			return result, err
+		}
 	}
 	if err := checkTaskSessionScope(sourceSessionID, rec); err != nil {
 		return result, err

@@ -37,7 +37,7 @@ MyAgent 是用 Go 编写的个人专用 Agent 工具，单文件可执行程序�
 
 **渠道移植前置阅读**：移植 JetHub 某个渠道前，先读 `<ref-repos>/JetHub/docs/agent-notes/` 下该渠道的 `providers-*.md` 与 `protocol-wire.md`。
 
-**开发协议与服务端选型**：自 T018 起 dev-pro 调度协议切到服务端选型（`internal/daemon/selection.go`、`internal/selection/`）。主 Agent 只提交任务事实 `facts` 与委派快照 `delegation`，模型与档位由服务端受理时决定，回收时按运行提交验收评价（`task.review.submit`），下一次下发即用最新有效样本。
+**开发协议与服务端选型**：自 T018 起 dev-pro 调度协议切到服务端选型（`internal/daemon/selection.go`、`internal/selection/`）。主 Agent 可运行 `pick-model.py --plan` 批量选型，也可直接提交任务。规划和直接提交都优先使用用户指派 `userAssignment`（model、instruction），无需二次确认。主 Agent 可用 `agentAssignment`（model、reason）调整自动推荐，不覆盖用户指派。规划异常时沿用用户指令直接下发。反馈、档案和评分故障不阻断正常委派与回收，清单完成标记不作验收评价。跨项目时显式指定目标工作区（MCP 用 `workspacePath`，原生 dispatch 用 `project`，CLI 用 `--project`），规划、提交、等待与回收沿用同一目标，省略目标时 MCP 与原生工具默认使用当前工作区。下发提交任务事实 `facts` 与委派快照 `delegation` 并沿用计划，回收时按运行提交验收评价（`task.review.submit`），下一次下发即用最新有效样本。
 
 - 清单文件名新旧并存：新协议用 `任务清单-<范围>.md` 与「**任务清单编号：**」，旧宿主、T018 及更早沿用 `切片清单-<范围>.md` 与「**切片清单编号：**」；两套表头与归档由 `internal/daemon/slices.go` 一并解析。历史清单与已归档清单不改名、不回写。
 - 清单编号续接沿用 `Document/开发文档/切片清单编号.json`（文件名不改），新建清单前按 `dev-pro/reference/slice-list-format.md` 的水位线规则取最大值，新旧编号不并行发号。

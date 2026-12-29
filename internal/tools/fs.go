@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,7 @@ func (t *readTool) Parameters() json.RawMessage {
   "type": "object",
   "properties": {
     "path": { "type": "string", "description": "文件路径，相对路径相对工作目录" },
+    "encoding": ` + textEncodingSchema + `,
     "offset": { "type": "integer", "description": "起始行号，1-based，默认 1" },
     "limit": { "type": "integer", "description": "最多返回的行数，默认 200" }
   },
@@ -39,9 +41,10 @@ func (t *readTool) Parameters() json.RawMessage {
 
 func (t *readTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
 	var args struct {
-		Path   string `json:"path"`
-		Offset int    `json:"offset"`
-		Limit  int    `json:"limit"`
+		Path     string `json:"path"`
+		Encoding string `json:"encoding"`
+		Offset   int    `json:"offset"`
+		Limit    int    `json:"limit"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return "", err
@@ -57,15 +60,25 @@ func (t *readTool) Execute(_ context.Context, raw json.RawMessage) (string, erro
 	}
 
 	path := t.ts.resolve(args.Path)
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	if isBinary(data) {
-		return "", fmt.Errorf("拒绝读取二进制文件: %s", path)
+	defer f.Close()
+	reader, err := textReader(f, args.Encoding)
+	if err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return "", err
+	}
+	content, err := reader.decode(data)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
 
-	lines := splitLines(string(data))
+	lines := splitLines(content)
 	start := args.Offset - 1
 	if start >= len(lines) {
 		return fmt.Sprintf("%s 共 %d 行，起始行 %d 超出范围。", path, len(lines), args.Offset), nil

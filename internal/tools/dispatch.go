@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/ljx5346-pixel/L-Agent/internal/api"
 )
 
 // plan 只保存清单选型，submit 才会创建运行。
@@ -25,7 +27,7 @@ const (
 
 // DispatchSubmitRequest 是 dispatch 工具 submit 动作的入参；
 // 工作区与发起会话通过工具上下文传入并由服务端强制核对。
-// 自动委派只传任务事实、委派正文与追踪标识，执行器与模型档位一律由服务端统一选型决定。
+// 自动委派只传任务事实、委派正文与追踪标识，用户指派在规划阶段处理。
 type DispatchSubmitRequest struct {
 	// TaskUID 是跨项目稳定任务标识，TaskKind 取 list 或 standalone，TaskID 是清单内任务编号；
 	// ParentRunID 在返工、接力或重选时指向上一次运行。
@@ -35,13 +37,16 @@ type DispatchSubmitRequest struct {
 	ParentRunID string
 	// Facts 是任务客观特征的 JSON 对象原文，字段名与 api.TaskFacts 一致；
 	// 不得夹带执行器、档位、模型或授权字段，服务端按选型策略统一裁决。
-	Facts json.RawMessage
+	Facts           json.RawMessage
+	UserAssignment  *api.UserAssignment  `json:"userAssignment,omitempty"`
+	AgentAssignment *api.AgentAssignment `json:"agentAssignment,omitempty"`
+
 	// Delegation 是委派正文、技术栈、依赖与验收条件快照的 JSON 对象原文，
 	// 字段名与 api.DelegationSnapshot 一致。
 	Delegation json.RawMessage
 	ListID     string
 	SliceID    string
-	// Project 可选；若显式传入必须与当前绑定工作区一致，跨工作区将被服务端拒绝。
+	// Project 省略时沿用发起会话工作区。
 	Project string
 	// Prompt 与 PromptFile 二选一。
 	Prompt     string
@@ -352,8 +357,8 @@ func (t *dispatchTool) Name() string { return ToolDispatch }
 
 func (t *dispatchTool) Description() string {
 	return "向统一执行器框架下发与回收任务（自动绑定当前工作区与发起会话）：" +
-		"catalog 查看可用执行器与模型目录；plan 在制作清单时批量选型并保存，不下发；submit 提交任务并沿用计划，只传任务事实 facts、委派 delegation 与追踪标识" +
-		"（执行器与模型档位由服务端按选型策略统一决定，不接受任意模型、档位、坐标或绕过标志）；" +
+		"catalog 查看可用执行器与模型目录；plan 在制作清单时批量选型并保存，不下发；submit 可直接下发或沿用计划，可传任务事实 facts、委派 delegation 与追踪标识" +
+		"（用户明确指派用 userAssignment，主 Agent 调整推荐用 agentAssignment，用户指派始终优先，submit 不直接传坐标）；" +
 		"get 按 run_id 查询详情；list 列出本会话任务；wait 按 all 或 any 挂起等待单条或多条任务（支持限时，不轮询模型、不占执行名额）；" +
 		"status 兼容单条查询/等待；cancel 取消活动任务；answer 按 request_id 直接回答运行中 self 任务挂起的 ask_user 提问" +
 		"（request_id 从 get/status/wait 返回摘要的 health.question 中获取）；" +
@@ -370,21 +375,23 @@ func (t *dispatchTool) Parameters() json.RawMessage {
       "enum": ["catalog", "plan", "submit", "get", "status", "list", "wait", "cancel", "answer", "decision", "review"],
       "description": "要执行的动作"
     },
-    "tasks": { "type": "array", "items": {"type":"object"}, "description": "plan：提供 list 与多个 {taskId, facts}；独立任务省略 list，改用 {requestId, facts}" },
-    "project": { "type": "string", "description": "submit：可选项目根路径；若提供必须与当前会话工作区一致" },
-    "executor": { "type": "string", "description": "已废弃：自动委派不再接受指定执行器，请改传 facts 与 delegation，由服务端统一选型" },
-    "tier": { "type": "string", "description": "已废弃：自动委派不再接受指定档位，请改传 facts 与 delegation，由服务端统一选型" },
-    "model_source": { "type": "string", "description": "已废弃：自动委派不再接受指定模型来源，请改传 facts 与 delegation" },
-    "model_id": { "type": "string", "description": "已废弃：自动委派不再接受指定模型标识，请改传 facts 与 delegation" },
-    "reasoning": { "type": "string", "description": "已废弃：自动委派不再接受指定推理强度，请改传 facts 与 delegation" },
-    "coord": { "type": "string", "description": "已废弃：自动委派不再接受执行坐标，请改传 facts 与 delegation" },
+    "tasks": { "type": "array", "items": {"type":"object"}, "description": "plan：提供 list 与多个 {taskId, facts}；独立任务省略 list，改用 {requestId, facts}。用户明确指派时增加 userAssignment 对象，model 填档位名，instruction 填用户指令依据。主 Agent 可用 agentAssignment 指定 model 和 reason，用户指派始终优先" },
+    "project": { "type": "string", "description": "目标项目根路径，默认当前工作区；跨项目时规划、提交、等待与回收沿用同一目标" },
+    "executor": { "type": "string", "description": "已废弃：请使用 userAssignment 或 agentAssignment" },
+    "tier": { "type": "string", "description": "已废弃：请使用 userAssignment 或 agentAssignment" },
+    "model_source": { "type": "string", "description": "已废弃：请使用 userAssignment 或 agentAssignment" },
+    "model_id": { "type": "string", "description": "已废弃：请使用 userAssignment 或 agentAssignment" },
+    "reasoning": { "type": "string", "description": "已废弃：请使用 userAssignment 或 agentAssignment" },
+    "coord": { "type": "string", "description": "已废弃：请使用 userAssignment 或 agentAssignment" },
     "prompt": { "type": "string", "description": "submit：任务提示词正文，与 prompt_file 二选一" },
-    "prompt_file": { "type": "string", "description": "submit：任务提示词文件路径（相对当前工作区或绝对路径），与 prompt 二选一" },
+    "prompt_file": { "type": "string", "description": "submit：任务提示词文件路径（相对目标工作区或绝对路径），与 prompt 二选一" },
     "title": { "type": "string", "description": "submit：任务标题，省略按切片描述或提示词首行生成" },
     "task_uid": { "type": "string", "description": "submit：跨项目稳定任务标识 taskUid，独立任务可省略" },
     "task_kind": { "type": "string", "enum": ["list", "standalone"], "description": "submit：任务形态，list 为清单任务、standalone 为独立任务，省略按清单编号推断" },
     "task_id": { "type": "string", "description": "submit：清单内任务编号 taskId，与 slice 同时提供时须一致" },
     "parent_run_id": { "type": "string", "description": "submit：返工、接力或重选时指向上一次运行的 runId" },
+    "userAssignment": {"type":"object","description":"submit：用户明确指定的档位及指令依据，优先于旧计划与主 Agent 指派","properties":{"model":{"type":"string"},"instruction":{"type":"string"}},"required":["model","instruction"]},
+    "agentAssignment": {"type":"object","description":"submit：主 Agent 调整自动推荐的档位与理由","properties":{"model":{"type":"string"},"reason":{"type":"string"}},"required":["model","reason"]},
     "facts": { "type": "object", "description": "submit：任务客观特征对象（category、taskType、techStack、difficulty、importance、riskLevel、verificationMode、acceptanceCriteria 等），不得包含执行器、档位、模型或授权字段" },
     "delegation": { "type": "object", "description": "submit：委派快照对象（prompt、promptFile、techStack、filesScope、readFiles、dependencies、acceptance 等），不得包含执行器、档位、模型或授权字段" },
     "list": { "type": "string", "description": "submit：可选切片清单编号（如 T013），须与 slice 同时提供或同时省略" },
@@ -427,6 +434,9 @@ func (t *dispatchTool) Parameters() json.RawMessage {
 // dispatchArgs 是 dispatch 工具的参数结构。
 // executor、tier、model_source、model_id、reasoning 与 coord 仅用于识别旧客户端并给出迁移提示。
 type dispatchArgs struct {
+	UserAssignment  *api.UserAssignment  `json:"userAssignment,omitempty"`
+	AgentAssignment *api.AgentAssignment `json:"agentAssignment,omitempty"`
+
 	Tasks         json.RawMessage `json:"tasks"`
 	Action        string          `json:"action"`
 	Executor      string          `json:"executor"`
@@ -493,13 +503,14 @@ func (t *dispatchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	// 通过工具上下文传递绑定的工作区与发起会话，由服务端核对归属。
 	callCtx := WithDispatchContext(ctx, DispatchContext{
 		WorkspacePath: t.ts.cwd,
+		TargetProject: t.ts.resolve(args.Project),
 		SessionID:     strings.TrimSpace(t.ts.opts.SessionID),
 	})
 
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {
 	case DispatchActionPlan:
-		if len(legacySelectionFields(args)) != 0 {
-			return "", fmt.Errorf("规划只接受清单编号和任务事实")
+		if len(legacySelectionFields(args)) != 0 || args.UserAssignment != nil || args.AgentAssignment != nil {
+			return "", fmt.Errorf("请在规划项中提供任务事实，用户指派使用 userAssignment")
 		}
 		planner, ok := backend.(interface {
 			PlanDispatch(context.Context, string, json.RawMessage) (string, error)
@@ -561,10 +572,10 @@ func legacySelectionFields(args dispatchArgs) []string {
 }
 
 // runDispatchSubmit 校验 submit 动作的参数后提交下发；不再填默认共享 adhoc 编号。
-// 自动委派只传任务事实与委派快照，执行器与档位一律由服务端选型决定。
+// 自动推荐和显式指派都由服务端解析执行坐标。
 func runDispatchSubmit(ctx context.Context, backend DispatchBackend, ts *toolset, args dispatchArgs) (string, error) {
 	if legacy := legacySelectionFields(args); len(legacy) > 0 {
-		return "", fmt.Errorf("自动委派已收回指定模型权限：不再接受 %s，请改传 facts 与 delegation，由服务端按选型策略决定执行器与档位", strings.Join(legacy, "、"))
+		return "", fmt.Errorf("提交阶段不接受 %s，请使用 userAssignment 或 agentAssignment", strings.Join(legacy, "、"))
 	}
 	hasPrompt := strings.TrimSpace(args.Prompt) != ""
 	hasFile := strings.TrimSpace(args.PromptFile) != ""
@@ -583,10 +594,11 @@ func runDispatchSubmit(ctx context.Context, backend DispatchBackend, ts *toolset
 	}
 
 	req := DispatchSubmitRequest{
-		TaskUID:      strings.TrimSpace(args.TaskUID),
-		TaskKind:     strings.TrimSpace(args.TaskKind),
-		TaskID:       strings.TrimSpace(args.TaskID),
-		ParentRunID:  strings.TrimSpace(args.ParentRunID),
+		TaskUID:        strings.TrimSpace(args.TaskUID),
+		TaskKind:       strings.TrimSpace(args.TaskKind),
+		TaskID:         strings.TrimSpace(args.TaskID),
+		ParentRunID:    strings.TrimSpace(args.ParentRunID),
+		UserAssignment: args.UserAssignment, AgentAssignment: args.AgentAssignment,
 		Facts:        args.Facts,
 		Delegation:   args.Delegation,
 		ListID:       strings.TrimSpace(args.ListID),
@@ -865,6 +877,9 @@ func formatDispatchDecision(dec DispatchDecision) string {
 
 // formatDispatchReview 把验收评价记录压成模型可读文本。
 func formatDispatchReview(rec DispatchReviewRecord) string {
+	if rec.ReviewID == "" && rec.ReviewStatus == "unreviewed" {
+		return rec.Summary
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "验收评价：run_id=%s review_id=%s 修订=%d", rec.RunID, rec.ReviewID, rec.Revision)
 	if rec.ReviewStatus != "" {

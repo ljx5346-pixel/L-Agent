@@ -70,8 +70,32 @@ func contractResultSchema(contract *executor.ResultContract) string {
 	return string(contract.SchemaJSON())
 }
 
-// persistSelection 将请求键与档案一次提交。任一快照写入失败时不能留下可被队列捞起的运行。
+// persistSelection 优先原子保存完整证据，归档故障时单独受理下发，后续按运行号补录。
 func (s *dispatchService) persistSelection(ctx context.Context, rec *store.Dispatch, selected *taskSelection) error {
+	original := selected.frozen.TaskUID
+	err := s.persistWithArchive(ctx, rec, selected)
+	if err == nil || ctx.Err() != nil || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrInvalidConfig) {
+		return err
+	}
+	// 既有身份和父子关系必须先核实，不能跳过跨项目校验或重复接管。
+	if (original != "" || selected.frozen.ParentRunID != "") && selected.frozen.Attempt == 0 {
+		return err
+	}
+	s.logger.Warn("档案写入失败，单独保存下发记录", "run", rec.RunID, "err", err)
+	saved, created, saveErr := s.d.dispatches.CreateTask(ctx, *rec)
+	if saveErr != nil {
+		return saveErr
+	}
+	if !created {
+		return store.ErrConflict
+	}
+	*rec = saved
+	selected.frozen.TaskUID = original
+	selected.frozen.Attempt = 0
+	return nil
+}
+
+func (s *dispatchService) persistWithArchive(ctx context.Context, rec *store.Dispatch, selected *taskSelection) error {
 	tx, err := s.selectionDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

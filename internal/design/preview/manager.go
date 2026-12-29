@@ -647,8 +647,9 @@ func (m *Manager) CloseLease(leaseID string, immediate bool) (Status, error) {
 
 	t.mu.Lock()
 	delete(t.callerLeases, leaseID)
-	shouldReleaseNow := immediate && len(t.callerLeases) == 0 && t.activeClients == 0 && t.runtimeLeaseID != ""
-	shouldScheduleGrace := !immediate && len(t.callerLeases) == 0 && t.activeClients == 0 && t.runtimeLeaseID != ""
+	hasWorkload := t.runtimeLeaseID != "" || t.historical
+	shouldReleaseNow := immediate && len(t.callerLeases) == 0 && t.activeClients == 0 && hasWorkload
+	shouldScheduleGrace := !immediate && len(t.callerLeases) == 0 && t.activeClients == 0 && hasWorkload
 	if shouldScheduleGrace {
 		t.scheduleDisconnectReleaseLocked(m.disconnectGrace)
 	}
@@ -661,6 +662,53 @@ func (m *Manager) CloseLease(leaseID string, immediate bool) (Status, error) {
 	}
 	m.markClaimReleased(leaseID)
 	return snap, nil
+}
+
+// evictIfDisconnected 在无活跃客户端且无调用方租约时，安全摘除目标、关闭监听端口并释放底层运行租约。
+// 严格遵循 m.mu -> t.mu 的加锁顺序，避免与 ensureTarget/CloseTarget 竞态或死锁。
+func (m *Manager) evictIfDisconnected(t *Target, reason string) {
+	if t == nil {
+		return
+	}
+	m.mu.Lock()
+	t.mu.Lock()
+	if t.closed || t.activeClients > 0 || len(t.callerLeases) > 0 || (t.runtimeLeaseID == "" && !t.historical) {
+		t.mu.Unlock()
+		m.mu.Unlock()
+		return
+	}
+	if cur, ok := m.targets[t.key]; ok && cur == t {
+		delete(m.targets, t.key)
+	}
+	leaseID := t.runtimeLeaseID
+	t.runtimeLeaseID = ""
+	t.devURL = ""
+	t.disconnectTimer = nil
+	t.initialConnectTimer = nil
+	if t.status != designrt.StatusError {
+		t.status = designrt.StatusIdle
+	}
+	t.updatedAt = time.Now().UnixMilli()
+	snap := t.statusSnapshotLocked()
+	closedEv := ClosedEvent{
+		ID:            t.id,
+		WorkspacePath: t.workspace,
+		Revision:      t.revision,
+		Historical:    t.historical,
+		PreviewKey:    t.key,
+		Reason:        reason,
+		Timestamp:     t.updatedAt,
+	}
+	t.mu.Unlock()
+	m.mu.Unlock()
+
+	t.closeServer()
+	if leaseID != "" && m.runtime != nil {
+		_, _ = m.runtime.CloseLease(leaseID, false)
+	}
+	m.ForgetClaims(t.key)
+	m.emitStatus(snap)
+	m.emitClosed(closedEv)
 }
 
 // CloseTarget 关闭指定稿件（或指定历史版本）的预览源，立即释放关联运行租约与 HTTP 端口。

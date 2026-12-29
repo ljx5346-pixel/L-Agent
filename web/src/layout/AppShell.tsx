@@ -18,7 +18,6 @@ import {
   Layers,
   MessageCircle,
   MessageSquare,
-  Play,
   Plug,
   RefreshCw,
   Settings,
@@ -65,8 +64,6 @@ function renderNavIcon(id: NavId): ReactNode {
       return <Layers size={16} />;
     case 'archive':
       return <Archive size={16} />;
-    case 'replay':
-      return <Play size={16} />;
     case 'design':
       return <Design size={16} />;
     case 'terminal':

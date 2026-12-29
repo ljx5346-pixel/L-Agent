@@ -459,3 +459,21 @@ func nullFloatToPtr(v sql.NullFloat64) *float64 {
 	f := v.Float64
 	return &f
 }
+
+// ExecutionTiers 从执行目录直接取坐标和启停状态，避免成本快照损坏时连指定档位也无法解析。
+func (d *DB) ExecutionTiers(ctx context.Context) ([]SelectionCostProfile, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT template_name,tier_name,coord,readiness FROM executor_scores ORDER BY template_name,tier_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tiers []SelectionCostProfile
+	for rows.Next() {
+		var p SelectionCostProfile
+		if err := rows.Scan(&p.TemplateName, &p.TierName, &p.Coord, &p.Readiness); err != nil {
+			return nil, err
+		}
+		tiers = append(tiers, p)
+	}
+	return tiers, rows.Err()
+}

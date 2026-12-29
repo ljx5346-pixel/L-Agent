@@ -134,12 +134,15 @@ func (s *logwatchService) resolveTaskLogStream(workspace, streamID, runID string
 		}
 		resolved, ok := s.lookupByRun(run)
 		if !ok {
-			// 运行未登记流时按记录中的日志路径临时打开，供断线后继续读取。
+			// 运行未登记流时按记录中的日志路径临时打开，供断线后继续读取；标记为隐式流由空闲超时自动回收。
 			meta, err := s.openRunLog(workspace, run, api.TaskLogsOpenParams{WorkspacePath: workspace})
 			if err != nil {
 				return nil, err
 			}
 			id = meta.StreamID
+			if implicitStream := s.lookupStream(id); implicitStream != nil {
+				implicitStream.setImplicit()
+			}
 		} else {
 			id = resolved
 		}
@@ -148,6 +151,7 @@ func (s *logwatchService) resolveTaskLogStream(workspace, streamID, runID string
 	if stream == nil {
 		return nil, logwatchNotFound(id)
 	}
+	stream.touch()
 	meta := stream.snapshot()
 	if !strings.EqualFold(meta.WorkspacePath, workspace) {
 		return nil, rpc.InvalidParams("工作区与日志流不一致，拒绝跨工作区访问日志")

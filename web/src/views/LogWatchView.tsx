@@ -206,12 +206,15 @@ function sameWorkspace(a: string, b: string): boolean {
   return normalize(a) === normalize(b);
 }
 
+const MAX_LOG_LINES = 5000;
+
 function mergeLines(current: readonly LogLine[], incoming: readonly LogLine[]): LogLine[] {
   if (incoming.length === 0) {
     return current.length === 0 ? [] : [...current];
   }
   if (incoming.length === 1 && incoming[0]!.seq > (current.at(-1)?.seq ?? 0)) {
-    return [...current, incoming[0]!];
+    const next = [...current, incoming[0]!];
+    return next.length > MAX_LOG_LINES ? next.slice(next.length - MAX_LOG_LINES) : next;
   }
   const bySeq = new Map<number, LogLine>();
   for (const line of current) {
@@ -220,7 +223,8 @@ function mergeLines(current: readonly LogLine[], incoming: readonly LogLine[]): 
   for (const line of incoming) {
     bySeq.set(line.seq, line);
   }
-  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  return sorted.length > MAX_LOG_LINES ? sorted.slice(sorted.length - MAX_LOG_LINES) : sorted;
 }
 
 function lineSearchText(line: LogLine): string {
@@ -234,15 +238,38 @@ function elapsedClock(now: number, since: number) {
     .map(value => String(value).padStart(2, '0')).join(':');
 }
 
+// 窗格关闭后可能收不到任务终态，只保留最近活跃的 128 个任务，避免常驻窗口无限累积。
+const MAX_CLOCK_RUNS = 128;
+const logProgress = new Map<string, { seq: number; updatedAt: number }>();
+
 /** 秒钟独立刷新，避免每秒重新渲染日志列表。 */
-function RunClock({ startedAt, latest }: { startedAt: number; latest?: LogLine }) {
-  const [now, setNow] = useState(Date.now);
+function RunClock({ runId, startedAt, latest }: { runId: string; startedAt: number; latest?: LogLine }) {
+  const [, setTick] = useState(0);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    // WebView2 在后台可能暂停定时器，恢复时立即刷新，避免拿旧时钟减去后台收到的新行时间。
+    const refresh = () => setTick(value => value + 1);
+    const timer = window.setInterval(refresh, 1000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, []);
-  // 文件回放时接收时间可能晚于实际输出，优先采用日志自带时间。
-  const updatedAt = latest?.timestamp || latest?.receivedAt || 0;
+  const now = Date.now();
+  // 重新挂载时补读可能分多页返回，只有超过该任务已见的最大序号才算新输出。
+  const previous = logProgress.get(runId);
+  const seq = latest?.seq ?? 0;
+  const updatedAt = previous && seq <= previous.seq
+    ? previous.updatedAt
+    : latest?.timestamp || latest?.receivedAt || 0;
+  useLayoutEffect(() => {
+    if (!updatedAt || seq <= (logProgress.get(runId)?.seq ?? 0)) return;
+    logProgress.delete(runId);
+    logProgress.set(runId, { seq, updatedAt });
+    if (logProgress.size > MAX_CLOCK_RUNS) logProgress.delete(logProgress.keys().next().value!);
+  }, [runId, seq, updatedAt]);
   return <>
     <span className="ma-logwatch__footer-counts">已运行 {elapsedClock(now, startedAt)}</span>
     <span className="ma-logwatch__footer-counts">距上次更新 {elapsedClock(now, updatedAt)}</span>
@@ -945,6 +972,9 @@ export function LogWatchView({
   const displayTitle = (run?.title || meta?.title || initialRef.current.title || '').trim() || '执行日志';
   const managed = kind === 'managed' || activeRunId !== '';
   const runActive = run !== null && (run.status === DISPATCH_STATUS_RUNNING || run.status === DISPATCH_STATUS_QUEUED);
+  useEffect(() => {
+    if (run && !runActive) logProgress.delete(run.runId);
+  }, [run, runActive]);
   const canStopProcess = managed && runActive;
   const followingStopped = meta?.status === LOGWATCH_STATUS_CLOSED;
 
@@ -1207,7 +1237,7 @@ export function LogWatchView({
           {filterQuery.trim() !== '' || errorOnly ? `${visibleLines.length} / ` : ''}{historyCursor && !clearedSeq ? '已加载 ' : ''}{unclearedLines.length} 条
         </span>
         {managed && run?.status === DISPATCH_STATUS_RUNNING && (
-          <RunClock startedAt={run.startedAt} latest={lines.at(-1)} />
+          <RunClock runId={run.runId} startedAt={run.startedAt} latest={lines.at(-1)} />
         )}
         {managed && run && !runActive && run.errorMessage !== '' && (
           <span className="ma-logwatch__footer-error" title={run.errorMessage}>{run.errorMessage}</span>
@@ -1220,6 +1250,7 @@ export function LogWatchView({
             onClick={() => {
               const last = lines[lines.length - 1];
               setClearedSeq(last ? last.seq : 0);
+              setLines([]);
               setHiddenCount(0);
               setExpandedSeq(null);
               setUnseen(0);

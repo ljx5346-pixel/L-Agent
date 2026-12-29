@@ -14,7 +14,7 @@ import (
 )
 
 // 通用任务 RPC 入口：复用 dispatch 服务的受理、查询、列表与取消，
-// runId 贯穿全部入口；所有操作限定到请求指定的工作区，拒绝跨工作区访问。
+// runId 贯穿全部入口；跨项目操作沿用任务创建时指定的目标工作区。
 
 func (s *dispatchService) taskSubmit(ctx context.Context, p api.TaskSubmitParams) (api.TaskRecord, error) {
 	return s.submitTask(ctx, p, nil)
@@ -46,6 +46,7 @@ func (s *dispatchService) submitTask(ctx context.Context, p api.TaskSubmitParams
 		Project: p.WorkspacePath, Prompt: p.Prompt, PromptFile: p.PromptFile, Title: p.Title,
 		Tier: p.Tier, Executor: p.Executor, Coord: p.Coord, ModelSource: p.ModelSource, ModelID: p.ModelID, Reasoning: p.Reasoning,
 		ListID: p.ListID, SliceID: p.SliceID, TaskID: p.TaskID, TaskUID: p.TaskUID, TaskKind: p.TaskKind, ParentRunID: p.ParentRunID,
+		UserAssignment: p.UserAssignment, AgentAssignment: p.AgentAssignment,
 		Facts: p.Facts, Delegation: p.Delegation, manual: manual,
 		RequestID: p.RequestID, Origin: store.DispatchOriginRPC, Metadata: string(p.Metadata),
 		Scratchpad: p.Scratchpad, TimeoutSec: p.TimeoutSec, ResultMode: p.ResultMode, ResultSchema: p.ResultSchema,
@@ -59,7 +60,7 @@ func (s *dispatchService) submitTask(ctx context.Context, p api.TaskSubmitParams
 }
 
 // resolveTaskPrompt 在 prompt 与 promptFile 之间二选一：同时提供或都为空均拒绝，
-// 相对文件路径按绑定的工作区解析，读取后保留原文文本（不拼接 HTML、不注入 DOM）。
+// 相对文件路径按目标工作区解析，读取后保留原文文本（不拼接 HTML、不注入 DOM）。
 func resolveTaskPrompt(project, prompt, promptFile string) (string, error) {
 	hasPrompt := strings.TrimSpace(prompt) != ""
 	hasFile := strings.TrimSpace(promptFile) != ""
@@ -116,10 +117,7 @@ func (s *dispatchService) taskGet(ctx context.Context, p api.TaskGetParams) (api
 	}
 	out := toTaskRecord(rec, resultJSON, false)
 	if p.IncludeDecision || p.IncludeDelegation {
-		frozen, err := s.readSelection(ctx, runID)
-		if err != nil {
-			return api.TaskRecord{}, err
-		}
+		frozen := s.optionalSelection(ctx, runID)
 		out.TaskUID, out.TaskKind, out.TaskID = frozen.TaskUID, frozen.TaskKind, rec.SliceID
 		out.ParentRunID, out.Attempt, out.SelectionMode = frozen.ParentRunID, frozen.Attempt, frozen.SelectionMode
 		out.Facts = frozen.TaskFactsSnapshot
@@ -216,7 +214,7 @@ func (s *dispatchService) taskCancel(ctx context.Context, p api.TaskCancelParams
 	return toTaskRecord(latest, nil, false), nil
 }
 
-// checkWorkspaceScope 校验请求指定的工作区与记录所属工作区一致，不一致即拒绝跨工作区访问。
+// checkWorkspaceScope 校验请求指定的工作区与记录所属工作区一致，避免在错误的目标目录操作任务。
 func checkWorkspaceScope(requested, recordWorkspace string) error {
 	trimmed := strings.TrimSpace(requested)
 	if trimmed == "" {
@@ -227,7 +225,7 @@ func checkWorkspaceScope(requested, recordWorkspace string) error {
 		return rpc.InvalidParams(err.Error())
 	}
 	if !strings.EqualFold(norm, recordWorkspace) {
-		return rpc.InvalidParams("工作区与任务记录不一致，拒绝跨工作区访问")
+		return rpc.InvalidParams("目标工作区与任务记录不一致，请指定下发时使用的 workspacePath 或 project")
 	}
 	return nil
 }

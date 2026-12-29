@@ -311,6 +311,7 @@ var (
 
 	// 多窗口精准下发：目录单占登记与工作区最长前缀解析。
 	WindowClaim            = Method[WindowClaimParams, WindowClaimResult]{"window.claim"}
+	WindowExitTasks        = Method[Empty, WindowExitTasksResult]{"window.exit_tasks"}
 	WindowResolveWorkspace = Method[WindowResolveWorkspaceParams, WindowResolveWorkspaceResult]{"window.resolve_workspace"}
 )
 
@@ -747,6 +748,10 @@ const (
 
 // DispatchSubmitParams 是 dispatch.submit 的参数，字段与表 5-2 一一对应。
 type DispatchSubmitParams struct {
+	UserAssignment  *UserAssignment  `json:"userAssignment,omitempty"`
+	AgentAssignment *AgentAssignment `json:"agentAssignment,omitempty"`
+
+	RequestID string `json:"requestId,omitempty"`
 	// Tier 是档位简称，为空时取配置的默认档位。
 	Tier string `json:"tier"`
 	// ListID 与 SliceID 组成任务身份的清单编号与切片编号部分。
@@ -836,6 +841,9 @@ type DispatchRecord struct {
 
 // TaskSubmitParams 是通用任务提交的入参；prompt 与 promptFile 二选一。
 type TaskSubmitParams struct {
+	UserAssignment  *UserAssignment  `json:"userAssignment,omitempty"`
+	AgentAssignment *AgentAssignment `json:"agentAssignment,omitempty"`
+
 	// WorkspacePath 是任务工作目录，服务端内部归一化；查询、列表与取消都以此限定范围。
 	WorkspacePath string `json:"workspacePath"`
 	// RequestID 是重试受理用的幂等键；同键同参返回原运行，同键异参报冲突。
@@ -2619,6 +2627,12 @@ type EndpointsBalanceResult struct {
 type WindowFocusEvent struct {
 	WindowID      string `json:"windowId"`
 	WorkspacePath string `json:"workspacePath"`
+}
+
+// WindowExitTasksResult 仅统计当前窗口的工作区，最后一个桌面窗口退出时覆盖全部工作区。
+type WindowExitTasksResult struct {
+	Sessions   int `json:"sessions"`
+	Dispatches int `json:"dispatches"`
 }
 
 // WindowClaimParams 是 window.claim 的参数；WorkspacePath 为空表示释放当前占用的目录。

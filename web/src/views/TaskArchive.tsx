@@ -104,25 +104,19 @@ function summarizeRuns(runs: SelectionArchiveRun[]) {
   let knownCostTotal = 0;
   let knownCostCount = 0;
   let costUnit = '';
-  let reworkOrTakeoverCount = 0;
+  let remediatedCount = 0;
   let evaluatedCount = 0;
   let voidedCount = 0;
 
-  runs.forEach((run, index) => {
+  runs.forEach((run) => {
     const cost = extractRunCost(run);
     if (cost.known && cost.amount != null) {
       knownCostTotal += cost.amount;
       knownCostCount += 1;
       if (!costUnit && cost.unit) costUnit = cost.unit;
     }
-    const latestDecision = run.decisions?.[run.decisions.length - 1];
-    const hasTakeover =
-      index > 0 ||
-      Boolean(latestDecision?.manualOverride) ||
-      Boolean(latestDecision?.snapshot?.escalated) ||
-      Boolean(latestDecision?.snapshot?.fallbackUsed) ||
-      Boolean(run.review?.remediation && run.review.remediation !== 'none');
-    if (hasTakeover) reworkOrTakeoverCount += 1;
+    // 仅统计验收记录中的补救，用户指定与自动降级均可能发生在首次执行前。
+    if (run.review?.remediation && run.review.remediation !== 'none') remediatedCount += 1;
 
     if (run.review?.voided || run.review?.reviewStatus === 'voided') {
       voidedCount += 1;
@@ -140,7 +134,7 @@ function summarizeRuns(runs: SelectionArchiveRun[]) {
     knownCostTotal,
     knownCostCount,
     formattedTotal,
-    reworkOrTakeoverCount,
+    remediatedCount,
     evaluatedCount,
     voidedCount,
   };
@@ -148,9 +142,10 @@ function summarizeRuns(runs: SelectionArchiveRun[]) {
 
 function runTakeoverTags(run: SelectionArchiveRun, index: number): string[] {
   const tags: string[] = [];
-  if (index > 0) tags.push('续跑 / 返工');
+  if (index > 0) tags.push('再次运行');
   const decision = run.decisions?.[run.decisions.length - 1];
-  if (decision?.manualOverride || decision?.snapshot?.manualOverride) tags.push('人工接管');
+  if (decision?.snapshot?.authSource === 'main_agent') tags.push('主 Agent 指派');
+  else if (decision?.manualOverride || decision?.snapshot?.manualOverride) tags.push('用户指定');
   if (decision?.snapshot?.escalated) tags.push('升档');
   if (decision?.snapshot?.fallbackUsed) tags.push('兜底');
   if (run.review?.remediation && run.review.remediation !== 'none') {
@@ -171,7 +166,8 @@ export function TaskArchive({
 }: TaskArchiveProps) {
   const { paneRef, wide } = useWidePane();
 
-  // 检索条件
+  const [evidenceRun, setEvidenceRun] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [projectScope, setProjectScope] = useState<ProjectScope>('all');
   const [projectFilter, setProjectFilter] = useState('');
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
@@ -258,6 +254,7 @@ export function TaskArchive({
       ...(stackFilter.trim() ? { stack: stackFilter.trim().slice(0, ARCHIVE_MAX_QUERY_LEN) } : {}),
       ...(versionFilter.trim() ? { version: versionFilter.trim().slice(0, ARCHIVE_MAX_QUERY_LEN) } : {}),
       ...(resolvedListId ? { listId: resolvedListId } : {}),
+      ...(kindFilter === 'list' ? { listOnly: true } : {}),
       ...(createdAfter > 0 ? { createdAfter } : {}),
       ...(createdBefore > 0 ? { createdBefore } : {}),
       offset: safeOffset,
@@ -522,6 +519,9 @@ export function TaskArchive({
         </div>
 
         <div className="ma-archive__topbar-right">
+          <Button size="sm" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(open => !open)}>
+            {filtersOpen ? '收起筛选' : '筛选'}
+          </Button>
           {hasActiveFilters && (
             <Button size="sm" onClick={resetFilters}>清除筛选</Button>
           )}
@@ -539,7 +539,7 @@ export function TaskArchive({
         </div>
       </header>
 
-      <section className="ma-archive__filters" aria-label="档案检索条件">
+      {filtersOpen && <section className="ma-archive__filters" aria-label="档案检索条件">
         {projectScope === 'all' && (
           <div className="ma-archive__filter-field">
             <Input
@@ -633,7 +633,7 @@ export function TaskArchive({
             }}
           />
         </div>
-      </section>
+      </section>}
 
       {listError && (
         <div className="ma-archive__banner ma-archive__banner--err" role="alert">
@@ -647,6 +647,7 @@ export function TaskArchive({
           <div className="ma-archive__list" role="list" aria-label="跨项目任务档案列表">
             {visibleItems.map((item) => {
               const standalone = isStandaloneItem(item);
+              const latest = item.latestStatus ? runStatusMeta(item.latestStatus) : null;
               const selected = item.taskUid === selectedTaskUid;
               const displayNo = standalone ? (item.taskNo || item.taskUid) : [item.listId, item.taskId || item.taskNo].filter(Boolean).join(' / ');
               return (
@@ -676,7 +677,10 @@ export function TaskArchive({
                     </div>
                     <div className="ma-archive__row-meta">
                       {item.category && <Tag>{item.category}</Tag>}
-                      {item.stack && <Tag>{item.stack}</Tag>}
+                      {latest && <Tag variant={latest.variant}>{latest.label}</Tag>}
+                      {item.latestTier ? <Tag>{item.latestTier}</Tag> : item.listPath && (
+                        <Tag>清单 · {[item.listedStatus, item.listedModel].filter(Boolean).join(' ') || '未标记'}</Tag>
+                      )}
                       {item.version && <Tag>版本 {item.version}</Tag>}
                       <span className="ma-archive__row-time">
                         {formatTimestamp(item.updatedAt || item.createdAt)}
@@ -765,7 +769,7 @@ export function TaskArchive({
             {!selectedTaskUid ? (
               <div className="ma-archive__empty">
                 <FileText size={24} aria-hidden="true" />
-                <strong>从左侧选择一条任务查看历次运行与选型决策证据</strong>
+                <strong>选择任务查看清单信息、执行结果与验收记录</strong>
               </div>
             ) : detailLoading && !detail ? (
               <div className="ma-archive__empty">正在加载任务档案详情…</div>
@@ -793,18 +797,23 @@ export function TaskArchive({
                   </h3>
                   <div className="ma-archive__detail-sub">
                     <span>项目：<code>{detail.task.workspacePath || '—'}</code></span>
-                    <span>建档：{formatTimestamp(detail.task.createdAt)}</span>
-                    <span>更新：{formatTimestamp(detail.task.updatedAt)}</span>
+                    {detail.task.listPath && (
+                      <span title={detail.task.listPath}>
+                        清单记录 · {detail.task.listedStatus || '未标记'} {detail.task.listedModel || ''}
+                      </span>
+                    )}
+                    <span>{detail.runs.length ? '建档' : '清单时间'}：{formatTimestamp(detail.task.createdAt)}</span>
+                    {detail.runs.length > 0 && <span>更新：{formatTimestamp(detail.task.updatedAt)}</span>}
                   </div>
 
-                  <dl className="ma-archive__kpi">
+                  {detail.runs.length > 0 && <dl className="ma-archive__kpi">
                     <div>
                       <dt>历次运行</dt>
                       <dd><strong>{detail.total}</strong> 次</dd>
                     </div>
                     <div>
-                      <dt>返工 / 接管</dt>
-                      <dd><strong>{runSummary.reworkOrTakeoverCount}</strong> 次</dd>
+                      <dt>有补救记录</dt>
+                      <dd><strong>{runSummary.remediatedCount}</strong> 次</dd>
                     </div>
                     <div>
                       <dt>验收评价</dt>
@@ -822,17 +831,17 @@ export function TaskArchive({
                         )}
                       </dd>
                     </div>
-                  </dl>
+                  </dl>}
                 </section>
 
                 {/* 历次运行、返工与接管、验收 */}
                 <section className="ma-archive__runs" aria-label="历次运行记录">
                   <div className="ma-archive__runs-head">
                     <h4>历次运行 ({detail.runs.length})</h4>
-                    <span className="ma-archive__runs-hint">点击任意运行追查该次选型快照、候选评分与验收归因</span>
+                    {detail.runs.length > 0 && <span className="ma-archive__runs-hint">选择运行查看详情</span>}
                   </div>
                   {detail.runs.length === 0 ? (
-                    <div className="ma-archive__empty-inline">该任务暂无运行记录。</div>
+                    <div className="ma-archive__empty-inline">{detail.task.listPath ? '仅有清单记录，未找到对应的下发记录。清单状态不计入模型验收统计。' : '该任务暂无运行记录。'}</div>
                   ) : (
                     <div className="ma-archive__run-list">
                       {detail.runs.map((run, index) => {
@@ -856,6 +865,7 @@ export function TaskArchive({
                               <div className="ma-archive__run-main">
                                 <span className="ma-archive__run-attempt">第 {index + 1} 次</span>
                                 <code className="ma-archive__run-id">{run.runId}</code>
+                                {run.taskUid && run.taskUid !== detail.task.taskUid && <Tag>独立下发</Tag>}
                                 <Tag variant={status.variant} icon={<StatusGlyph status={status.kind} spinning={status.kind === 'running'} />}>
                                   {status.label}
                                 </Tag>
@@ -899,22 +909,30 @@ export function TaskArchive({
                   )}
                 </section>
 
-                {/* 具体运行的决策证据与纠正操作 */}
                 {activeRun && (
-                  <SelectionDetail
-                    key={`${detailWorkspacePath}::${activeRun.runId}`}
-                    workspacePath={detailWorkspacePath}
-                    runId={activeRun.runId}
-                    currentWorkspacePath={workspacePath}
-                    archiveTask={detail.task}
-                    archiveRun={activeRun}
-                    onChanged={() => {
-                      loadList();
-                      loadDetail(detail.task.taskUid);
-                    }}
-                    onSelectRun={handleSelectNewRun}
-                    onNotify={onNotify}
-                  />
+                  <details
+                    key={activeRun.runId}
+                    className="ma-archive__evidence"
+                    open={evidenceRun === activeRun.runId}
+                    onToggle={event => setEvidenceRun(event.currentTarget.open ? activeRun.runId : '')}
+                  >
+                    <summary>选型依据与验收详情</summary>
+                    {evidenceRun === activeRun.runId && (
+                      <SelectionDetail
+                        workspacePath={detailWorkspacePath}
+                        runId={activeRun.runId}
+                        currentWorkspacePath={workspacePath}
+                        archiveTask={activeRun.taskUid === detail.task.taskUid ? detail.task : undefined}
+                        archiveRun={activeRun}
+                        onChanged={() => {
+                          loadList();
+                          loadDetail(detail.task.taskUid);
+                        }}
+                        onSelectRun={handleSelectNewRun}
+                        onNotify={onNotify}
+                      />
+                    )}
+                  </details>
                 )}
               </div>
             ) : null}

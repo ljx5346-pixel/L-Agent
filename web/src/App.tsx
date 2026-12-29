@@ -30,6 +30,7 @@ import {
   configureDesignHostFromBootstrap,
   designBindWorkspace,
   designPreviewClaim,
+  designPreviewCloseLease,
   isDesignWorkspaceConflict,
   isTrustedPreviewUrl,
   parseDesignPreviewOpenEvent,
@@ -191,7 +192,6 @@ import {
 import { SessionView, type SessionViewHandle } from './views/SessionView';
 import { SlicesView, type SliceArchiveTarget, type SlicesViewHandle } from './views/SlicesView';
 import { TaskArchive, type TaskArchiveHandle } from './views/TaskArchive';
-import { SelectionReplay } from './views/executors/SelectionReplay';
 import { TerminalView, type TerminalViewHandle } from './views/TerminalView';
 import { WorkspacePicker } from './views/WorkspacePicker';
 import { WorkspaceSetup } from './views/WorkspaceSetup';
@@ -388,8 +388,6 @@ function renderNonDesignPopoutContent(host: PopoutHostInfo, _ready: boolean): Re
           onNotify={noop}
         />
       );
-    case 'replay':
-      return <SelectionReplay workspacePath={host.workspacePath} reloadToken={0} />;
     case 'automation':
       return <ScheduleView onNewTask={noop} onOpenSession={noop} onDeleteReported={noop} />;
     case 'weixin':
@@ -1756,9 +1754,6 @@ export function App() {
         case 'open-archive':
           setLayout((prev) => openOrActivatePane(prev, 'archive'));
           return;
-        case 'open-replay':
-          setLayout((prev) => openOrActivatePane(prev, 'replay'));
-          return;
         case 'open-designs':
           openDesignDialog();
           return;
@@ -2774,11 +2769,12 @@ export function App() {
             return;
           }
           if (pathRef.current !== workspace) {
-            // 认领期间已切换项目：不把旧项目预览带入新窗口。
+            // 认领期间已切换项目：释放刚认领的租约，避免后端预览端口/租约泄漏。
             claimedPreviewQueueRef.current.delete(openId);
+            void designPreviewCloseLease({ workspacePath: workspace, leaseId: res.leaseId }).catch(() => {});
             return;
           }
-          // 认领成功后若同稿件窗口已打开，复用该窗口，不新建也不重复申请租约。
+          // 认领成功后若同稿件窗口已打开，复用该窗口，同时释放刚认领的多余租约。
           const existing = getAllPanes(layoutRef.current).find(
             (pane) =>
               pane.kind === 'design' &&
@@ -2787,6 +2783,7 @@ export function App() {
           );
           if (existing) {
             claimedPreviewQueueRef.current.delete(openId);
+            void designPreviewCloseLease({ workspacePath: workspace, leaseId: res.leaseId }).catch(() => {});
             return;
           }
           rememberClaimedPreview(openId, {
@@ -2799,6 +2796,7 @@ export function App() {
             name,
             page: '',
           });
+          claimedPreviewQueueRef.current.delete(openId);
           openDesignPane(
             designId,
             name || designId,
@@ -3436,6 +3434,9 @@ export function App() {
           } catch {
             // 取不到皮肤配置时保留默认主题，不阻塞独立窗口显示。
           }
+          if (cancelled) {
+            return;
+          }
           setPopoutHost(host);
           // 主窗口切换皮肤后独立窗口也要跟着变；只关心配置变更事件，不复用主窗口的完整事件分发。
           unsubscribe = subscribeEvents((event) => {
@@ -3772,15 +3773,6 @@ export function App() {
             reloadToken={reloadToken}
             onNotify={notifyArchive}
             onOpenRun={handleOpenArchiveRun}
-          />
-        );
-      }
-      if (pane.kind === 'replay') {
-        return (
-          <SelectionReplay
-            key={pane.id}
-            workspacePath={path}
-            reloadToken={reloadToken}
           />
         );
       }

@@ -837,10 +837,10 @@ export function DockWorkspace({
             </div>
           </div>
 
-          {/* 切换标签保留终端缓冲区和日志订阅，卸载日志视图会释放流并清空已读内容。 */}
+          {/* 切换标签保留终端缓冲区、日志订阅和任务清单的选择与筛选状态。 */}
           {group.tabs.map((tab) => {
             const active = tab.id === activeTab.id;
-            if (!active && tab.kind !== 'terminal' && tab.kind !== 'logs') return null;
+            if (!active && tab.kind !== 'terminal' && tab.kind !== 'logs' && tab.kind !== 'slices') return null;
             return (
               <div key={tab.id} className="ma-dock-pane-content" style={active ? undefined : { display: 'none' }}>
                 <PaneTools active={active}>{renderPane(tab, active && groupFocused)}</PaneTools>

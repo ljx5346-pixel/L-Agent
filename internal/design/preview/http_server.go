@@ -455,7 +455,7 @@ func (t *Target) unregisterClient(c *sseClient) {
 			t.lastBrowserLaunch = time.Time{}
 		}
 	}
-	shouldScheduleGrace := !t.closed && t.activeClients == 0 && len(t.callerLeases) == 0 && t.runtimeLeaseID != ""
+	shouldScheduleGrace := !t.closed && t.activeClients == 0 && len(t.callerLeases) == 0 && (t.runtimeLeaseID != "" || t.historical)
 	if shouldScheduleGrace {
 		t.scheduleDisconnectReleaseLocked(t.mgr.disconnectGrace)
 	}
@@ -484,37 +484,7 @@ func (t *Target) scheduleInitialConnectTimeoutLocked(delay time.Duration) {
 }
 
 func (t *Target) releaseIfDisconnected(reason string) {
-	t.mu.Lock()
-	if t.closed || t.activeClients > 0 || len(t.callerLeases) > 0 || t.runtimeLeaseID == "" {
-		t.mu.Unlock()
-		return
-	}
-	leaseID := t.runtimeLeaseID
-	t.runtimeLeaseID = ""
-	t.devURL = ""
-	t.disconnectTimer = nil
-	t.initialConnectTimer = nil
-	if t.status != designrt.StatusError {
-		t.status = designrt.StatusIdle
-	}
-	t.updatedAt = time.Now().UnixMilli()
-	snap := t.statusSnapshotLocked()
-	closedEv := ClosedEvent{
-		ID:            t.id,
-		WorkspacePath: t.workspace,
-		Revision:      t.revision,
-		Historical:    t.historical,
-		PreviewKey:    t.key,
-		Reason:        reason,
-		Timestamp:     t.updatedAt,
-	}
-	t.mu.Unlock()
-
-	if leaseID != "" && t.mgr.runtime != nil {
-		_, _ = t.mgr.runtime.CloseLease(leaseID, false)
-	}
-	t.mgr.emitStatus(snap)
-	t.mgr.emitClosed(closedEv)
+	t.mgr.evictIfDisconnected(t, reason)
 }
 
 func (t *Target) broadcastState(reload bool) {
@@ -699,12 +669,23 @@ func (t *Target) proxyWebSocket(w http.ResponseWriter, r *http.Request, devURL s
 		return
 	}
 
-	go tunnelWS(backendConn, clientConn, clientBuf)
+	go tunnelWS(backendConn, clientConn, clientBuf, t.closedCh)
 }
 
-func tunnelWS(backendConn, clientConn net.Conn, clientBuf *bufio.ReadWriter) {
+func tunnelWS(backendConn, clientConn net.Conn, clientBuf *bufio.ReadWriter, closedCh <-chan struct{}) {
 	defer backendConn.Close()
 	defer clientConn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-closedCh:
+			_ = backendConn.Close()
+			_ = clientConn.Close()
+		case <-done:
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -721,6 +702,7 @@ func tunnelWS(backendConn, clientConn net.Conn, clientBuf *bufio.ReadWriter) {
 		if tc, ok := backendConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = backendConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	}()
 	go func() {
 		defer wg.Done()
@@ -728,6 +710,7 @@ func tunnelWS(backendConn, clientConn net.Conn, clientBuf *bufio.ReadWriter) {
 		if tc, ok := clientConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	}()
 	wg.Wait()
 }

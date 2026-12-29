@@ -304,6 +304,13 @@ func (f *Follower) readAvailable() {
 	}
 }
 
+const (
+	// maxPendingLineBytes 限制单行未换行残段的最大字节数，避免无换行大输出导致内存无界增长。
+	maxPendingLineBytes = 4 * 1024 * 1024
+	// maxRetainedPendingCap 限制残段切片保留的底层数组容量，避免超长行之后永久钉住大数组。
+	maxRetainedPendingCap = 64 * 1024
+)
+
 // consumeLines 切出 f.pending 中的完整行并解析入缓冲。
 func (f *Follower) consumeLines() {
 	var lines []Line
@@ -311,11 +318,24 @@ func (f *Follower) consumeLines() {
 	for {
 		idx := bytes.IndexByte(f.pending, '\n')
 		if idx < 0 {
+			if len(f.pending) >= maxPendingLineBytes {
+				raw := strings.TrimSuffix(string(f.pending[:maxPendingLineBytes]), "\r")
+				f.pending = f.pending[maxPendingLineBytes:]
+				lines = append(lines, f.parser.Parse(raw)...)
+				continue
+			}
 			break
 		}
 		raw := strings.TrimSuffix(string(f.pending[:idx]), "\r")
 		f.pending = f.pending[idx+1:]
 		lines = append(lines, f.parser.Parse(raw)...)
+	}
+	if len(f.pending) == 0 {
+		f.pending = nil
+	} else if cap(f.pending) > maxRetainedPendingCap && len(f.pending) < cap(f.pending)/4 {
+		compact := make([]byte, len(f.pending))
+		copy(compact, f.pending)
+		f.pending = compact
 	}
 	f.parseMu.Unlock()
 

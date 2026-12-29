@@ -662,49 +662,116 @@ function parseSseEvent(raw: string, fallbackTopic?: string): ApiEvent | null {
   }
 }
 
-/**
- * 通过 EventSource 订阅 /api/events?token=... 实时事件流，返回取消订阅函数。
- * 同时兼容未命名 SSE message 事件与按 topic 命名的 SSE 事件帧。
- */
-export function subscribeEvents(
-  onEvent: (event: ApiEvent) => void,
-  options?: SubscribeEventsOptions,
-): () => void {
-  const query = config.token ? `?token=${encodeURIComponent(config.token)}` : '';
-  const source = new EventSource(buildUrl(`/api/events${query}`));
+interface SharedSseSubscriber {
+  onEvent: (event: ApiEvent) => void;
+  onOpen?: () => void;
+  onError?: (err: Event) => void;
+}
 
-  if (options?.onOpen) {
-    source.onopen = options.onOpen;
-  }
-  if (options?.onError) {
-    source.onerror = options.onError;
-  }
+interface SharedSseHub {
+  url: string;
+  source: EventSource;
+  subscribers: Set<SharedSseSubscriber>;
+  listeners: Array<{ topic: string; handler: EventListener }>;
+}
 
-  source.onmessage = (msg: MessageEvent<string>) => {
-    const event = parseSseEvent(msg.data);
-    if (event) {
-      onEvent(event);
+let sharedSseHub: SharedSseHub | null = null;
+
+function disposeSharedSseHub(hub: SharedSseHub): void {
+  for (const { topic, handler } of hub.listeners) {
+    hub.source.removeEventListener(topic, handler);
+  }
+  hub.source.onmessage = null;
+  hub.source.onopen = null;
+  hub.source.onerror = null;
+  hub.source.close();
+  if (sharedSseHub === hub) {
+    sharedSseHub = null;
+  }
+}
+
+function acquireSharedSseHub(url: string): SharedSseHub {
+  if (sharedSseHub && sharedSseHub.url === url) {
+    return sharedSseHub;
+  }
+  if (sharedSseHub && sharedSseHub.subscribers.size === 0) {
+    disposeSharedSseHub(sharedSseHub);
+  }
+  const source = new EventSource(url);
+  const subscribers = new Set<SharedSseSubscriber>();
+  const listeners: Array<{ topic: string; handler: EventListener }> = [];
+
+  const dispatch = (event: ApiEvent) => {
+    for (const sub of [...subscribers]) {
+      sub.onEvent(event);
     }
   };
 
-  const listeners: Array<{ topic: string; handler: EventListener }> = [];
+  source.onopen = () => {
+    for (const sub of [...subscribers]) {
+      sub.onOpen?.();
+    }
+  };
+  source.onerror = (err: Event) => {
+    for (const sub of [...subscribers]) {
+      sub.onError?.(err);
+    }
+  };
+  source.onmessage = (msg: MessageEvent<string>) => {
+    const event = parseSseEvent(msg.data);
+    if (event) {
+      dispatch(event);
+    }
+  };
+
   for (const topic of ALL_EVENT_TOPICS) {
     const handler: EventListener = (rawEvent: Event) => {
       const msg = rawEvent as MessageEvent<string>;
       const event = parseSseEvent(msg.data, topic);
       if (event) {
-        onEvent(event);
+        dispatch(event);
       }
     };
     source.addEventListener(topic, handler);
     listeners.push({ topic, handler });
   }
 
+  const hub: SharedSseHub = { url, source, subscribers, listeners };
+  sharedSseHub = hub;
+  return hub;
+}
+
+/**
+ * 通过共享 EventSource 订阅 /api/events?token=... 实时事件流，返回取消订阅函数。
+ * 多个页面/组件复用同一条 SSE 长连接，最后一个订阅者退订时自动关闭连接。
+ */
+export function subscribeEvents(
+  onEvent: (event: ApiEvent) => void,
+  options?: SubscribeEventsOptions,
+): () => void {
+  const query = config.token ? `?token=${encodeURIComponent(config.token)}` : '';
+  const url = buildUrl(`/api/events${query}`);
+  const hub = acquireSharedSseHub(url);
+
+  const subscriber: SharedSseSubscriber = {
+    onEvent,
+    onOpen: options?.onOpen,
+    onError: options?.onError,
+  };
+  hub.subscribers.add(subscriber);
+  if (hub.source.readyState === EventSource.OPEN && options?.onOpen) {
+    queueMicrotask(() => {
+      if (hub.subscribers.has(subscriber)) {
+        options.onOpen?.();
+      }
+    });
+  }
+
   return () => {
-    for (const { topic, handler } of listeners) {
-      source.removeEventListener(topic, handler);
+    hub.subscribers.delete(subscriber);
+    if (hub.subscribers.size === 0) {
+      disposeSharedSseHub(hub);
     }
-    source.close();
   };
 }
 

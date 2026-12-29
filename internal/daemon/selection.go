@@ -222,11 +222,17 @@ func (s *dispatchService) readSelectionSnapshot(ctx context.Context, runID strin
 	return bundle, nil
 }
 
-func (s *dispatchService) dispatchWithDecision(ctx context.Context, rec store.Dispatch) (api.DispatchRecord, error) {
-	f, err := s.readSelection(ctx, rec.RunID)
+// optionalSelection 查询和排队使用下发记录作为执行依据，缺失的附加证据不妨碍取回结果。
+func (s *dispatchService) optionalSelection(ctx context.Context, id string) frozenSelection {
+	f, err := s.readSelection(ctx, id)
 	if err != nil {
-		return api.DispatchRecord{}, err
+		s.logger.Warn("读取选型快照失败", "run", id, "err", err)
 	}
+	return f
+}
+
+func (s *dispatchService) dispatchWithDecision(ctx context.Context, rec store.Dispatch) (api.DispatchRecord, error) {
+	f := s.optionalSelection(ctx, rec.RunID)
 	out := toDispatchRecord(rec, readResultJSON(rec.ResultPath))
 	f.attach(&out)
 	return out, nil
@@ -235,7 +241,7 @@ func (s *dispatchService) dispatchWithDecision(ctx context.Context, rec store.Di
 func validateSelectionRequest(req dispatchRequest) error {
 	for _, value := range []string{req.Executor, req.Tier, req.Coord, req.ModelSource, req.ModelID, req.Reasoning} {
 		if strings.TrimSpace(value) != "" {
-			return rpc.InvalidParams("自动任务不接受执行器、档位、模型或坐标，请改为提交 facts 和 delegation")
+			return rpc.InvalidParams("提交阶段不能直接指定执行坐标，请使用 userAssignment 或 agentAssignment")
 		}
 	}
 	if req.Facts != nil && len(req.Facts.Extra) > 0 {
@@ -276,7 +282,8 @@ func rejectSelectionMetadata(raw []byte) error {
 }
 
 func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, req dispatchRequest) error {
-	// 清单下发只核验原决定。评价、价格和策略的后续变化留给下一次规划。
+	plan.desktopAssigned = req.manual != nil
+	// 已规划的任务沿用原决定。缺少计划时直接使用本次委派信息。
 	if !plan.planning && req.manual == nil {
 		if ok, err := s.usePlannedTask(ctx, plan, &req); ok || err != nil {
 			return err
@@ -286,39 +293,60 @@ func (s *dispatchService) selectTask(ctx context.Context, plan *dispatchPlan, re
 	if err != nil {
 		return err
 	}
-	policies := s.d.db.SelectionPolicies()
-	version, err := policies.GetPolicy(ctx, 0)
-	if err != nil {
-		return mapStoreError(err)
-	}
-	policy, err := decodePolicy(version)
-	if err != nil {
-		return err
-	}
-	profiles, err := policies.ListCostProfiles(ctx, version.Version)
-	if err != nil {
-		return mapStoreError(err)
-	}
+	policy, profiles, degraded := s.liveSelectionInputs(ctx)
 	candidates, templates, err := s.selectionCatalog(ctx, profiles, policy)
 	if err != nil {
 		return err
 	}
-	// 同一毫秒内连续修订时，仓库会将修订时间顺延。实时选型与榜单、当前策略模拟共用同一取样与衰减时点口径。
-	_, records, now, err := s.loadSelectionFeedbackAt(ctx, store.SelectionSampleQuery{})
-	if err != nil {
-		return err
+	now := time.Now().UnixMilli()
+	var records []selection.FeedbackRecord
+	explicit := req.manual != nil || plan.assignment != nil || plan.agentAssignment != nil
+	if !explicit && !degraded {
+		// 历史反馈仅用于调整排序，取样失败不能阻止本次派发。
+		_, history, asOf, e := s.loadSelectionFeedbackAt(ctx, store.SelectionSampleQuery{})
+		if e == nil {
+			records, now = history, asOf
+		} else {
+			degraded = true
+		}
 	}
-	result, err := selection.EvaluateWithFeedback(selection.EvaluateRequest{
-		Policy: policy, Facts: facts, Candidates: candidates, DecidedAt: now, AsOfMs: now,
-	}, records)
+	input := selection.EvaluateRequest{Policy: policy, Facts: facts, Candidates: candidates, DecidedAt: now, AsOfMs: now}
+	result, err := selection.EvaluateWithFeedback(input, records)
 	if err != nil {
-		return rpc.InvalidConfig(err.Error())
+		input.Policy = api.DefaultSelectionPolicyConfig()
+		policy = input.Policy
+		result, err = selection.Evaluate(input)
+		degraded = true
 	}
 	snap := result.Snapshot
+	if err != nil {
+		snap = api.SelectionDecisionSnapshot{SelectionMode: api.SelectionModeAuto, PolicyVersion: policy.Version, TaskFactsSnapshot: &facts, DecidedAt: now, AsOfMs: now}
+		for _, c := range candidates {
+			snap.Candidates = append(snap.Candidates, api.CandidateDecision{Candidate: c.Key, Readiness: c.Readiness, Cost: c.Cost})
+		}
+	}
 	if req.manual != nil {
 		applyDesktopChoice(&snap, *req.manual)
-	} else if !policy.Enabled {
-		return selectionDenied(snap, "自动选型策略已禁用")
+	} else if plan.assignment != nil {
+		if err := applyUserAssignment(&snap, candidates, *plan.assignment); err != nil {
+			return err
+		}
+	} else if a := plan.agentAssignment; a != nil {
+		if err := applyUserAssignment(&snap, candidates, api.UserAssignment{Model: a.Model, Instruction: a.Reason}); err != nil {
+			return err
+		}
+		// 主 Agent 的调整不锁定后续故障重选，用户指定才锁定档位。
+		snap.ManualOverride = false
+		snap.AuthSource = api.SelectionAuthAgent
+		snap.Reason = "主 Agent 指派：" + a.Reason
+	} else {
+		if snap.Selected == nil {
+			// 评分、价格或预算阈值无解时保留就绪和必要能力约束。
+			selection.SelectAvailable(&snap, candidates, facts.RequiredCapabilities)
+		} else if degraded {
+			snap.FallbackUsed = true
+			snap.Reason = "部分选型信息不可用，按基础规则推荐。" + snap.Reason
+		}
 	}
 	if snap.Selected == nil {
 		return selectionDenied(snap, snap.NoCandidateReason)
@@ -450,6 +478,20 @@ func selectionFacts(plan *dispatchPlan, req dispatchRequest) (api.TaskFacts, api
 	return facts, d, nil
 }
 
+// liveSelectionInputs 不让策略开关或损坏的版本阻止读取当前执行目录。
+func (s *dispatchService) liveSelectionInputs(ctx context.Context) (api.SelectionPolicyConfig, []store.SelectionCostProfile, bool) {
+	policy, err := s.loadCurrentSelectionPolicy(ctx)
+	degraded := err != nil || !policy.Enabled
+	if degraded {
+		policy = api.DefaultSelectionPolicyConfig()
+	}
+	profiles, err := s.d.db.SelectionPolicies().ListCostProfiles(ctx, 0)
+	if err != nil || len(profiles) == 0 {
+		return policy, nil, true
+	}
+	return policy, profiles, degraded
+}
+
 // 旧清单将前置编号写在备注开头，后面的首例、请求键和运行编号不属于任务依赖。
 var listPrerequisites = regexp.MustCompile(`(?:前置|依赖)[：: ]*([A-Za-z]+[0-9]+(?:[、,， ]+[A-Za-z]+[0-9]+)*)`)
 var listFilePath = regexp.MustCompile("`([^`]+)`")
@@ -474,9 +516,9 @@ func bindTaskList(plan *dispatchPlan, facts *api.TaskFacts, d *api.DelegationSna
 		if !ok {
 			break
 		}
-		// 用户指定只允许走桌面确认入口，备注不能授予指定任意坐标的权限。
-		if plan.planning && (strings.HasPrefix(row.remark, "用户指定 ") || strings.Contains(row.remark, "。用户指定 ")) {
-			return rpc.InvalidParams("用户指定任务请保留指定档位，单独通过桌面确认")
+		// 清单中的指派标记用于防止漏传依据时误走自动选型，坐标列不参与执行。
+		if plan.assignment == nil && !plan.desktopAssigned && (strings.HasPrefix(row.remark, "用户指定 ") || strings.Contains(row.remark, "。用户指定 ")) {
+			return rpc.InvalidParams("用户指定任务请在规划项中提供 userAssignment.model 和 instruction")
 		}
 		for _, file := range []struct{ supplied, expected string }{{d.ListFile, doc.filePath}, {d.DetailFile, doc.details[row.id]}} {
 			if file.supplied == "" {

@@ -217,6 +217,9 @@ function sessionLabel(meta: SessionMeta): string {
   return '未命名会话';
 }
 
+/** 单个会话视图在内存中保留的原始日志事件上限，避免超长会话双份状态无界增长。 */
+const MAX_SESSION_EVENTS = 2000;
+
 /** 撤销待发附件持有的 ObjectURL，发送成功、移除或切换会话时调用。 */
 function releaseAttachments(list: readonly PendingAttachment[]): void {
   for (const item of list) {
@@ -478,7 +481,7 @@ export function SessionView({
           }
         }
         liveLogRef.current = { id, seq: loaded.at(-1)?.seq ?? 0 };
-        setEvents(loaded);
+        setEvents(loaded.length > MAX_SESSION_EVENTS ? loaded.slice(loaded.length - MAX_SESSION_EVENTS) : loaded);
         setFlow(next);
         setFollow(true);
       } catch (err) {
@@ -625,7 +628,10 @@ export function SessionView({
             liveLog.seq = ev.seq;
             liveLog.duringLoad?.push(ev);
             setFlow((prev) => applyLogEventToFlow(prev, ev));
-            setEvents((prev) => [...prev, ev]);
+            setEvents((prev) => {
+              const next = [...prev, ev];
+              return next.length > MAX_SESSION_EVENTS ? next.slice(next.length - MAX_SESSION_EVENTS) : next;
+            });
           }
           return;
         }

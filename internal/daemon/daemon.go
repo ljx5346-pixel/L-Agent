@@ -239,6 +239,19 @@ func (d *Daemon) Run() int {
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	defer serveCancel()
 	server := rpc.NewServer(router, b, logger.With("module", "rpc"))
+	rpc.Register(router, api.WindowExitTasks, func(_ context.Context, c *rpc.Conn, _ api.Empty) (api.WindowExitTasksResult, error) {
+		// 最后一个桌面断开后服务可能随空闲退出，需提示其他工作区仍在执行的任务。
+		if !server.HasOtherClient(c) {
+			return dispatches.exitTasks(""), nil
+		}
+		windowRegistry.mu.Lock()
+		ws := windowRegistry.byConn[c].workspacePath
+		windowRegistry.mu.Unlock()
+		if ws == "" {
+			return api.WindowExitTasksResult{}, nil
+		}
+		return dispatches.exitTasks(ws), nil
+	})
 	// 三个回调由服务端在同一把锁内串行调用。单独启动的服务不随 CLI 探活退出，
 	// 桌面退出时仍有其他窗口或命令行任务则等最后一个连接结束。
 	desktopDisconnected := false

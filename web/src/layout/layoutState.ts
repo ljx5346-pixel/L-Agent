@@ -6,7 +6,6 @@ export type PaneKind =
   | 'session'
   | 'slices'
   | 'archive'
-  | 'replay'
   | 'logs'
   | 'terminal'
   | 'automation'
@@ -312,7 +311,6 @@ const VALID_PANE_KINDS: ReadonlySet<string> = new Set<PaneKind>([
   'session',
   'slices',
   'archive',
-  'replay',
   'logs',
   'terminal',
   'automation',
@@ -329,7 +327,6 @@ const DEFAULT_TITLES: Record<PaneKind, string> = {
   session: '会话',
   slices: '任务清单',
   archive: '任务档案',
-  replay: '选型模拟',
   logs: '执行日志',
   terminal: '终端',
   automation: '定时任务',

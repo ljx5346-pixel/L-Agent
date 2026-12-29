@@ -328,9 +328,14 @@ export function SlicesView({
     };
   }, []);
 
-  useEffect(() => {
-    activeListIdRef.current = activeListId;
-  }, [activeListId]);
+  // 刷新请求可能在下一次渲染前返回，手动选择时同步更新刷新所用的清单路径。
+  const selectList = (filePath: string) => {
+    activeListIdRef.current = filePath;
+    setActiveListId(filePath);
+    setSelectedId('');
+    setFilterKind('all');
+    setSearchQuery('');
+  };
 
   const refresh = useCallback(async () => {
     if (loadingRef.current) {
@@ -472,15 +477,10 @@ export function SlicesView({
 
   // 切换进行中 / 已归档范围：选中该范围内最新的一份清单。
   const switchScope = (archived: boolean) => {
+    if (archived === viewingArchived) return;
     const pool = archived ? archivedLists : ongoingLists;
     const target = pool[pool.length - 1];
-    if (!target || target.filePath === activeListId) {
-      return;
-    }
-    setActiveListId(target.filePath);
-    setSelectedId('');
-    setFilterKind('all');
-    setSearchQuery('');
+    if (target) selectList(target.filePath);
   };
 
   const stats = useMemo(() => {
@@ -638,12 +638,7 @@ export function SlicesView({
           aria-label="切换任务清单"
           value={activeListId}
           disabled={!lists.length}
-          onChange={(event) => {
-            setActiveListId(event.target.value);
-            setSelectedId('');
-            setFilterKind('all');
-            setSearchQuery('');
-          }}
+          onChange={(event) => selectList(event.target.value)}
         >
           {!lists.length && <option value="">任务清单</option>}
           {scopeLists.map((list) => (
